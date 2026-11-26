@@ -1,0 +1,93 @@
+# Decisions log
+
+Decisions made while building the plan (v4), grouped by phase. Each one says what was chosen and why.
+Anything marked **check** needs your confirmation or a test print.
+
+## Phase 0: Foundations
+| # | Decision | Why |
+|---|---|---|
+| 0.1 | **Plain TypeScript + DOM, no UI framework.** Vite 7, Vitest 3, Three.js 0.180, manifold-3d 3.2, fflate, geotiff.js, jsPDF. | Fewer dependencies for a static Pages app. The UI is panels plus two canvases, which doesn't need React. |
+| 0.2 | **Units and frame:** mm everywhere, angles in degrees CCW from +x. x = east, y = north, z = up, z = 0 is the top of the board. Board origin is its SW corner. | One convention across track, terrain, tiles and export. |
+| 0.3 | **`base: './'` in Vite** and a GitHub Actions workflow that typechecks, tests, builds and deploys `dist/` to Pages. | Works under any `/<repo>/` sub-path. |
+| 0.4 | **No commits made.** The work is left uncommitted on a new `main` branch. | You didn't ask for commits. |
+
+## Phase 1: Catalog and 2D editor
+| # | Decision | Why |
+|---|---|---|
+| 1.1 | **Catalog JSON split into `pieces` (geometry) and `parts` (Kato part numbers → pieces × qty).** A 4-pack is one part with `qty: 4`. Scale constants live in the same file. | Matches plan §A: adding a piece means editing JSON only. |
+| 1.2 | **`verified` flag on parts and pieces.** Kato's own catalog pages returned 404, so only a few entries are confirmed from retailer listings (20-000, 20-020, 20-100, 20-120, 20-220/221 part numbers; HO 2-150, 2-151, 2-210, 2-220, 2-840/841, 2-860, R490). **check** all unverified dimensions before printing. | Plan says all dimensions must be checked against Kato's specs. The flag makes the unchecked ones visible. |
+| 1.3 | **N #4 turnout (20-220/221) modelled as 126 mm straight, R481-15° diverging.** One retailer lists 186 mm. **check** | 126 mm is the commonly quoted figure, and two reversed #4s then give 32.8 mm spacing, matching Kato's 33 mm. |
+| 1.4 | **Scale constants are estimates.** N roadbed 25 mm wide × 7 mm, spacing 33 mm. HO roadbed 49 mm × 11 mm, spacing 60 mm. Tunnel clearance N 26 × 32 mm, HO 48 × 72 mm above the rail. **check** | Spacings agree with the catalogue radii (R315−R282 = 33, R550−R490 = 60). Clearances are loosely based on NMRA S-7. |
+| 1.5 | **Piece model:** every piece has connection points (pose with an outward heading) and centreline segments (lines and arcs). Endpoint 0 is the origin. Turnouts: 0 = points, 1 = straight, 2 = diverging. | One generic representation drives snapping, drawing, roadbed outlines, the solver and the terrain fit. |
+| 1.6 | **Connection tolerance 1.0 mm and 1.0°.** | Unitrack joiners tolerate about this much; it lets geometrically "nearly closed" Kato loops count as closed. |
+| 1.7 | **Curves flip with a mirror flag; turnouts flip by swapping to the counterpart part** (L ↔ R). | A mirrored curve is the same part. A mirrored turnout is a different part number. |
+| 1.8 | **Overlap check:** centrelines of non-joined pieces closer than 0.9 × roadbed width count as an overlap. Within 5 roadbed widths of a turnout's diverging end, only a true collision (< 0.3 × width) is flagged. | Tracks leaving a turnout converge by design. Without this, every siding reported an overlap. |
+| 1.9 | **Inventory is entered as text** ("20-000 x2", one per line or comma-separated). Usage is shown per piece against pieces owned, and a shortfall lists the parts that contain the piece. | Fast to type or paste; maps cleanly onto packs. |
+
+## Phase 2: Board and terrain
+| # | Decision | Why |
+|---|---|---|
+| 2.1 | **Board = outer ring (CCW) plus hole rings (CW), origin at the SW corner.** Parametric corners: square, round (radius) or chamfer (size), set per corner. | Directly usable by manifold's CrossSection for clipping. |
+| 2.2 | **Edge-margin shrink uses manifold's polygon offset** (round joins). | Robust on curved outlines. |
+| 2.3 | **Terrain is a regular height grid** (default cell 1 mm for N, 1.5 mm for HO, adjustable). | Plan §C: keep it a grid until meshing. |
+| 2.4 | **Own PNG decoder** (8/16-bit, grey/RGB/palette, no interlace) instead of canvas. | Canvas reduces 16-bit PNGs to 8 bits, which loses the point of a 16-bit heightmap. |
+| 2.5 | **GeoTIFF: first band, nodata treated as the minimum, large DEMs downsampled to 2048 px on read.** | Keeps memory reasonable for SRTM and 3DEP tiles. |
+| 2.6 | **Generated terrain:** seeded Perlin fBm with roughness (persistence), a ridged-noise blend, and a low-frequency mountain mask. | Covers rolling hills through to ridges with one set of sliders. |
+| 2.7 | **Brush edits are stored as a delta grid** on top of the base terrain. | Re-generating or re-importing keeps your touch-ups where the sizes match. |
+
+## Phase 3: Fit and first prints
+| # | Decision | Why |
+|---|---|---|
+| 3.1 | **Heights:** formation (ground at the track) defaults to 12 mm for N and 18 mm for HO. The roadbed sits `seatDepth` (2 / 2.5 mm) into it; rail top = roadbed bottom + roadbed height. | 8 mm left no room for 6 mm magnets or screw bosses. 12 mm gives a sturdy floor under the seat. |
+| 3.2 | **Tunnel vs cut from the original ground across the bore width:** tunnel where ground ≥ bore apex + minimum roof. Short cuts are merged first (closing), then short tunnels are removed (opening), using geodesic distance along the track graph. Per-piece overrides win. | Morphological operations along the track handle turnouts and branches without special cases. |
+| 3.3 | **Banks:** flat strip = roadbed/2 + shoulder; beyond it, ground is clamped to ±(distance × tan(bank angle)) around the formation. That one rule makes both cuts and embankments. Tunnel footprints are left alone; the bore is cut later. | Simple and continuous at the cut/tunnel transition. |
+| 3.4 | **Tiles are built per tile as watertight solids:** height-field solid (own mesher, fan/strip-triangulated bottom) ∩ footprint prism, then booleans in manifold. | Fully 2.5D for a flat layout, so it's fast and always manifold. |
+| 3.5 | **Seat = roadbed corridor + tolerance, cut from roadbed bottom to rail top.** The train-clearance envelope is always subtracted above the rail. Turnout motor housings get an 8 mm disc. | "The track always wins", even over additive models. |
+| 3.6 | **Cut lines:** straight full-length lines. Each internal line is placed greedily at the minimum-cost spot within its allowed range, using cost from turnouts, portals, models, rail joiners and wire holes. | Plan §H. Simple, predictable and testable. |
+| 3.7 | **Slivers:** a clipped cell under 20 % of a full cell, or under 30 mm thick, is merged into the neighbour it shares the longest edge with, if the result still fits the bed. Otherwise it gets a warning. | Avoids tiny unprintable corner bits on rounded boards. |
+| 3.8 | **Tile IDs:** column letter from the west, row number from the south (A1 = SW corner). | Matches plan §I. |
+| 3.9 | **Parts are moved to the print origin** (bbox min at 0,0,0) when exported; world offsets are kept for the assembly map. | Slicers expect parts near the origin. |
+
+## Phase 4: Print prep
+| # | Decision | Why |
+|---|---|---|
+| 4.1 | **Hollow tiles = shell + rib grid, open underneath, with a solid bottom rim** (wall/roof 1.6 mm, ribs 1.2 mm every 25 mm, world-aligned so ribs line up across tiles). The cavity height is the terrain eroded by the wall, minus the roof. | Plan §I. A world-aligned grid makes ribs predictable. |
+| 4.2 | **Cavity ceilings are bridges between ribs**, not 45° roofs. Keep rib spacing at or below what your printer bridges well. **check** with a test print | A 45° ceiling would remove little material on tall tiles. Ribs every 25 mm keep bridges short. |
+| 4.3 | **The cavity is built on a coarser grid** (about 2.5 mm), min-pooled so the roof never gets thinner than set. | It's hidden, and this halved the build time per tile. |
+| 4.4 | **The cavity is capped** under the track (floor ≥ min floor under the seat), around the bore (wall ≥ 1 wall thickness), under lids (below the split, minus pin depth), and under every pocket. Joints, fixings, wire holes, labels and layer pins get solid "keep" zones. | "Ribs are reinforced around joints, fixings, wire holes and pockets" (§I). |
+| 4.5 | **Wire holes are slots across the whole roadbed width** (6 mm wide) under feeders; motor holes are short slots on the motor side. | Kato feeders plug in at the side of the roadbed; a slot lets the wire drop on either side. |
+| 4.6 | **Labels:** 5×7 pixel font debossed 0.6 mm into a solid pad on the underside, mirrored so it reads when the tile is turned over east-west, plus a north arrow. | No font files needed, and it prints cleanly at 0.4 mm. |
+| 4.7 | **Joint pins are horizontal with a teardrop profile** (45° point upward). | Horizontal holes print without supports. |
+| 4.8 | **Magnets:** a slot open from the underside, with a 0.6 mm skin at the seam face. Polarity rule: the west/south tile of every seam has N facing out, the east/north tile has S. The assembly map shows N/S at each joint. | One fixed rule means every pair attracts, and it's easy to follow when gluing. |
+| 4.9 | **Puzzle tabs** (neck + round head) alternate which tile owns the tab. Tabs add their size to the bed allowance, as the plan says. | Alternating ownership stops a tile from having only sockets. |
+| 4.10 | **Joints keep clear** of track (bore width), wire holes and pockets, and need enough ground height. A blocked joint is moved by up to ±0.6 × spacing, else skipped, with one warning per seam. | Plan §I1. |
+| 4.11 | **Screws:** bosses (solid columns) with pilot holes, or heat-set insert pockets. **Locating pins:** blind holes. Positions come from a grid plus corners (≥ 2 per tile), or from the board's own holes/pins. Default boss depth is 8 mm. | Plan §I2. |
+| 4.12 | **Drilling template:** a 1:1 PDF tiled over A4 or Letter with overlap guides and a 100 mm check bar, plus optional 1.2 mm printed plates per tile. | Home printers can't print a whole board at 1:1. |
+| 4.13 | **Overhang check** only counts faces that come from the terrain and additive models (traced through manifold's original IDs). | Cavity ceilings and bores are designed overhangs and would drown the report. |
+| 4.14 | **Defaults are guesses:** minFloor 2, wall 1.6, tolerance 0.3, pins 3 × 16 mm, magnets 6 × 3 mm, M3 screws. **check** with test prints | The plan says defaults get set from test prints. |
+
+## Phase 5: Custom models
+| # | Decision | Why |
+|---|---|---|
+| 5.1 | **Imported meshes are stored once in the library** (binary positions + indices). Placed copies reference them. | Plan §G. |
+| 5.2 | **Repair:** merge, then weld vertices at 1e-4, 1e-3 and 1e-2 mm. Failing that, a clear error, or (opt-in per model) the convex hull. | Plan §5.3: "needs a repair step, or a clear error". |
+| 5.3 | **The fit clearance on pockets grows the model by scaling about its bbox centre** (not a true offset). | manifold has no 3D offset. Exact for boxes and cylinders, close enough for most building bases. |
+| 5.4 | **"Extend base to ground"** unions the model's top-down silhouette, extruded down to the board (or to the ground under it for separate parts). | Simple and always fills the gap on slopes. |
+| 5.5 | **Order:** terrain → protected additive → subtractive and pockets → seat, clearance envelope, bore → unprotected additive → clip to tile → hollow → hardware. | Plan §G, with "protect the track" as a per-model switch. |
+| 5.6 | **Snaps:** drop to ground, tilt to slope (from the terrain gradient), beside track at a set offset (aligned to the track heading), to the board edge (aligned to the edge), stack on the nearest model. | Plan §G. |
+| 5.7 | **Models that cross a seam produce a warning.** Seams already avoid models through the cut-line cost. A manual "move this seam" control is not built yet. | Partly done; see open items. |
+
+## Phase 6: Tunnels
+| # | Decision | Why |
+|---|---|---|
+| 6.1 | **Bore = clearance + margin, vertical walls up to the top of the clearance box, then a 45° stepped roof** (0.8 mm steps) meeting at the centre. | Prints without supports. Starting the roof any lower clipped the clearance box's top corners; the clearance check caught this during testing. |
+| 6.2 | **Removable lid split at the top of the bore's vertical walls**, not above the apex. The lid footprint is the bore plus a 10 mm margin. | Splitting above the apex would leave a thin roof on the base and no access. This way lifting the lid opens the whole tunnel. |
+| 6.3 | **Lid register = vertical pins** (3 mm, 4 mm into each part), spread along the tunnel (≥ 2 per lid, about 70 mm apart), plus an optional finger notch. The lip option is not built. | Pins are simpler and stronger at this size. |
+| 6.4 | **Tall tiles and lids are split into stacked layers** with up to three registration pin holes per joint. | Plan §G/H. |
+| 6.5 | **The portal face is one generic part** (arched opening + 0.3 mm), exported once with a quantity. | All portals share the same bore profile. |
+| 6.6 | **Solid lids warn about tunnels longer than 300 mm (N) / 500 mm (HO).** | Plan §F. |
+| 6.7 | **Clearance check:** the clearance envelope is swept along all track and intersected with the built tiles (or the fitted terrain and models before a build). Intrusions are shown in red. | Plan §J. |
+| 6.8 | **Tunnel objects:** an ellipse you drop on the track (default 250 × 100 mm N, 450 mm long HO), aligned to the track. Track inside it is always tunnel, and the terrain is raised to bore apex + roof + 2 mm over the bore and lid, with a rounded crown inside the outline and a slope (default 45°) outside it. | Generated terrain rarely reached the ~72 mm (N) needed right over the track, so tunnels almost never appeared on their own. |
+| 6.9 | **"Force tunnel" on a piece now builds a mountain too**, as a ridge along the forced track using the same slope. Before, it only relabelled the section and could bore through thin air. | Same cause as 6.8. |
+| 6.10 | **Raised mountains blend in:** an S-curve flank (steepest part = mountain slope) instead of a straight cone, a gentle crown along the ridge, noise roughening the raised ground (about ±22 % of its height, never below the needed roof over the bore), and a soft maximum (12 mm blend) where it meets the existing ground. | Tunnels looked like blocks dropped on the terrain. |
+| 6.11 | **Portals:** one continuous rule shapes the ground near the track. The upper limit is the larger of the formation and a "portal protection" height (the tunnel's needed height near the bore, falling away sideways at the bank angle), plus the bank rise measured from the open track. The portal face is then only as tall as the tunnel needs, with sloping wings, and the mountain climbs away behind it. | It used to be a full-height cliff, and then a flat shelf behind the portal. This applies to natural tunnels too. |

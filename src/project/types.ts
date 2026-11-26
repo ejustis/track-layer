@@ -1,0 +1,106 @@
+import type { Scale, Inventory } from '../catalog/catalog';
+import type { Layout } from '../track/layout';
+import type { NoiseParams } from '../terrain/noise';
+import type { FitMode } from '../terrain/heightgrid';
+import type { FitParams, TunnelObject } from '../terrain/fit';
+import type { Printer } from '../pipeline/tiling';
+import type { ParametricBoardSpec, Board } from '../board/board';
+import type { Vec3 } from '../core';
+
+export type JointStyle = 'none' | 'pins' | 'puzzle' | 'magnets';
+export type FixingStyle = 'glue' | 'screws' | 'pins';
+
+export interface JointSettings {
+  style: JointStyle;
+  pins: { diameter: number; length: number; spacing: number; clearance: number; printed: boolean };
+  puzzle: { size: number; perEdge: number; clearance: number };
+  magnets: { diameter: number; thickness: number; spacing: number; clearance: number; skin: number };
+}
+
+export interface FixingSettings {
+  style: FixingStyle;
+  glue: { rimWidth: number };
+  screws: { size: string; pilot: number; insert: boolean; insertDiameter: number; insertDepth: number; bossDepth: number; spacing: number; useBoardHoles: boolean };
+  pins: { diameter: number; depth: number; clearance: number; spacing: number; useBoardHoles: boolean };
+  templatePieces: boolean;
+}
+
+export interface LidSettings {
+  mode: 'removable' | 'solid';
+  margin: number;          // lid extends this far beyond the bore walls
+  pinDiameter: number;
+  pinClearance: number;
+  notch: boolean;
+}
+
+export interface PrintSettings {
+  minFloor: number;
+  wall: number;
+  tolerance: number;
+  hollow: boolean;
+  ribSpacing: number;
+  ribThickness: number;
+  wireHole: number;        // slot width for wire holes
+  labels: boolean;
+  portals: boolean;        // export separate portal faces
+  cell: number;            // mesh resolution (mm)
+}
+
+export interface TerrainSettings {
+  source: 'flat' | 'generated' | 'heightmap';
+  flatHeight: number;
+  noise: NoiseParams;
+  heightmap?: { asset: string; name: string; width: number; height: number; fit: FitMode; vertical: number; base: number; geo?: { min: number; max: number } };
+  editsAsset?: string;     // brush edits stored as a delta grid
+}
+
+export interface BoardSettings {
+  mode: 'parametric' | 'imported';
+  spec: ParametricBoardSpec;
+  imported?: Board & { name: string };
+  shrink: number;          // optional inset of the outline
+  trackMargin: number;     // minimum track distance from the edge
+}
+
+export type ModelShape = 'box' | 'cylinder' | 'wedge';
+
+export interface PlacedModel {
+  id: string;
+  name: string;
+  asset?: string;          // library mesh asset id, or a built-in shape
+  shape?: ModelShape;
+  size: Vec3;              // built-in shape size
+  pos: Vec3; rot: Vec3; scale: Vec3; // rot in degrees (applied X, Y, then Z)
+  mode: 'add' | 'sub';
+  extendBase: boolean;
+  sink: number;
+  separate: boolean;
+  clearance: number | null; // null = use global tolerance
+  depthLimit: number;       // subtractive: stop this far above the tile floor
+  protectTrack: boolean;
+  hullFallback: boolean;
+}
+
+export interface LibraryModel { id: string; name: string; asset: string; tris: number; repaired?: string }
+
+export interface SavedMeasure { id: string; a: Vec3; b: Vec3; label?: string; inMap: boolean }
+
+export interface Project {
+  version: 1;
+  name: string;
+  scale: Scale;
+  inventory: Inventory;
+  board: BoardSettings;
+  terrain: TerrainSettings;
+  layout: Layout;
+  tunnels: TunnelObject[];
+  fit: FitParams;
+  printer: Printer;
+  print: PrintSettings;
+  joints: JointSettings;
+  fixing: FixingSettings;
+  lids: LidSettings;
+  models: { library: LibraryModel[]; placed: PlacedModel[] };
+  measurements: SavedMeasure[];
+  exportFormat: '3mf' | 'stl';
+}

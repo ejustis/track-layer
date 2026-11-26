@@ -1,0 +1,48 @@
+{
+  "scale": "HO",
+  "ratio": 87,
+  "notes": "Dimensions in mm. On a part, 'verified: true' means the part number and contents were confirmed against a Kato or retailer listing on 2026-11-25. On a piece, it means the dimensions were confirmed. Anything unverified MUST be checked against Kato's published specs before printing.",
+  "constants": {
+    "roadbedWidth": 49,
+    "roadbedHeight": 11.0,
+    "railTopAboveRoadbedBottom": 11.0,
+    "trackSpacing": 60,
+    "railJoinerTolerance": 4,
+    "clearance": {
+      "comment": "Loosely based on NMRA S-7 HO; measured from the top of rail. Unverified.",
+      "width": 48,
+      "height": 72,
+      "verified": false
+    }
+  },
+  "pieces": {
+    "S246": { "kind": "straight", "length": 246, "verified": true },
+    "S246F": { "kind": "straight", "length": 246, "feeder": true, "verified": true },
+    "S123": { "kind": "straight", "length": 123 },
+    "S61.5": { "kind": "straight", "length": 61.5 },
+    "S369": { "kind": "straight", "length": 369 },
+    "R490-22.5": { "kind": "curve", "radius": 490, "angle": 22.5, "verified": true },
+    "R550-22.5": { "kind": "curve", "radius": 550, "angle": 22.5, "verified": true },
+    "R610-22.5": { "kind": "curve", "radius": 610, "angle": 22.5, "verified": true },
+    "R867-15": { "kind": "curve", "radius": 867, "angle": 15 },
+    "HP490L": { "kind": "turnout", "hand": "L", "length": 246, "divRadius": 490, "divAngle": 22.5, "motorSide": "R" },
+    "HP490R": { "kind": "turnout", "hand": "R", "length": 246, "divRadius": 490, "divAngle": 22.5, "motorSide": "L" },
+    "EP867-15L": { "kind": "turnout", "hand": "L", "length": 492, "divRadius": 867, "divAngle": 15, "motorSide": "R", "verified": true },
+    "EP867-15R": { "kind": "turnout", "hand": "R", "length": 492, "divRadius": 867, "divAngle": 15, "motorSide": "L" }
+  },
+  "parts": {
+    "2-150": { "name": "S246 straight 246mm (4 pcs)", "contents": [{ "piece": "S246", "qty": 4 }], "verified": true },
+    "2-151": { "name": "S246F feeder straight 246mm (1 pc)", "contents": [{ "piece": "S246F", "qty": 1 }], "verified": true },
+    "2-140": { "name": "S123 straight 123mm (4 pcs)", "contents": [{ "piece": "S123", "qty": 4 }] },
+    "2-120": { "name": "S61.5 straight 61.5mm (4 pcs)", "contents": [{ "piece": "S61.5", "qty": 4 }] },
+    "2-160": { "name": "S369 straight 369mm (4 pcs)", "contents": [{ "piece": "S369", "qty": 4 }] },
+    "2-170": { "name": "R490-22.5 curve (4 pcs)", "contents": [{ "piece": "R490-22.5", "qty": 4 }] },
+    "2-210": { "name": "R550-22.5 curve (4 pcs)", "contents": [{ "piece": "R550-22.5", "qty": 4 }], "verified": true },
+    "2-220": { "name": "R610-22.5 curve (4 pcs)", "contents": [{ "piece": "R610-22.5", "qty": 4 }], "verified": true },
+    "2-250": { "name": "R867-15 curve (4 pcs)", "contents": [{ "piece": "R867-15", "qty": 4 }] },
+    "2-840": { "name": "HP490L turnout, left", "contents": [{ "piece": "HP490L", "qty": 1 }], "verified": true },
+    "2-841": { "name": "HP490R turnout, right", "contents": [{ "piece": "HP490R", "qty": 1 }], "verified": true },
+    "2-860": { "name": "#6 turnout, left (EP867-15L)", "contents": [{ "piece": "EP867-15L", "qty": 1 }], "verified": true },
+    "2-861": { "name": "#6 turnout, right (EP867-15R)", "contents": [{ "piece": "EP867-15R", "qty": 1 }] }
+  }
+}

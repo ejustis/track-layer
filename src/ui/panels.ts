@@ -1,0 +1,596 @@
+import type { App } from './state';
+import type { Editor2D } from './editor2d';
+import type { View3D } from './view3d';
+import { el, h3, hint, numRow, textRow, selRow, chkRow, sliderRow, btn, pickFile, download } from './forms';
+import { parseInventory, Scale, TurnoutDef } from '../catalog/catalog';
+import { checkLayout, worldPieces, SectionMode } from '../track/layout';
+import { autoLoop, hybridFill, Template, Candidate } from '../track/solver';
+import { defaultProject } from '../project/defaults';
+import type { CornerStyle } from '../board/board';
+import { boardFromSVG, boardFromDXF, boardFromMesh } from '../board/import';
+import { readMeshFile } from '../geometry/io';
+import { manifoldFromTriMesh } from '../geometry/mesh';
+import { decodeHeightmapFile } from '../terrain/imports';
+import { packFloats, packMesh } from '../project/store';
+import { uid, Vec3, dist, distToSegment, Vec2 } from '../core';
+import type { PlacedModel, ModelShape, JointStyle, FixingStyle } from '../project/types';
+import { sample } from '../terrain/heightgrid';
+import { levelsFor, defaultFit, TunnelObject } from '../terrain/fit';
+import { localBounds, worldCorners } from './modelutil';
+import { sampleSeg } from '../track/geometry';
+import { exportZip, partsList, drawAssemblyMap } from '../export/exporter';
+import type { FitMode } from '../terrain/heightgrid';
+
+type Nodes = (Node | null)[];
+
+export type TabId = 'project' | 'board' | 'terrain' | 'track' | 'fit' | 'models' | 'print' | 'export';
+
+const TABS: [TabId, string][] = [['project', 'Project'], ['board', 'Board'], ['terrain', 'Terrain'], ['track', 'Track'], ['fit', 'Fit'], ['models', 'Models'], ['print', 'Print'], ['export', 'Export']];
+
+export class Panels {
+  tab: TabId = 'track';
+  private candidates: Candidate[] = [];
+  private template: Template = 'oval';
+  private pendingBoard: import('../board/board').Board & { name: string } | null = null;
+  private trackOffset = 20;
+  private paper: 'a4' | 'letter' = 'a4';
+  private mapURL = '';
+
+  constructor(private app: App, private ed: Editor2D, public v3: View3D, private tabsEl: HTMLElement, private panelEl: HTMLElement) {
+    this.renderTabs();
+    app.on((k) => {
+      const relevant: Record<TabId, string[]> = {
+        project: ['project'], board: ['board', 'project'], terrain: ['terrain', 'project'],
+        track: ['layout', 'selection', 'project', 'settings'], fit: ['settings', 'preview', 'build', 'project', 'selection'],
+        models: ['models', 'selection', 'project'], print: ['build', 'settings', 'project', 'selection'], export: ['build', 'project'],
+      };
+      if (relevant[this.tab].some((r) => k.has(r as any))) this.render();
+    });
+    this.render();
+  }
+
+  show(t: TabId) { this.tab = t; this.renderTabs(); this.render(); }
+
+  private renderTabs() {
+    this.tabsEl.replaceChildren(...TABS.map(([id, label]) => el('button', { role: 'tab', 'aria-selected': String(id === this.tab), onclick: () => this.show(id) }, label)));
+  }
+
+  render() {
+    const scroll = this.panelEl.scrollTop;
+    const fn = { project: this.projectTab, board: this.boardTab, terrain: this.terrainTab, track: this.trackTab, fit: this.fitTab, models: this.modelsTab, print: this.printTab, export: this.exportTab }[this.tab];
+    this.panelEl.replaceChildren(...(fn.call(this).filter(Boolean) as Node[]));
+    this.panelEl.scrollTop = scroll;
+  }
+
+  // ---------------- Project ----------------
+  private projectTab(): Nodes {
+    const app = this.app, p = app.project;
+    return [
+      h3('Project'),
+      textRow('Name', p.name, (v) => app.edit(['project'], (q) => { q.name = v; })),
+      selRow<Scale>('Scale', p.scale, [['N', 'N (1:160)'], ['HO', 'HO (1:87)']], (v) => {
+        if (v === p.scale) return;
+        if (p.layout.pieces.length && !confirm('Changing scale starts a new layout (track pieces are scale specific). Continue?')) { this.render(); return; }
+        const d = defaultProject(v);
+        app.edit(['project', 'layout', 'settings', 'board', 'terrain'], (q) => { q.scale = v; q.layout = { pieces: [] }; q.inventory = d.inventory; q.fit = defaultFit(app.cat); q.fit = d.fit; q.print.cell = d.print.cell; });
+      }),
+      el('div', { class: 'btns' },
+        btn('New project', () => { if (confirm('Start a new project? Unsaved changes are kept only in autosave until you save a file.')) app.replaceProject(defaultProject(p.scale), new Map()); }),
+        btn('Open .landscape…', async () => {
+          const f = await pickFile('.landscape,.zip'); if (!f) return;
+          try { app.openFile(new Uint8Array(await f.arrayBuffer())); app.setStatus(`Opened ${f.name}`); } catch (e) { alert((e as Error).message); }
+        }),
+        btn('Save .landscape', () => download(`${p.name.replace(/[^\w.-]+/g, '_')}.landscape`, app.saveFile()), 'primary'),
+      ),
+      hint('A .landscape file is a zip holding the settings, layout, imported models and heightmap. Your work is also autosaved in this browser.'),
+      h3('Keyboard'),
+      el('div', { class: 'muted' }, 'R rotate · Shift+R rotate back · F flip / swap hand · Delete remove · Ctrl+Z undo · Ctrl+Y redo · Esc stop placing. Middle- or right-drag pans, scroll zooms.'),
+    ];
+  }
+
+  // ---------------- Board ----------------
+  private boardTab(): Nodes {
+    const app = this.app, p = app.project, b = p.board;
+    const out: Nodes = [h3('Mounting board'), selRow('Board source', b.mode, [['parametric', 'Dimensions'], ['imported', 'Uploaded file']], (v) => app.edit(['board'], (q) => { q.board.mode = v; }))];
+    if (b.mode === 'parametric') {
+      out.push(
+        numRow('Width (east-west)', b.spec.width, (v) => app.edit(['board'], (q) => { q.board.spec.width = v; }), { unit: 'mm', min: 100 }),
+        numRow('Length (north-south)', b.spec.length, (v) => app.edit(['board'], (q) => { q.board.spec.length = v; }), { unit: 'mm', min: 100 }),
+      );
+      ['South-west', 'South-east', 'North-east', 'North-west'].forEach((name, i) => {
+        const c = b.spec.corners[i] ?? { style: 'square' };
+        const size = c.style === 'round' ? c.radius : c.style === 'chamfer' ? c.size : 0;
+        const setCorner = (cs: CornerStyle) => app.edit(['board'], (q) => { q.board.spec.corners[i] = cs; for (let k = 0; k < 4; k++) q.board.spec.corners[k] ??= { style: 'square' }; });
+        out.push(el('div', { class: 'row' }, el('label', {}, `${name} corner`),
+          el('div', { style: 'display:grid;grid-template-columns:1fr 60px;gap:4px' },
+            (() => { const s = el('select', {}, ...[['square', 'Square'], ['round', 'Rounded'], ['chamfer', 'Chamfer']].map(([v, l]) => el('option', { value: v, selected: v === c.style }, l))) as HTMLSelectElement; s.onchange = () => setCorner(s.value === 'round' ? { style: 'round', radius: size || 50 } : s.value === 'chamfer' ? { style: 'chamfer', size: size || 50 } : { style: 'square' }); return s; })(),
+            (() => { const n = el('input', { type: 'number', value: String(size), disabled: c.style === 'square' }) as HTMLInputElement; n.onchange = () => { const v = parseFloat(n.value); setCorner(c.style === 'round' ? { style: 'round', radius: v } : { style: 'chamfer', size: v }); }; return n; })())));
+      });
+    } else {
+      out.push(
+        el('div', { class: 'btns' }, btn('Upload STL / 3MF / SVG / DXF…', () => this.importBoard(), 'primary')),
+        hint('For a model, the app takes the outline of its highest large flat top surface (holes included), falling back to its silhouette. Small holes and pins on the board become fixing positions.'),
+      );
+      if (this.pendingBoard) {
+        const pb = this.pendingBoard;
+        const bb = pb.rings[0].reduce((a, q) => ({ x: Math.max(a.x, q[0]), y: Math.max(a.y, q[1]) }), { x: 0, y: 0 });
+        out.push(el('div', { class: 'item selected' }, `${pb.name}: ${bb.x.toFixed(0)} × ${bb.y.toFixed(0)} mm, ${pb.rings.length - 1} cut-out(s), ${pb.holes.filter((h) => h.kind !== 'pin').length} hole(s), ${pb.holes.filter((h) => h.kind === 'pin').length} pin(s)`),
+          el('div', { class: 'btns' }, btn('Use this outline', () => { app.edit(['board'], (q) => { q.board.imported = pb; q.board.mode = 'imported'; }); this.pendingBoard = null; }, 'primary'), btn('Discard', () => { this.pendingBoard = null; app.changed(['board']); })));
+      } else if (b.imported) out.push(el('div', { class: 'muted' }, `Using ${b.imported.name} (${b.imported.holes.length} holes/pins detected)`));
+    }
+    out.push(
+      h3('Margins'),
+      numRow('Shrink outline by', b.shrink, (v) => app.edit(['board'], (q) => { q.board.shrink = Math.max(0, v); }), { unit: 'mm', hint: 'Optional edge margin: the landscape stops this far inside the board edge.' }),
+      numRow('Track distance from edge', b.trackMargin, (v) => app.edit(['settings'], (q) => { q.board.trackMargin = v; }), { unit: 'mm' }),
+    );
+    const { w, l } = app.boardSize();
+    out.push(el('div', { class: 'muted' }, `Landscape outline: ${w.toFixed(0)} × ${l.toFixed(0)} mm`));
+    return out;
+  }
+
+  private async importBoard() {
+    const f = await pickFile('.stl,.3mf,.svg,.dxf'); if (!f) return;
+    const app = this.app;
+    try {
+      const n = f.name.toLowerCase();
+      let board;
+      if (n.endsWith('.svg')) board = boardFromSVG(await f.text());
+      else if (n.endsWith('.dxf')) board = boardFromDXF(await f.text());
+      else {
+        const r = boardFromMesh(app.wasm!, readMeshFile(f.name, await f.arrayBuffer()));
+        board = r.board;
+        app.setStatus(r.method === 'top-surface' ? `Found the top surface at z = ${r.topZ.toFixed(1)} mm` : 'No large flat top found; used the silhouette');
+      }
+      this.pendingBoard = { ...board, name: f.name };
+      // preview the outline in the editor
+      const keep = app.project.board.imported;
+      app.project.board.imported = this.pendingBoard;
+      app.project.board.mode = 'imported';
+      app.changed(['board']);
+      app.project.board.imported = keep ?? this.pendingBoard;
+    } catch (e) { alert(`Could not read the board: ${(e as Error).message}`); }
+  }
+
+  // ---------------- Terrain ----------------
+  private terrainTab(): Nodes {
+    const app = this.app, t = app.project.terrain;
+    const set = (fn: (q: typeof t) => void) => app.edit(['terrain'], (q) => fn(q.terrain));
+    const out: Nodes = [h3('Terrain'), selRow('Source', t.source, [['generated', 'Generated'], ['heightmap', 'Heightmap / elevation file'], ['flat', 'Flat']], (v) => set((q) => { q.source = v; }))];
+    if (t.source === 'flat') out.push(numRow('Ground height', t.flatHeight, (v) => set((q) => { q.flatHeight = v; }), { unit: 'mm' }));
+    if (t.source === 'generated') {
+      const n = t.noise;
+      out.push(
+        el('div', { class: 'row' }, el('label', {}, 'Seed'), el('div', { style: 'display:grid;grid-template-columns:1fr auto;gap:4px' },
+          (() => { const i = el('input', { type: 'number', value: String(n.seed) }) as HTMLInputElement; i.onchange = () => set((q) => { q.noise.seed = parseInt(i.value, 10) || 0; }); return i; })(),
+          btn('🎲', () => set((q) => { q.noise.seed = Math.floor(Math.random() * 1e6); }), '', 'Random seed'))),
+        numRow('Lowest ground', n.baseHeight, (v) => set((q) => { q.noise.baseHeight = v; }), { unit: 'mm' }),
+        numRow('Max height above that', n.maxHeight, (v) => set((q) => { q.noise.maxHeight = v; }), { unit: 'mm' }),
+        numRow('Feature size', n.scale, (v) => set((q) => { q.noise.scale = Math.max(20, v); }), { unit: 'mm' }),
+        sliderRow('Roughness', n.roughness, 0.2, 0.8, 0.05, (v) => set((q) => { q.noise.roughness = v; })),
+        sliderRow('Ridges', n.ridge, 0, 1, 0.05, (v) => set((q) => { q.noise.ridge = v; })),
+        sliderRow('Mountain mask', n.mountainMask, 0, 1, 0.05, (v) => set((q) => { q.noise.mountainMask = v; })),
+        sliderRow('Octaves', n.octaves, 1, 8, 1, (v) => set((q) => { q.noise.octaves = v; })),
+      );
+    }
+    if (t.source === 'heightmap') {
+      out.push(el('div', { class: 'btns' }, btn('Load PNG / GeoTIFF…', () => this.importHeightmap(), 'primary')),
+        hint('Hand-made: 8- or 16-bit greyscale PNG (white = high). Real-world: a GeoTIFF from SRTM, USGS 3DEP or similar, already cropped to the area.'));
+      const hm = t.heightmap;
+      if (hm) {
+        out.push(el('div', { class: 'muted' }, `${hm.name}: ${hm.width} × ${hm.height} px${hm.geo ? `, elevation ${hm.geo.min.toFixed(0)}–${hm.geo.max.toFixed(0)} m` : ''}`),
+          selRow<FitMode>('Fit to board', hm.fit, [['stretch', 'Stretch'], ['fit', 'Fit (keep aspect, pad)'], ['crop', 'Crop (keep aspect, fill)']], (v) => set((q) => { q.heightmap!.fit = v; })),
+          numRow('Vertical scale (full range)', hm.vertical, (v) => set((q) => { q.heightmap!.vertical = v; }), { unit: 'mm', hint: hm.geo ? `True ${app.project.scale} scale would be ${((hm.geo.max - hm.geo.min) * 1000 / app.cat.ratio).toFixed(0)} mm; most layouts exaggerate or compress this.` : undefined }),
+          numRow('Base / sea level', hm.base, (v) => set((q) => { q.heightmap!.base = v; }), { unit: 'mm' }));
+      }
+    }
+    out.push(
+      h3('Brushes'),
+      el('div', { class: 'btns' }, ...(['raise', 'lower', 'smooth', 'flatten'] as const).map((k) => btn(k[0].toUpperCase() + k.slice(1), () => { this.ed.brush.kind = k; this.ed.setTool('brush'); this.render(); }, this.ed.tool === 'brush' && this.ed.brush.kind === k ? 'active' : ''))),
+      sliderRow('Radius (mm)', this.ed.brush.radius, 5, 200, 5, (v) => { this.ed.brush.radius = v; }),
+      sliderRow('Strength', this.ed.brush.strength, 0.1, 5, 0.1, (v) => { this.ed.brush.strength = v; }),
+      el('div', { class: 'btns' }, btn('Stop brushing', () => { this.ed.setTool('select'); this.render(); }), btn('Clear brush edits', () => set((q) => { q.editsAsset = undefined; }))),
+      hint('Paint in the 2D view. Edits are stored on top of the generated or imported terrain.'),
+      h3('Resolution'),
+      numRow('Mesh cell size', app.project.print.cell, (v) => app.edit(['terrain', 'settings'], (q) => { q.print.cell = Math.max(0.5, v); q.terrain.editsAsset = undefined; }), { unit: 'mm', hint: 'Smaller is smoother but slower to build. Changing it clears brush edits.' }),
+    );
+    return out;
+  }
+
+  private async importHeightmap() {
+    const f = await pickFile('.png,.tif,.tiff'); if (!f) return;
+    try {
+      const img = await decodeHeightmapFile(f.name, await f.arrayBuffer());
+      const id = uid('hm');
+      this.app.assets.set(id, packFloats(img.data));
+      const geo = 'minElevation' in img ? { min: (img as any).minElevation as number, max: (img as any).maxElevation as number } : undefined;
+      const vertical = geo ? Math.min(120, Math.max(20, ((geo.max - geo.min) * 1000) / this.app.cat.ratio)) : 60;
+      this.app.edit(['terrain'], (q) => { q.terrain.heightmap = { asset: id, name: f.name, width: img.width, height: img.height, fit: 'stretch', vertical, base: q.fit.formationHeight * 0.75, geo }; q.terrain.source = 'heightmap'; q.terrain.editsAsset = undefined; });
+      this.app.setStatus(`Loaded ${f.name} (${img.bitDepth}-bit)`);
+    } catch (e) { alert((e as Error).message); }
+  }
+
+  // ---------------- Track ----------------
+  private trackTab(): Nodes {
+    const app = this.app, cat = app.cat, p = app.project;
+    const chk = checkLayout(cat, p.layout, p.inventory, app.board.rings, p.board.trackMargin);
+    const invText = Object.entries(p.inventory).map(([k, v]) => `${k} x${v}`).join('\n');
+    const ta = el('textarea', {}, invText) as HTMLTextAreaElement;
+    const invMsg = el('div', { class: 'muted' });
+    ta.addEventListener('change', () => {
+      const r = parseInventory(cat, ta.value);
+      if (r.unknown.length) invMsg.textContent = `Not recognised: ${r.unknown.join(', ')}`;
+      app.edit(['layout'], (q) => { q.inventory = r.inventory; });
+    });
+    const out: Nodes = [
+      h3('Inventory'), ta, invMsg, hint('One part number per line with a quantity of packs, e.g. "20-000 x2".'),
+      h3('Tools'),
+      el('div', { class: 'btns' },
+        btn('Select', () => this.ed.setTool('select'), this.ed.tool === 'select' ? 'active' : ''),
+        btn('Measure', () => this.ed.setTool('measure'), this.ed.tool === 'measure' ? 'active' : ''),
+        btn('Pin measurement', () => this.ed.pinMeasure()),
+        btn('Undo', () => app.undo(), '', 'Ctrl+Z'), btn('Redo', () => app.redo(), '', 'Ctrl+Y'),
+      ),
+      h3('Place a piece'),
+      el('div', { class: 'palette' }, ...Object.entries(cat.parts).map(([pn, part]) => {
+        const piece = part.contents[0].piece;
+        return el('button', { class: this.ed.armed === piece ? 'active' : '', onclick: () => { this.ed.arm(piece); this.render(); }, title: part.name },
+          `${pn} ${piece}`, el('small', {}, `${part.name}${part.verified ? '' : ' · unverified'}`));
+      })),
+      hint('Click near an open end (orange arrow) to join it. R cycles which end joins, F flips a curve or swaps a turnout\'s hand.'),
+    ];
+    // selection
+    const sel = app.selection?.kind === 'piece' ? p.layout.pieces.find((x) => x.id === (app.selection as any).id) : null;
+    if (sel) {
+      const def = cat.pieces[sel.piece];
+      out.push(h3(`Selected: ${sel.piece}`),
+        el('div', { class: 'btns' }, btn('Rotate (R)', () => this.ed.rotate()), btn(def.kind === 'turnout' ? 'Swap hand (F)' : 'Flip (F)', () => this.ed.flip()), btn('Delete', () => this.ed.deleteSelection())),
+        chkRow('Pinned (kept by auto-fill)', !!sel.pinned, (v) => app.edit(['layout'], (q) => { q.layout.pieces.find((x) => x.id === sel.id)!.pinned = v; })),
+        selRow<SectionMode>('Section', sel.section ?? 'auto', [['auto', 'Auto'], ['tunnel', 'Force tunnel'], ['cut', 'Force open cut']], (v) => app.edit(['layout'], (q) => { q.layout.pieces.find((x) => x.id === sel.id)!.section = v; })),
+        def.kind === 'turnout' ? el('div', { class: 'muted' }, `Motor on the ${(def as TurnoutDef).motorSide === 'L' ? 'left' : 'right'}; a wire hole is added under it.`) : null);
+    }
+    // checks
+    const gapTxt = chk.gaps.map((g) => `${g.distance.toFixed(1)} mm / ${g.angle.toFixed(1)}°`).join(', ');
+    out.push(h3('Checks'), el('ul', {},
+      el('li', { class: chk.closed ? 'good' : 'warn' }, chk.closed ? 'Loop closes' : `${chk.openEnds.length} open end(s)${gapTxt ? `; nearest gaps ${gapTxt}` : ''}`),
+      el('li', { class: chk.overlaps.length ? 'bad' : 'good' }, chk.overlaps.length ? `${chk.overlaps.length} overlap(s) (red)` : 'No overlaps'),
+      el('li', { class: chk.outside.length ? 'bad' : 'good' }, chk.outside.length ? `${chk.outside.length} piece(s) outside the board or within ${p.board.trackMargin} mm of the edge` : 'Track inside the board margin'),
+      el('li', { class: chk.inventory.exceeded ? 'bad' : 'good' }, chk.inventory.exceeded ? 'Uses more pieces than you own' : 'Within your inventory'),
+    ));
+    out.push(el('table', {}, el('tr', {}, el('th', {}, 'Piece'), el('th', { class: 'num' }, 'Used'), el('th', { class: 'num' }, 'Owned'), el('th', { class: 'num' }, 'Short')),
+      ...chk.inventory.rows.filter((r) => r.used || r.owned).map((r) => el('tr', {}, el('td', {}, r.piece), el('td', { class: 'num' }, String(r.used)), el('td', { class: 'num' }, String(r.owned)), el('td', { class: `num ${r.short ? 'bad' : ''}` }, String(r.short))))));
+    // auto layout
+    out.push(h3('Auto layout'),
+      selRow<Template>('Template', this.template, [['oval', 'Oval'], ['oval-siding', 'Oval with passing siding'], ['dogbone', 'Dogbone'], ['figure8', 'Figure-8 at grade (needs a 90° crossing)']], (v) => { this.template = v; }),
+      el('div', { class: 'btns' },
+        btn('Find loops', () => {
+          app.setStatus('Searching…');
+          setTimeout(() => {
+            this.candidates = autoLoop(cat, this.template, p.inventory, app.board.rings, p.board.trackMargin);
+            app.setStatus(`${this.candidates.length} candidate(s)`);
+            this.render();
+          }, 10);
+        }, 'primary'),
+        btn('Fill gaps (hybrid)', () => {
+          const r = hybridFill(cat, p.layout, p.inventory);
+          app.edit(['layout'], (q) => { q.layout = { pieces: r.layout.pieces.map((x) => ({ ...x })) }; });
+          app.setStatus(`Filled ${r.filled} gap(s)${r.unfilled ? `, ${r.unfilled} could not be filled from your inventory` : ''}`);
+        }),
+        btn('Clear layout', () => { if (confirm('Remove all track?')) app.edit(['layout'], (q) => { q.layout = { pieces: [] }; }); }),
+      ),
+      hint('Loops use only pieces you own and must fit inside the board margin. Hybrid keeps pinned pieces and fills between open ends.'));
+    if (this.candidates.length) out.push(el('div', { class: 'list' }, ...this.candidates.map((c) => el('div', { class: 'item', onclick: () => app.edit(['layout'], (q) => { q.layout = { pieces: c.layout.pieces.map((x) => ({ ...x, pinned: false })) }; }) },
+      el('strong', {}, c.description), el('div', { class: 'muted' }, `${c.layout.pieces.length} pieces · fills ${c.score.toFixed(0)} · closure ${c.closureError.toFixed(2)} mm · click to use`)))));
+    return out;
+  }
+
+  // ---------------- Fit ----------------
+  private fitTab(): Nodes {
+    const app = this.app, f = app.project.fit, lids = app.project.lids;
+    const set = (fn: (q: typeof f) => void) => app.edit(['settings'], (q) => fn(q.fit));
+    const lv = levelsFor(app.cat, f);
+    const out: Nodes = [
+      h3('Track bed'),
+      numRow('Ground level at the track', f.formationHeight, (v) => set((q) => { q.formationHeight = v; }), { unit: 'mm' }),
+      numRow('Roadbed seat depth', f.seatDepth, (v) => set((q) => { q.seatDepth = v; }), { unit: 'mm' }),
+      numRow('Seat fit tolerance (each side)', f.seatTolerance, (v) => set((q) => { q.seatTolerance = v; }), { unit: 'mm' }),
+      numRow('Shoulder', f.shoulder, (v) => set((q) => { q.shoulder = v; }), { unit: 'mm' }),
+      numRow('Bank angle', f.bankAngle, (v) => set((q) => { q.bankAngle = Math.min(80, Math.max(10, v)); }), { unit: '°' }),
+      el('div', { class: 'muted' }, `Rail top ${lv.railTop.toFixed(1)} mm · bore ${(2 * lv.boreHalfWidth).toFixed(0)} mm wide, apex ${lv.boreTop.toFixed(1)} mm above the board`),
+      h3('Tunnels'),
+      el('div', { class: 'btns' }, btn('Add tunnel…', () => this.ed.setTool('tunnel'), this.ed.tool === 'tunnel' ? 'active primary' : 'primary')),
+      hint(`Click on the track in the 2D view to drop a tunnel. Track inside it always becomes tunnel, and the terrain is raised to at least ${(lv.boreTop + f.roofMin + 2).toFixed(0)} mm there so there's a mountain to bore through. Drag to move, R to turn, Delete to remove.`),
+      ...this.tunnelList(),
+      numRow('Mountain slope', f.mountainSlope ?? 45, (v) => set((q) => { q.mountainSlope = Math.min(75, Math.max(15, v)); }), { unit: '°', hint: 'How steeply a raised tunnel mountain falls away. Also used for pieces set to "Force tunnel".' }),
+      numRow('Minimum roof over the bore', f.roofMin, (v) => set((q) => { q.roofMin = v; }), { unit: 'mm' }),
+      numRow('Clearance margin', f.clearanceMargin, (v) => set((q) => { q.clearanceMargin = v; }), { unit: 'mm' }),
+      numRow('Shortest tunnel', f.minTunnel, (v) => set((q) => { q.minTunnel = v; }), { unit: 'mm', hint: 'Shorter tunnels become cuts.' }),
+      numRow('Shortest cut between tunnels', f.minCut, (v) => set((q) => { q.minCut = v; }), { unit: 'mm', hint: 'Shorter gaps join the tunnels.' }),
+      selRow('Tunnel lid', lids.mode, [['removable', 'Removable (lift-off lid)'], ['solid', 'One solid piece']], (v) => app.edit(['settings'], (q) => { q.lids.mode = v; })),
+    ];
+    if (lids.mode === 'removable') out.push(
+      numRow('Lid overlap beyond bore', lids.margin, (v) => app.edit(['settings'], (q) => { q.lids.margin = v; }), { unit: 'mm' }),
+      numRow('Register pin diameter', lids.pinDiameter, (v) => app.edit(['settings'], (q) => { q.lids.pinDiameter = v; }), { unit: 'mm' }),
+      chkRow('Finger notch', lids.notch, (v) => app.edit(['settings'], (q) => { q.lids.notch = v; })),
+    );
+    out.push(chkRow('Export portal faces', app.project.print.portals, (v) => app.edit(['settings'], (q) => { q.print.portals = v; })));
+    out.push(el('div', { class: 'btns' }, btn(app.buildState.running ? 'Working…' : 'Preview fit and tiles', () => app.runPreview(), 'primary')),
+      hint('The preview flattens the track bed, decides tunnels vs cuts and lays out the tiles. Tunnels show brown in the 2D view.'));
+    if (app.preview) {
+      const runs = app.preview.fit.runs;
+      out.push(el('div', { class: 'muted' }, `${runs.length} tunnel(s)${runs.length ? `: ${runs.map((r) => `${r.length.toFixed(0)} mm`).join(', ')}` : ''} · ${app.preview.tiling.tiles.length} tiles`));
+    }
+    out.push(this.progressEl());
+    return out;
+  }
+
+  private tunnelList(): Nodes {
+    const app = this.app, ts = app.project.tunnels;
+    if (!ts.length) return [el('div', { class: 'muted' }, 'No tunnel objects yet. Tunnels also form on their own where natural ground over the track is high enough.')];
+    const out: Nodes = [el('div', { class: 'list' }, ...ts.map((t, i) => el('div', { class: `item ${app.selection?.kind === 'tunnel' && app.selection.id === t.id ? 'selected' : ''}`, onclick: () => app.select({ kind: 'tunnel', id: t.id }) },
+      `Tunnel ${i + 1}: ${t.length.toFixed(0)} × ${t.width.toFixed(0)} mm`)))];
+    const t = app.selection?.kind === 'tunnel' ? ts.find((x) => x.id === (app.selection as any).id) : undefined;
+    if (t) {
+      const set = (fn: (q: TunnelObject) => void) => app.edit(['settings'], (p) => { const x = p.tunnels.find((y) => y.id === t.id); if (x) fn(x); });
+      out.push(
+        numRow('Length (along the track)', t.length, (v) => set((q) => { q.length = Math.max(20, v); }), { unit: 'mm' }),
+        numRow('Width', t.width, (v) => set((q) => { q.width = Math.max(20, v); }), { unit: 'mm', hint: 'Track inside the outline is tunnel; the mountain slopes away beyond it.' }),
+        numRow('Rotation', t.rot, (v) => set((q) => { q.rot = v; }), { unit: '°' }),
+        el('div', { class: 'btns' }, btn('Delete tunnel', () => { app.edit(['settings'], (p) => { p.tunnels = p.tunnels.filter((x) => x.id !== t.id); }); app.select(null); })),
+      );
+    }
+    return out;
+  }
+
+  private progressEl(): Node {
+    const b = this.app.buildState;
+    return el('div', {}, el('div', { class: 'progress' }, el('div', { style: `width:${(b.frac * 100).toFixed(0)}%` })),
+      el('div', { class: b.error ? 'bad' : 'muted' }, b.error ?? b.msg),
+      b.running ? btn('Cancel', () => this.app.cancelBuild()) : null);
+  }
+
+  // ---------------- Models ----------------
+  private modelsTab(): Nodes {
+    const app = this.app, p = app.project;
+    const out: Nodes = [h3('Model library'),
+      el('div', { class: 'btns' }, btn('Import STL / 3MF / OBJ…', () => this.importModel(), 'primary'),
+        ...(['box', 'cylinder', 'wedge'] as ModelShape[]).map((s) => btn(`+ ${s}`, () => this.addModel({ shape: s, name: s })))),
+      el('div', { class: 'list' }, ...p.models.library.map((m) => el('div', { class: 'item' }, el('strong', {}, m.name), el('div', { class: 'muted' }, `${m.tris} triangles${m.repaired ? ` · ${m.repaired}` : ''}`),
+        el('div', { class: 'btns' }, btn('Place', () => this.addModel({ asset: m.asset, name: m.name })), btn('Remove', () => app.edit(['models'], (q) => { q.models.library = q.models.library.filter((x) => x.id !== m.id); q.models.placed = q.models.placed.filter((x) => x.asset !== m.asset); })))))),
+      h3('Placed'),
+      el('div', { class: 'list' }, ...p.models.placed.map((m) => el('div', { class: `item ${app.selection?.kind === 'model' && app.selection.id === m.id ? 'selected' : ''}`, onclick: () => app.select({ kind: 'model', id: m.id }) },
+        `${m.name} · ${m.mode === 'add' ? 'additive' : 'subtractive'}${m.separate ? ' · separate part' : ''}`))),
+    ];
+    const m = app.selection?.kind === 'model' ? p.models.placed.find((x) => x.id === (app.selection as any).id) : undefined;
+    if (m) out.push(...this.modelForm(m));
+    return out;
+  }
+
+  private addModel(o: { shape?: ModelShape; asset?: string; name: string }) {
+    const app = this.app;
+    const { w, l } = app.boardSize();
+    const m: PlacedModel = {
+      id: uid('mdl'), name: o.name, asset: o.asset, shape: o.shape, size: [40, 30, 20], pos: [w / 2, l / 2, 0], rot: [0, 0, 0], scale: [1, 1, 1],
+      mode: 'add', extendBase: true, sink: 0, separate: false, clearance: null, depthLimit: app.project.print.minFloor, protectTrack: true, hullFallback: false,
+    };
+    m.pos[2] = this.groundUnder(m);
+    app.edit(['models'], (q) => q.models.placed.push(m));
+    app.select({ kind: 'model', id: m.id });
+  }
+
+  private groundUnder(m: PlacedModel): number {
+    const g = this.app.preview?.fittedGrid ?? this.app.terrain;
+    const lb = localBounds(this.app, m);
+    const lift = lb ? -lb.min[2] * m.scale[2] : 0;
+    return sample(g, m.pos[0], m.pos[1]) + lift;
+  }
+
+  private async importModel() {
+    const f = await pickFile('.stl,.3mf,.obj'); if (!f) return;
+    const app = this.app;
+    try {
+      const tm = readMeshFile(f.name, await f.arrayBuffer());
+      let repaired: string | undefined;
+      try { const r = manifoldFromTriMesh(app.wasm!, tm, false); repaired = r.message; r.manifold.delete(); }
+      catch { repaired = 'not watertight: enable the convex-hull fallback or repair it'; }
+      const asset = uid('mesh');
+      app.assets.set(asset, packMesh(tm));
+      app.edit(['models'], (q) => q.models.library.push({ id: uid('lib'), name: f.name.replace(/\.[^.]+$/, ''), asset, tris: tm.indices.length / 3, repaired }));
+      this.addModel({ asset, name: f.name.replace(/\.[^.]+$/, '') });
+    } catch (e) { alert((e as Error).message); }
+  }
+
+  private modelForm(m: PlacedModel): Nodes {
+    const app = this.app;
+    const set = (fn: (q: PlacedModel) => void) => app.edit(['models'], (p) => { const x = p.models.placed.find((y) => y.id === m.id); if (x) fn(x); });
+    const vec = (label: string, v: Vec3, apply: (q: PlacedModel, i: number, val: number) => void, unit: string) =>
+      el('div', { class: 'row' }, el('label', {}, `${label} (${unit})`), el('div', { style: 'display:grid;grid-template-columns:repeat(3,1fr);gap:3px' },
+        ...v.map((val, i) => { const n = el('input', { type: 'number', value: String(+val.toFixed(2)), step: 'any', title: 'xyz'[i] }) as HTMLInputElement; n.onchange = () => set((q) => apply(q, i, parseFloat(n.value))); return n; })));
+    const out: Nodes = [h3(`Selected: ${m.name}`),
+      textRow('Name', m.name, (v) => set((q) => { q.name = v; })),
+      selRow('Mode', m.mode, [['add', 'Additive (joined to terrain)'], ['sub', 'Subtractive (cut out)']], (v) => set((q) => { q.mode = v; })),
+      vec('Position', m.pos, (q, i, v) => { q.pos[i] = v; }, 'mm'),
+      vec('Rotation', m.rot, (q, i, v) => { q.rot[i] = v; }, '°'),
+      vec('Scale', m.scale, (q, i, v) => { q.scale[i] = v; }, '×'),
+    ];
+    if (m.shape) out.push(vec('Size', m.size, (q, i, v) => { q.size[i] = Math.max(0.5, v); }, 'mm'));
+    out.push(h3('Snap'),
+      el('div', { class: 'btns' },
+        btn('Drop to ground', () => set((q) => { q.pos[2] = this.groundUnder(q); })),
+        btn('Tilt to slope', () => set((q) => {
+          const g = app.preview?.fittedGrid ?? app.terrain, e = 10;
+          const dx = (sample(g, q.pos[0] + e, q.pos[1]) - sample(g, q.pos[0] - e, q.pos[1])) / (2 * e);
+          const dy = (sample(g, q.pos[0], q.pos[1] + e) - sample(g, q.pos[0], q.pos[1] - e)) / (2 * e);
+          q.rot[0] = (Math.atan(dy) * 180) / Math.PI; q.rot[1] = (-Math.atan(dx) * 180) / Math.PI;
+        })),
+        btn('Beside track', () => this.snapToTrack(m)),
+        btn('To board edge', () => this.snapToEdge(m)),
+        btn('Stack on nearest model', () => this.stackOnModel(m)),
+      ),
+      numRow('Track offset (centre to centre)', this.trackOffset, (v) => { this.trackOffset = v; }, { unit: 'mm' }),
+      h3('Options'));
+    if (m.mode === 'add') out.push(
+      chkRow('Extend base to ground', m.extendBase, (v) => set((q) => { q.extendBase = v; })),
+      numRow('Sink depth', m.sink, (v) => set((q) => { q.sink = v; }), { unit: 'mm' }),
+      chkRow('Print as separate part', m.separate, (v) => set((q) => { q.separate = v; }), 'Exported on its own, with a matching pocket in the terrain.'),
+    );
+    if (m.mode === 'sub' || m.separate) out.push(
+      numRow('Fit clearance', m.clearance ?? app.project.print.tolerance, (v) => set((q) => { q.clearance = v; }), { unit: 'mm' }),
+    );
+    if (m.mode === 'sub') out.push(numRow('Stop cut above tile floor', m.depthLimit, (v) => set((q) => { q.depthLimit = v; }), { unit: 'mm' }));
+    out.push(
+      chkRow('Protect the track', m.protectTrack, (v) => set((q) => { q.protectTrack = v; }), 'When on, the model can never block the track or the train clearance.'),
+      m.asset ? chkRow('Use convex hull if not watertight', m.hullFallback, (v) => set((q) => { q.hullFallback = v; })) : null,
+      el('div', { class: 'btns' }, btn('Duplicate', () => { const c = { ...structuredClone(m), id: uid('mdl'), pos: [m.pos[0] + 20, m.pos[1] + 20, m.pos[2]] as Vec3 }; app.edit(['models'], (q) => q.models.placed.push(c)); app.select({ kind: 'model', id: c.id }); }),
+        btn('Delete', () => { app.edit(['models'], (q) => { q.models.placed = q.models.placed.filter((x) => x.id !== m.id); }); app.select(null); })),
+    );
+    return out;
+  }
+
+  private snapToTrack(m: PlacedModel) {
+    const app = this.app, cat = app.cat;
+    let best: { x: number; y: number; h: number } | null = null, bd = Infinity;
+    for (const wp of worldPieces(cat, app.project.layout)) for (const s of wp.paths) for (const q of sampleSeg(s, 2)) {
+      const d = Math.hypot(q.x - m.pos[0], q.y - m.pos[1]); if (d < bd) { bd = d; best = q; }
+    }
+    if (!best) { alert('No track placed yet'); return; }
+    const nx = -Math.sin((best.h * Math.PI) / 180), ny = Math.cos((best.h * Math.PI) / 180);
+    const side = Math.sign((m.pos[0] - best.x) * nx + (m.pos[1] - best.y) * ny) || 1;
+    const lv = levelsFor(cat, app.project.fit);
+    app.edit(['models'], (p) => { const q = p.models.placed.find((x) => x.id === m.id)!; q.pos[0] = best!.x + nx * this.trackOffset * side; q.pos[1] = best!.y + ny * this.trackOffset * side; q.rot[2] = best!.h; q.pos[2] = lv.formation; });
+  }
+
+  private snapToEdge(m: PlacedModel) {
+    const rings = this.app.board.rings;
+    let best: { p: Vec2; a: Vec2; b: Vec2 } | null = null, bd = Infinity;
+    for (const r of rings) for (let i = 0; i < r.length; i++) {
+      const a = r[i], b = r[(i + 1) % r.length];
+      const d = distToSegment([m.pos[0], m.pos[1]], a, b);
+      if (d < bd) { bd = d; best = { p: [m.pos[0], m.pos[1]], a, b }; }
+    }
+    if (!best) return;
+    const { a, b } = best;
+    const L = dist(a, b); const ux = (b[0] - a[0]) / L, uy = (b[1] - a[1]) / L;
+    const t = Math.max(0, Math.min(L, (m.pos[0] - a[0]) * ux + (m.pos[1] - a[1]) * uy));
+    const lb = localBounds(this.app, m);
+    const half = lb ? ((lb.max[1] - lb.min[1]) / 2) * m.scale[1] : 10;
+    // inward normal of a CCW outer ring is to the left
+    const nx = -uy, ny = ux;
+    this.app.edit(['models'], (p) => { const q = p.models.placed.find((x) => x.id === m.id)!; q.pos[0] = a[0] + ux * t + nx * (half + 1); q.pos[1] = a[1] + uy * t + ny * (half + 1); q.rot[2] = (Math.atan2(uy, ux) * 180) / Math.PI; });
+  }
+
+  private stackOnModel(m: PlacedModel) {
+    const others = this.app.project.models.placed.filter((x) => x.id !== m.id);
+    if (!others.length) return;
+    const o = others.sort((a, b) => Math.hypot(a.pos[0] - m.pos[0], a.pos[1] - m.pos[1]) - Math.hypot(b.pos[0] - m.pos[0], b.pos[1] - m.pos[1]))[0];
+    const top = Math.max(...(worldCorners(this.app, o) ?? [[0, 0, 0]]).map((c) => c[2]));
+    const lb = localBounds(this.app, m);
+    this.app.edit(['models'], (p) => { const q = p.models.placed.find((x) => x.id === m.id)!; q.pos[0] = o.pos[0]; q.pos[1] = o.pos[1]; q.pos[2] = top - (lb ? lb.min[2] * q.scale[2] : 0); });
+  }
+
+  // ---------------- Print ----------------
+  private printTab(): Nodes {
+    const app = this.app, p = app.project;
+    const pr = p.printer, ps = p.print, j = p.joints, fx = p.fixing;
+    const S = (fn: (q: typeof p) => void) => app.edit(['settings'], fn);
+    const out: Nodes = [
+      h3('Printer'),
+      numRow('Bed X', pr.bedX, (v) => S((q) => { q.printer.bedX = v; }), { unit: 'mm' }),
+      numRow('Bed Y', pr.bedY, (v) => S((q) => { q.printer.bedY = v; }), { unit: 'mm' }),
+      numRow('Max height', pr.maxZ, (v) => S((q) => { q.printer.maxZ = v; }), { unit: 'mm' }),
+      numRow('Bed margin (brim)', pr.margin, (v) => S((q) => { q.printer.margin = v; }), { unit: 'mm' }),
+      h3('Print settings'),
+      numRow('Minimum floor', ps.minFloor, (v) => S((q) => { q.print.minFloor = v; }), { unit: 'mm' }),
+      numRow('Wall / roof thickness', ps.wall, (v) => S((q) => { q.print.wall = v; }), { unit: 'mm' }),
+      numRow('Fit tolerance', ps.tolerance, (v) => S((q) => { q.print.tolerance = v; }), { unit: 'mm' }),
+      chkRow('Hollow tiles', ps.hollow, (v) => S((q) => { q.print.hollow = v; }), 'Shell plus internal ribs, open underneath with a solid bottom rim.'),
+      ps.hollow ? numRow('Rib spacing', ps.ribSpacing, (v) => S((q) => { q.print.ribSpacing = v; }), { unit: 'mm', hint: 'The shell bridges between ribs, so keep this at or below your printer\'s comfortable bridge length.' }) : null,
+      ps.hollow ? numRow('Rib thickness', ps.ribThickness, (v) => S((q) => { q.print.ribThickness = v; }), { unit: 'mm' }) : null,
+      numRow('Wire hole width', ps.wireHole, (v) => S((q) => { q.print.wireHole = v; }), { unit: 'mm' }),
+      chkRow('Underside labels', ps.labels, (v) => S((q) => { q.print.labels = v; })),
+      h3('Tile-to-tile joints'),
+      selRow<JointStyle>('Style', j.style, [['none', 'None'], ['pins', 'Alignment pins'], ['puzzle', 'Puzzle tabs'], ['magnets', 'Magnets']], (v) => S((q) => { q.joints.style = v; })),
+    ];
+    if (j.style === 'pins') out.push(
+      numRow('Pin diameter', j.pins.diameter, (v) => S((q) => { q.joints.pins.diameter = v; }), { unit: 'mm' }),
+      numRow('Pin length', j.pins.length, (v) => S((q) => { q.joints.pins.length = v; }), { unit: 'mm' }),
+      numRow('Spacing', j.pins.spacing, (v) => S((q) => { q.joints.pins.spacing = v; }), { unit: 'mm' }),
+      numRow('Clearance', j.pins.clearance, (v) => S((q) => { q.joints.pins.clearance = v; }), { unit: 'mm' }),
+      chkRow('Print the pins', j.pins.printed, (v) => S((q) => { q.joints.pins.printed = v; }), 'Off = bought dowels or filament offcuts.'));
+    if (j.style === 'puzzle') out.push(
+      numRow('Tab size', j.puzzle.size, (v) => S((q) => { q.joints.puzzle.size = v; }), { unit: 'mm' }),
+      numRow('Tabs per edge', j.puzzle.perEdge, (v) => S((q) => { q.joints.puzzle.perEdge = Math.max(1, Math.round(v)); }), {}),
+      numRow('Clearance', j.puzzle.clearance, (v) => S((q) => { q.joints.puzzle.clearance = v; }), { unit: 'mm' }));
+    if (j.style === 'magnets') out.push(
+      numRow('Magnet diameter', j.magnets.diameter, (v) => S((q) => { q.joints.magnets.diameter = v; }), { unit: 'mm' }),
+      numRow('Magnet thickness', j.magnets.thickness, (v) => S((q) => { q.joints.magnets.thickness = v; }), { unit: 'mm' }),
+      numRow('Spacing', j.magnets.spacing, (v) => S((q) => { q.joints.magnets.spacing = v; }), { unit: 'mm' }),
+      numRow('Clearance', j.magnets.clearance, (v) => S((q) => { q.joints.magnets.clearance = v; }), { unit: 'mm' }),
+      numRow('Skin at the seam face', j.magnets.skin, (v) => S((q) => { q.joints.magnets.skin = v; }), { unit: 'mm' }));
+    out.push(h3('Fixing tiles to the board'),
+      selRow<FixingStyle>('Style', fx.style, [['glue', 'Glue'], ['screws', 'Screws from below'], ['pins', 'Locating pins']], (v) => S((q) => { q.fixing.style = v; })));
+    if (fx.style === 'glue') out.push(numRow('Bottom rim width', fx.glue.rimWidth, (v) => S((q) => { q.fixing.glue.rimWidth = v; }), { unit: 'mm' }));
+    if (fx.style === 'screws') out.push(
+      textRow('Screw', fx.screws.size, (v) => S((q) => { q.fixing.screws.size = v; })),
+      chkRow('Heat-set inserts', fx.screws.insert, (v) => S((q) => { q.fixing.screws.insert = v; })),
+      fx.screws.insert ? numRow('Insert hole diameter', fx.screws.insertDiameter, (v) => S((q) => { q.fixing.screws.insertDiameter = v; }), { unit: 'mm' }) : numRow('Pilot hole diameter', fx.screws.pilot, (v) => S((q) => { q.fixing.screws.pilot = v; }), { unit: 'mm' }),
+      fx.screws.insert ? numRow('Insert depth', fx.screws.insertDepth, (v) => S((q) => { q.fixing.screws.insertDepth = v; }), { unit: 'mm' }) : numRow('Boss depth', fx.screws.bossDepth, (v) => S((q) => { q.fixing.screws.bossDepth = v; }), { unit: 'mm' }),
+      numRow('Spacing', fx.screws.spacing, (v) => S((q) => { q.fixing.screws.spacing = v; }), { unit: 'mm' }),
+      chkRow("Use the board's holes", fx.screws.useBoardHoles, (v) => S((q) => { q.fixing.screws.useBoardHoles = v; }), `${app.board.holes.filter((h) => h.kind !== 'pin').length} found on the board`));
+    if (fx.style === 'pins') out.push(
+      numRow('Pin diameter', fx.pins.diameter, (v) => S((q) => { q.fixing.pins.diameter = v; }), { unit: 'mm' }),
+      numRow('Hole depth', fx.pins.depth, (v) => S((q) => { q.fixing.pins.depth = v; }), { unit: 'mm' }),
+      numRow('Clearance', fx.pins.clearance, (v) => S((q) => { q.fixing.pins.clearance = v; }), { unit: 'mm' }),
+      numRow('Spacing', fx.pins.spacing, (v) => S((q) => { q.fixing.pins.spacing = v; }), { unit: 'mm' }),
+      chkRow("Use the board's pins", fx.pins.useBoardHoles, (v) => S((q) => { q.fixing.pins.useBoardHoles = v; })));
+    if (fx.style !== 'glue') out.push(chkRow('Printed drilling-template pieces', fx.templatePieces, (v) => S((q) => { q.fixing.templatePieces = v; }), 'A 1:1 PDF template is always included.'));
+    out.push(h3('Build'), el('div', { class: 'btns' },
+      btn(app.buildState.running ? 'Building…' : 'Build all tiles', () => app.runBuild(), 'primary'),
+      app.preview ? btn('Build one tile…', () => { const id = prompt(`Tile id (${app.preview!.tiling.tiles.map((t) => t.id).join(', ')})`); if (id) app.runBuild([id.trim().toUpperCase()]); }) : null),
+      this.progressEl());
+    const b = app.build;
+    if (b) {
+      out.push(el('table', {}, el('tr', {}, el('th', {}, 'Part'), el('th', {}, 'Size (mm)'), el('th', {}, 'Fits')),
+        ...b.parts.map((part) => el('tr', { style: 'cursor:pointer', onclick: () => app.select({ kind: 'part', name: part.name }), class: app.selection?.kind === 'part' && app.selection.name === part.name ? 'good' : '' },
+          el('td', {}, `${part.name}${part.qty > 1 ? ` ×${part.qty}` : ''}`), el('td', {}, part.size.map((v) => v.toFixed(0)).join('×')),
+          el('td', { class: part.fits ? 'good' : 'bad' }, part.fits ? 'yes' : 'no')))));
+      const over = b.parts.filter((x) => x.overhangArea > 50);
+      if (over.length) out.push(el('div', { class: 'warn' }, `Overhangs steeper than 45° on: ${over.map((x) => `${x.name} (${x.overhangArea.toFixed(0)} mm²)`).join(', ')}`));
+      if (b.warnings.length) out.push(h3('Warnings'), el('ul', { class: 'warnings' }, ...b.warnings.map((w) => el('li', {}, w))));
+      out.push(h3('Hardware'), el('ul', {}, ...b.hardware.map((h) => el('li', {}, `${h.qty} × ${h.item}${h.note ? ` (${h.note})` : ''}`))));
+    }
+    return out;
+  }
+
+  // ---------------- Export ----------------
+  private exportTab(): Nodes {
+    const app = this.app, p = app.project;
+    const out: Nodes = [h3('Export'),
+      selRow('Mesh format', p.exportFormat, [['3mf', '3MF'], ['stl', 'STL']], (v) => app.edit(['settings'], (q) => { q.exportFormat = v; })),
+      selRow('Template paper', this.paper, [['a4', 'A4'], ['letter', 'US Letter']], (v) => { this.paper = v; }),
+    ];
+    if (!app.build) {
+      out.push(el('div', { class: 'warn' }, 'Build the tiles first (Print tab).'), el('div', { class: 'btns' }, btn('Build all tiles', () => { app.runBuild(); this.show('print'); }, 'primary')));
+      out.push(el('div', { class: 'btns' }, btn('Download parts list only', () => download('parts-list.csv', partsList(p, null), 'text/csv'))));
+      return out;
+    }
+    const b = app.build;
+    out.push(el('div', { class: 'btns' },
+      btn('Download everything (.zip)', async () => {
+        app.setStatus('Packing zip…');
+        try { const z = await exportZip(p, app.board, b, app.assets, this.paper); download(`${p.name.replace(/[^\w.-]+/g, '_')}.zip`, z, 'application/zip'); app.setStatus('Zip ready'); }
+        catch (e) { alert((e as Error).message); }
+      }, 'primary'),
+      btn('Parts list (.csv)', () => download('parts-list.csv', partsList(p, b), 'text/csv'))),
+      hint('The zip holds one file per tile, lid and separate part, the assembly map (PNG and PDF), the drilling template if needed, the parts and hardware list, and the project file.'),
+      h3('Assembly map'));
+    if (!this.mapURL) {
+      const c = document.createElement('canvas'); c.width = 1200; c.height = 10;
+      const { height } = drawAssemblyMap(c.getContext('2d')!, p, app.board, b, { width: 1200 });
+      c.height = height; drawAssemblyMap(c.getContext('2d')!, p, app.board, b, { width: 1200 });
+      this.mapURL = c.toDataURL();
+      app.on((k) => { if (k.has('build')) this.mapURL = ''; });
+    }
+    out.push(el('img', { src: this.mapURL, style: 'width:100%;border:1px solid var(--line);border-radius:6px', alt: 'Assembly map preview' }));
+    return out;
+  }
+}

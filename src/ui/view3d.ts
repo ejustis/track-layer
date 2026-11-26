@@ -1,0 +1,489 @@
+import * as THREE from 'three';
+import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js';
+import type { App } from './state';
+import type { TriMesh } from '../geometry/mesh';
+import { corridor, extrudeBetween, manifoldFromTriMesh, heightfieldSolid } from '../geometry/mesh';
+import { pointInRings, uid, Vec3 } from '../core';
+import { worldPieces } from '../track/layout';
+import { sampleSeg } from '../track/geometry';
+import { levelsFor } from '../terrain/fit';
+import { unpackMesh } from '../project/store';
+import { transformPoint } from './modelutil';
+import type { Part } from '../pipeline/build';
+
+export type Tool3D = 'orbit' | 'distance' | 'angle' | 'bbox' | 'gap';
+
+const MAT = {
+  terrain: new THREE.MeshStandardMaterial({ color: 0x8aa66b, roughness: 0.95, flatShading: false, side: THREE.DoubleSide }),
+  tile: new THREE.MeshStandardMaterial({ color: 0xc9c2b4, roughness: 0.8, side: THREE.DoubleSide }),
+  lid: new THREE.MeshStandardMaterial({ color: 0xb08d57, roughness: 0.8, side: THREE.DoubleSide }),
+  part: new THREE.MeshStandardMaterial({ color: 0x5f8fbf, roughness: 0.7, side: THREE.DoubleSide }),
+  track: new THREE.MeshStandardMaterial({ color: 0x555555, roughness: 0.6 }),
+  add: new THREE.MeshStandardMaterial({ color: 0x2a9d8f, roughness: 0.7, transparent: true, opacity: 0.85 }),
+  sub: new THREE.MeshStandardMaterial({ color: 0xe76f51, roughness: 0.7, transparent: true, opacity: 0.45 }),
+  board: new THREE.MeshStandardMaterial({ color: 0x6b4f3a, roughness: 0.9 }),
+  bad: new THREE.MeshBasicMaterial({ color: 0xff2020 }),
+};
+
+export class View3D {
+  renderer = new THREE.WebGLRenderer({ antialias: true });
+  scene = new THREE.Scene();
+  camera = new THREE.PerspectiveCamera(40, 1, 1, 20000);
+  controls: OrbitControls;
+  tool: Tool3D = 'orbit';
+  showTiles = true;
+  explode = 0;
+  section: { on: boolean; axis: 'x' | 'y'; at: number } = { on: false, axis: 'x', at: 0 };
+  scaleUnits = false;
+  onReadout: (s: string) => void = () => {};
+  private groups = { terrain: new THREE.Group(), track: new THREE.Group(), models: new THREE.Group(), parts: new THREE.Group(), overlay: new THREE.Group(), board: new THREE.Group() };
+  private plane = new THREE.Plane(new THREE.Vector3(-1, 0, 0), 0);
+  private ray = new THREE.Raycaster();
+  private picks: { p: THREE.Vector3; normal?: THREE.Vector3; obj?: THREE.Object3D }[] = [];
+  private labels: HTMLDivElement[] = [];
+  private labelHost: HTMLDivElement;
+  private dirty = true;
+  private visible = false;
+  lastMeasure: { a: Vec3; b: Vec3 } | null = null;
+
+  constructor(private app: App, private host: HTMLElement) {
+    this.renderer.setPixelRatio(window.devicePixelRatio);
+    this.renderer.localClippingEnabled = true;
+    host.appendChild(this.renderer.domElement);
+    this.labelHost = document.createElement('div');
+    this.labelHost.style.cssText = 'position:absolute;inset:0;pointer-events:none;overflow:hidden';
+    host.appendChild(this.labelHost);
+    this.camera.up.set(0, 0, 1);
+    const bg = getComputedStyle(document.documentElement).getPropertyValue('--canvas').trim();
+    this.scene.background = new THREE.Color(bg || '#eef1f5');
+    this.controls = new OrbitControls(this.camera, this.renderer.domElement);
+    this.controls.enableDamping = true;
+    this.scene.add(new THREE.HemisphereLight(0xffffff, 0x445566, 1.4));
+    const sun = new THREE.DirectionalLight(0xffffff, 1.6); sun.position.set(-600, -900, 1400); this.scene.add(sun);
+    for (const g of Object.values(this.groups)) this.scene.add(g);
+    new ResizeObserver(() => this.resize()).observe(host);
+    this.renderer.domElement.addEventListener('pointermove', (e) => this.onHover(e));
+    this.renderer.domElement.addEventListener('click', (e) => this.onClick(e));
+    app.on((k) => {
+      if (k.has('terrain') || k.has('board') || k.has('preview') || k.has('project')) this.rebuildTerrain();
+      if (k.has('layout') || k.has('preview') || k.has('project') || k.has('settings')) this.rebuildTrack();
+      if (k.has('models') || k.has('project')) this.rebuildModels();
+      if (k.has('build') || k.has('project')) this.rebuildParts();
+      if (k.has('measure') || k.has('project')) this.rebuildOverlay();
+      this.dirty = true;
+    });
+    const loop = () => {
+      requestAnimationFrame(loop);
+      if (!this.visible) return;
+      this.controls.update();
+      this.renderer.render(this.scene, this.camera);
+      this.updateLabels();
+    };
+    loop();
+  }
+
+  setVisible(v: boolean) {
+    this.visible = v;
+    if (v && this.dirty) {
+      this.rebuildTerrain(); this.rebuildTrack(); this.rebuildModels(); this.rebuildParts(); this.rebuildOverlay();
+      this.dirty = false;
+      if (!this.framed) this.frame();
+    }
+    this.resize();
+  }
+  private framed = false;
+
+  frame() {
+    const { w, l } = this.app.boardSize();
+    this.controls.target.set(w / 2, l / 2, 0);
+    this.camera.position.set(w / 2, -l * 0.9, Math.max(w, l) * 0.9);
+    this.camera.far = Math.max(w, l) * 20;
+    this.camera.updateProjectionMatrix();
+    this.framed = true;
+  }
+
+  resize() {
+    const r = this.host.getBoundingClientRect();
+    if (!r.width || !r.height) return;
+    this.renderer.setSize(r.width, r.height, false);
+    this.camera.aspect = r.width / r.height;
+    this.camera.updateProjectionMatrix();
+  }
+
+  private clear(g: THREE.Group) {
+    for (const c of [...g.children]) { g.remove(c); (c as THREE.Mesh).geometry?.dispose(); }
+  }
+
+  private clipping(): THREE.Plane[] { return this.section.on ? [this.plane] : []; }
+
+  setSection(on: boolean, axis: 'x' | 'y', at: number) {
+    this.section = { on, axis, at };
+    this.plane.normal.set(axis === 'x' ? -1 : 0, axis === 'y' ? -1 : 0, 0);
+    this.plane.constant = at;
+    for (const m of Object.values(MAT)) { m.clippingPlanes = this.clipping(); m.needsUpdate = true; }
+    this.rebuildOverlay();
+  }
+
+  rebuildTerrain() {
+    if (!this.visible) { this.dirty = true; return; }
+    const g = this.groups.terrain; this.clear(g);
+    this.clear(this.groups.board);
+    const app = this.app;
+    const grid = app.preview?.fittedGrid ?? app.terrain;
+    const step = Math.max(1, Math.ceil(Math.max(grid.nx, grid.ny) / 450));
+    const nx = Math.ceil(grid.nx / step), ny = Math.ceil(grid.ny / step);
+    const pos = new Float32Array(nx * ny * 3);
+    const inside = new Uint8Array(nx * ny);
+    const rings = app.board.rings;
+    for (let j = 0; j < ny; j++) for (let i = 0; i < nx; i++) {
+      const gi = Math.min(grid.nx - 1, i * step), gj = Math.min(grid.ny - 1, j * step);
+      const x = grid.x0 + gi * grid.cell, y = grid.y0 + gj * grid.cell;
+      const k = j * nx + i;
+      pos[k * 3] = x; pos[k * 3 + 1] = y; pos[k * 3 + 2] = grid.h[gj * grid.nx + gi];
+      inside[k] = pointInRings([x, y], rings) ? 1 : 0;
+    }
+    const idx: number[] = [];
+    for (let j = 0; j + 1 < ny; j++) for (let i = 0; i + 1 < nx; i++) {
+      const a = j * nx + i, b = a + 1, c = a + nx + 1, d = a + nx;
+      if (inside[a] + inside[b] + inside[c] + inside[d] < 3) continue;
+      idx.push(a, b, c, a, c, d);
+    }
+    const geo = new THREE.BufferGeometry();
+    geo.setAttribute('position', new THREE.BufferAttribute(pos, 3));
+    geo.setIndex(idx); geo.computeVertexNormals();
+    const mesh = new THREE.Mesh(geo, MAT.terrain);
+    mesh.name = 'terrain';
+    g.add(mesh);
+    g.visible = !(this.showTiles && app.build);
+    // board slab
+    const shape = new THREE.Shape(rings[0].map(([x, y]) => new THREE.Vector2(x, y)));
+    for (const r of rings.slice(1)) shape.holes.push(new THREE.Path(r.map(([x, y]) => new THREE.Vector2(x, y))));
+    const slab = new THREE.Mesh(new THREE.ExtrudeGeometry(shape, { depth: 12, bevelEnabled: false }), MAT.board);
+    slab.position.z = -12.01;
+    slab.name = 'board';
+    this.groups.board.add(slab);
+  }
+
+  rebuildTrack() {
+    if (!this.visible) { this.dirty = true; return; }
+    const g = this.groups.track; this.clear(g);
+    const app = this.app, cat = app.cat;
+    const lv = levelsFor(cat, app.project.fit);
+    const hw = cat.constants.roadbedWidth / 2;
+    for (const wp of worldPieces(cat, app.project.layout)) for (const s of wp.paths) {
+      const pts = sampleSeg(s, 4);
+      const pos: number[] = []; const idx: number[] = [];
+      pts.forEach((p, k) => {
+        const nx = -Math.sin((p.h * Math.PI) / 180), ny = Math.cos((p.h * Math.PI) / 180);
+        pos.push(p.x + nx * hw, p.y + ny * hw, lv.railTop, p.x - nx * hw, p.y - ny * hw, lv.railTop);
+        if (k) { const a = (k - 1) * 2; idx.push(a, a + 1, a + 3, a, a + 3, a + 2); }
+      });
+      const geo = new THREE.BufferGeometry();
+      geo.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3)); geo.setIndex(idx); geo.computeVertexNormals();
+      const m = new THREE.Mesh(geo, MAT.track);
+      m.userData = { kind: 'track' };
+      g.add(m);
+    }
+  }
+
+  private meshFromTri(tm: TriMesh, mat: THREE.Material): THREE.Mesh {
+    const geo = new THREE.BufferGeometry();
+    geo.setAttribute('position', new THREE.BufferAttribute(tm.positions, 3));
+    geo.setIndex(new THREE.BufferAttribute(tm.indices, 1));
+    geo.computeVertexNormals();
+    return new THREE.Mesh(geo, mat);
+  }
+
+  rebuildModels() {
+    if (!this.visible) { this.dirty = true; return; }
+    const g = this.groups.models; this.clear(g);
+    const app = this.app;
+    for (const m of app.project.models.placed) {
+      let tm: TriMesh | null = null;
+      if (m.shape) tm = shapeMesh(m.shape, m.size);
+      else if (m.asset && app.assets.get(m.asset)) tm = unpackMesh(app.assets.get(m.asset)!);
+      if (!tm) continue;
+      const pos = new Float32Array(tm.positions.length);
+      for (let v = 0; v < pos.length; v += 3) { const p = transformPoint(m, [tm.positions[v], tm.positions[v + 1], tm.positions[v + 2]]); pos[v] = p[0]; pos[v + 1] = p[1]; pos[v + 2] = p[2]; }
+      const mesh = this.meshFromTri({ positions: pos, indices: tm.indices }, m.mode === 'add' ? MAT.add : MAT.sub);
+      mesh.userData = { kind: 'model', id: m.id, name: m.name };
+      g.add(mesh);
+    }
+    g.visible = !(this.showTiles && app.build);
+  }
+
+  rebuildParts() {
+    if (!this.visible) { this.dirty = true; return; }
+    const g = this.groups.parts; this.clear(g);
+    const b = this.app.build;
+    this.groups.terrain.visible = !(this.showTiles && b);
+    this.groups.models.visible = !(this.showTiles && b);
+    this.groups.track.visible = true;
+    if (!b || !this.showTiles) return;
+    const { w, l } = this.app.boardSize();
+    for (const p of b.parts) {
+      if (!['tile', 'lid', 'layer', 'model'].includes(p.kind)) continue;
+      const mesh = this.meshFromTri(p.mesh, p.kind === 'lid' ? MAT.lid : p.kind === 'model' ? MAT.part : MAT.tile);
+      mesh.position.set(-p.offset[0], -p.offset[1], -p.offset[2]);
+      if (this.explode) {
+        const cx = (p.world.min[0] + p.world.max[0]) / 2 - w / 2, cy = (p.world.min[1] + p.world.max[1]) / 2 - l / 2;
+        mesh.position.x += cx * this.explode * 0.15; mesh.position.y += cy * this.explode * 0.15;
+        if (p.kind === 'lid') mesh.position.z += this.explode * 30;
+      }
+      mesh.userData = { kind: 'part', part: p };
+      g.add(mesh);
+    }
+  }
+
+  rebuildOverlay() {
+    const g = this.groups.overlay; this.clear(g);
+    for (const l of this.labels) l.remove();
+    this.labels = [];
+    const line = (a: Vec3, b: Vec3, color = 0x0a9396, text?: string) => {
+      const geo = new THREE.BufferGeometry().setFromPoints([new THREE.Vector3(...a), new THREE.Vector3(...b)]);
+      const ln = new THREE.Line(geo, new THREE.LineBasicMaterial({ color, depthTest: false }));
+      ln.renderOrder = 10;
+      g.add(ln);
+      if (text) this.addLabel(text, [(a[0] + b[0]) / 2, (a[1] + b[1]) / 2, (a[2] + b[2]) / 2]);
+    };
+    for (const m of this.app.project.measurements) line(m.a, m.b, 0x0a9396, `${m.label ? m.label + ' ' : ''}${this.fmt(Math.hypot(m.b[0] - m.a[0], m.b[1] - m.a[1], m.b[2] - m.a[2]))}`);
+    if (this.lastMeasure) line(this.lastMeasure.a, this.lastMeasure.b, 0xff7f11, this.fmt(Math.hypot(...[0, 1, 2].map((k) => this.lastMeasure!.b[k] - this.lastMeasure!.a[k]) as [number, number, number])));
+    if (this.section.on) this.sliceOutline();
+  }
+
+  private addLabel(text: string, at: Vec3) {
+    const d = document.createElement('div'); d.className = 'label3d'; d.textContent = text;
+    (d as any).world = new THREE.Vector3(...at);
+    this.labelHost.appendChild(d); this.labels.push(d);
+  }
+
+  private updateLabels() {
+    const r = this.renderer.domElement.getBoundingClientRect();
+    for (const l of this.labels) {
+      const v = ((l as any).world as THREE.Vector3).clone().project(this.camera);
+      l.style.display = v.z < 1 ? '' : 'none';
+      l.style.left = `${((v.x + 1) / 2) * r.width}px`; l.style.top = `${((1 - v.y) / 2) * r.height}px`;
+    }
+  }
+
+  fmt(mm: number): string {
+    const ratio = this.app.cat.ratio;
+    return this.scaleUnits ? `${(mm * ratio / 1000).toFixed(2)} scale m (${(mm * ratio / 304.8).toFixed(1)} ft)` : `${mm.toFixed(1)} mm`;
+  }
+
+  /** Red outline where the section plane cuts visible meshes. */
+  private sliceOutline() {
+    const pts: THREE.Vector3[] = [];
+    const n = this.plane.normal, c = this.plane.constant;
+    const meshes: THREE.Mesh[] = [];
+    for (const grp of [this.groups.parts, this.groups.terrain, this.groups.models, this.groups.track]) if (grp.visible) grp.traverse((o) => { if ((o as THREE.Mesh).isMesh) meshes.push(o as THREE.Mesh); });
+    const a = new THREE.Vector3(), b = new THREE.Vector3(), cc = new THREE.Vector3();
+    for (const m of meshes) {
+      const pos = m.geometry.getAttribute('position') as THREE.BufferAttribute;
+      const idx = m.geometry.getIndex();
+      const nt = idx ? idx.count / 3 : pos.count / 3;
+      m.updateMatrixWorld();
+      for (let t = 0; t < nt; t++) {
+        const ia = idx ? idx.getX(t * 3) : t * 3, ib = idx ? idx.getX(t * 3 + 1) : t * 3 + 1, ic = idx ? idx.getX(t * 3 + 2) : t * 3 + 2;
+        a.fromBufferAttribute(pos, ia).applyMatrix4(m.matrixWorld); b.fromBufferAttribute(pos, ib).applyMatrix4(m.matrixWorld); cc.fromBufferAttribute(pos, ic).applyMatrix4(m.matrixWorld);
+        const da = n.dot(a) + c, db = n.dot(b) + c, dc = n.dot(cc) + c;
+        const hit: THREE.Vector3[] = [];
+        const edge = (p: THREE.Vector3, q: THREE.Vector3, dp: number, dq: number) => { if ((dp > 0) !== (dq > 0)) hit.push(p.clone().lerp(q, dp / (dp - dq))); };
+        edge(a, b, da, db); edge(b, cc, db, dc); edge(cc, a, dc, da);
+        if (hit.length === 2) pts.push(hit[0], hit[1]);
+      }
+    }
+    if (!pts.length) return;
+    const geo = new THREE.BufferGeometry().setFromPoints(pts);
+    const ls = new THREE.LineSegments(geo, new THREE.LineBasicMaterial({ color: 0xff2d2d, depthTest: false }));
+    ls.renderOrder = 11;
+    this.groups.overlay.add(ls);
+  }
+
+  private pickables(): THREE.Object3D[] {
+    const out: THREE.Object3D[] = [];
+    for (const g of [this.groups.parts, this.groups.terrain, this.groups.models, this.groups.track, this.groups.board]) if (g.visible) out.push(...g.children);
+    return out;
+  }
+
+  private raycast(e: MouseEvent): THREE.Intersection | null {
+    const r = this.renderer.domElement.getBoundingClientRect();
+    const v = new THREE.Vector2(((e.clientX - r.left) / r.width) * 2 - 1, -((e.clientY - r.top) / r.height) * 2 + 1);
+    this.ray.setFromCamera(v, this.camera);
+    const hits = this.ray.intersectObjects(this.pickables(), false);
+    return hits.find((h) => !this.section.on || this.plane.distanceToPoint(h.point) >= 0) ?? null;
+  }
+
+  /** Snap to the nearest triangle corner, track end, model box corner or board corner within 4 mm. */
+  private snap(h: THREE.Intersection): THREE.Vector3 {
+    const cands: THREE.Vector3[] = [];
+    if (h.face && (h.object as THREE.Mesh).geometry) {
+      const pos = (h.object as THREE.Mesh).geometry.getAttribute('position') as THREE.BufferAttribute;
+      for (const i of [h.face.a, h.face.b, h.face.c]) cands.push(new THREE.Vector3().fromBufferAttribute(pos, i).applyMatrix4(h.object.matrixWorld));
+    }
+    const cat = this.app.cat, lv = levelsFor(cat, this.app.project.fit);
+    for (const wp of worldPieces(cat, this.app.project.layout)) for (const e of wp.ends) cands.push(new THREE.Vector3(e.x, e.y, lv.railTop));
+    for (const r of this.app.board.rings) for (const [x, y] of r) cands.push(new THREE.Vector3(x, y, 0));
+    let best = h.point.clone(), bd = 4;
+    for (const c of cands) { const d = c.distanceTo(h.point); if (d < bd) { bd = d; best = c; } }
+    return best;
+  }
+
+  private onHover(e: PointerEvent) {
+    const h = this.raycast(e);
+    if (!h) { this.onReadout(this.toolHint()); return; }
+    const lv = levelsFor(this.app.cat, this.app.project.fit);
+    const n = h.face ? h.face.normal.clone().transformDirection(h.object.matrixWorld) : new THREE.Vector3(0, 0, 1);
+    const slope = (Math.acos(Math.min(1, Math.abs(n.z))) * 180) / Math.PI;
+    let s = `Height above board ${this.fmt(h.point.z)}\nAbove rail top ${this.fmt(h.point.z - lv.railTop)}\nSlope ${slope.toFixed(1)}°`;
+    if (this.picks.length === 1 && this.tool === 'distance') {
+      const a = this.picks[0].p, b = this.snap(h);
+      s += `\n${this.distText(a, b)}`;
+    }
+    this.onReadout(`${this.toolHint()}\n${s}`);
+  }
+
+  private distText(a: THREE.Vector3, b: THREE.Vector3) {
+    const d = a.distanceTo(b), hz = Math.hypot(b.x - a.x, b.y - a.y), vz = b.z - a.z;
+    return `Distance ${this.fmt(d)}  horizontal ${this.fmt(hz)}  vertical ${this.fmt(vz)}`;
+  }
+
+  toolHint(): string {
+    return {
+      orbit: 'Drag to orbit, right-drag to pan, scroll to zoom.',
+      distance: 'Click two points to measure (snaps to corners, track ends, board).',
+      angle: 'Click two faces to measure the angle between them (one face shows its slope).',
+      bbox: 'Click a tile, lid or model to see its size and printer fit.',
+      gap: 'Click two objects to find the gap between them.',
+    }[this.tool];
+  }
+
+  private onClick(e: MouseEvent) {
+    if (this.tool === 'orbit') return;
+    const h = this.raycast(e); if (!h) return;
+    const n = h.face ? h.face.normal.clone().transformDirection(h.object.matrixWorld) : undefined;
+    if (this.tool === 'distance') {
+      const p = this.snap(h);
+      this.picks.push({ p });
+      if (this.picks.length === 2) {
+        const [a, b] = this.picks.map((q) => q.p);
+        this.lastMeasure = { a: [a.x, a.y, a.z], b: [b.x, b.y, b.z] };
+        this.onReadout(this.distText(a, b) + '\nUse "Pin measurement" to keep it.');
+        this.picks = []; this.rebuildOverlay();
+      }
+    } else if (this.tool === 'angle') {
+      this.picks.push({ p: h.point, normal: n });
+      if (this.picks.length === 2) {
+        const ang = (this.picks[0].normal!.angleTo(this.picks[1].normal!) * 180) / Math.PI;
+        this.onReadout(`Angle between faces ${ang.toFixed(1)}° (between surfaces ${(180 - ang).toFixed(1)}°)`);
+        this.picks = [];
+      } else this.onReadout(`Face slope ${((Math.acos(Math.min(1, Math.abs(n!.z))) * 180) / Math.PI).toFixed(1)}°. Click a second face.`);
+    } else if (this.tool === 'bbox') {
+      const box = new THREE.Box3().setFromObject(h.object);
+      const sz = box.getSize(new THREE.Vector3());
+      const pr = this.app.project.printer;
+      const bx = pr.bedX - 2 * pr.margin, by = pr.bedY - 2 * pr.margin;
+      const fits = ((sz.x <= bx && sz.y <= by) || (sz.y <= bx && sz.x <= by)) && sz.z <= pr.maxZ;
+      const part: Part | undefined = h.object.userData.part;
+      const name = part?.name ?? h.object.userData.name ?? h.object.name ?? 'object';
+      this.groups.overlay.add(new THREE.Box3Helper(box, fits ? 0x15803d : 0xb91c1c));
+      this.onReadout(`${name}: ${sz.x.toFixed(1)} × ${sz.y.toFixed(1)} × ${sz.z.toFixed(1)} mm\n${fits ? 'Fits' : 'Does NOT fit'} the printer (${bx} × ${by} × ${pr.maxZ} mm usable)`);
+      if (part) this.app.select({ kind: 'part', name: part.name });
+    } else if (this.tool === 'gap') {
+      this.picks.push({ p: h.point, obj: h.object });
+      if (this.picks.length === 2) { this.gapCheck(this.picks[0].obj!, this.picks[1].obj!); this.picks = []; }
+      else this.onReadout('Now click the second object.');
+    }
+  }
+
+  private toManifold(o: THREE.Object3D) {
+    const wasm = this.app.wasm!;
+    const m = o as THREE.Mesh;
+    const pos = (m.geometry.getAttribute('position') as THREE.BufferAttribute).array as Float32Array;
+    const world = new Float32Array(pos.length);
+    const v = new THREE.Vector3();
+    m.updateMatrixWorld();
+    for (let i = 0; i < pos.length; i += 3) { v.set(pos[i], pos[i + 1], pos[i + 2]).applyMatrix4(m.matrixWorld); world[i] = v.x; world[i + 1] = v.y; world[i + 2] = v.z; }
+    const idx = m.geometry.getIndex()!.array;
+    return manifoldFromTriMesh(wasm, { positions: world, indices: new Uint32Array(idx) }, true).manifold;
+  }
+
+  gapCheck(a: THREE.Object3D, b: THREE.Object3D) {
+    if (!this.app.wasm) return;
+    try {
+      const ma = this.toManifold(a), mb = this.toManifold(b);
+      const overlap = ma.intersect(mb).volume();
+      const gap = ma.minGap(mb, 50);
+      this.onReadout(overlap > 0.01 ? `Objects overlap by ${overlap.toFixed(1)} mm³` : gap >= 50 ? 'Gap is more than 50 mm' : `Gap ${gap.toFixed(2)} mm`);
+    } catch (e) { this.onReadout(`Gap check failed: ${(e as Error).message}`); }
+  }
+
+  /** Sweep the train's clearance shape along all track and show anything that intrudes. */
+  clearanceCheck(): string {
+    const app = this.app, wasm = app.wasm;
+    if (!wasm) return 'Geometry engine not loaded yet';
+    const cat = app.cat, lv = levelsFor(cat, app.project.fit);
+    const lines = worldPieces(cat, app.project.layout).flatMap((w) => w.paths.map((s) => sampleSeg(s, 3).map((p) => [p.x, p.y] as [number, number])));
+    if (!lines.length) return 'No track';
+    let env = extrudeBetween(corridor(wasm, lines, cat.constants.clearance.width / 2), lv.railTop + 0.3, lv.clearanceTop);
+    const solids: THREE.Object3D[] = [];
+    const built = !!(app.build && this.showTiles);
+    const tl = app.preview?.fit.tunnelLines ?? [];
+    // before tiles are built, tunnel sections are not bored yet, so leave them out
+    if (!built && tl.length) env = env.subtract(extrudeBetween(corridor(wasm, tl, cat.constants.clearance.width / 2 + 2), lv.railTop, lv.clearanceTop + 1));
+    const grp = built ? this.groups.parts : this.groups.terrain;
+    grp.traverse((o) => { if ((o as THREE.Mesh).isMesh) solids.push(o); });
+    if (!(app.build && this.showTiles)) this.groups.models.traverse((o) => { if ((o as THREE.Mesh).isMesh && (o.userData.kind === 'model')) solids.push(o); });
+    let total = 0; let count = 0;
+    for (const o of solids) {
+      try {
+        let m;
+        if (o.name === 'terrain') {
+          // the preview terrain is open; treat it as a height field by extruding down
+          m = this.terrainSolid();
+          if (!m) continue;
+        } else m = this.toManifold(o);
+        const hit = m.intersect(env);
+        const v = hit.volume();
+        if (v > 0.5) {
+          total += v; count++;
+          const mesh = hit.getMesh();
+          const tm = { positions: new Float32Array(mesh.vertProperties.filter((_, i) => i % mesh.numProp < 3)), indices: new Uint32Array(mesh.triVerts) };
+          const red = this.meshFromTri(tm, MAT.bad); red.renderOrder = 5;
+          this.groups.overlay.add(red);
+        }
+      } catch { /* skip non-manifold preview meshes */ }
+    }
+    return count ? `${count} object(s) intrude into the train clearance (${total.toFixed(0)} mm³), shown in red. In a tunnel the bore is cut when tiles are built.` : 'Clear: nothing intrudes into the train clearance';
+  }
+
+  /** The fitted terrain as a solid (the preview mesh itself is open). */
+  private terrainSolid() {
+    const g = this.app.build?.fittedGrid ?? this.app.preview?.fittedGrid;
+    if (!g) return null;
+    return heightfieldSolid(this.app.wasm!, g, 0, g.nx - 1, 0, g.ny - 1, 0);
+  }
+
+  clearPicks() { this.picks = []; this.lastMeasure = null; this.rebuildOverlay(); }
+
+  pinMeasure() {
+    if (!this.lastMeasure) return false;
+    const m = this.lastMeasure;
+    this.app.edit(['measure'], (p) => p.measurements.push({ id: uid('dim'), a: m.a, b: m.b, inMap: true }));
+    this.lastMeasure = null;
+    return true;
+  }
+}
+
+/** Triangle mesh of a built-in shape (matches the shapes used in the build). */
+export function shapeMesh(shape: string, s: Vec3): TriMesh {
+  let geo: THREE.BufferGeometry;
+  if (shape === 'cylinder') { geo = new THREE.CylinderGeometry(s[0] / 2, s[0] / 2, s[2], 48); geo.rotateX(Math.PI / 2); geo.scale(1, s[1] / s[0], 1); geo.translate(0, 0, s[2] / 2); }
+  else if (shape === 'wedge') {
+    const sh = new THREE.Shape([new THREE.Vector2(-s[0] / 2, 0), new THREE.Vector2(s[0] / 2, 0), new THREE.Vector2(-s[0] / 2, s[2])]);
+    geo = new THREE.ExtrudeGeometry(sh, { depth: s[1], bevelEnabled: false }); geo.rotateX(Math.PI / 2); geo.translate(0, s[1] / 2, 0);
+  } else { geo = new THREE.BoxGeometry(s[0], s[1], s[2]); geo.translate(0, 0, s[2] / 2); }
+  const pos = geo.getAttribute('position').array as Float32Array;
+  const idx = geo.index ? new Uint32Array(geo.index.array) : new Uint32Array(pos.length / 3).map((_, i) => i);
+  return { positions: new Float32Array(pos), indices: idx };
+}

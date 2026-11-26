@@ -1,0 +1,536 @@
+import type { App } from './state';
+import { Vec2, Pose, dist, uid, normAngle, distToSegment } from '../core';
+import { worldPieces, connectivity, placeAt, WorldPiece, PlacedPiece, checkLayout } from '../track/layout';
+import { sampleSeg, pieceGeom, snapTransform, applyPose } from '../track/geometry';
+import { gridRange, applyBrush, BrushKind, sample } from '../terrain/heightgrid';
+import { packFloats, unpackFloats } from '../project/store';
+import type { TurnoutDef } from '../catalog/catalog';
+import { modelFootprint } from './modelutil';
+import { insideTunnel, levelsFor } from '../terrain/fit';
+
+export type Tool = 'select' | 'place' | 'measure' | 'brush' | 'tunnel';
+
+export class Editor2D {
+  canvas = document.createElement('canvas');
+  ctx = this.canvas.getContext('2d')!;
+  tool: Tool = 'select';
+  armed: string | null = null;     // piece id to place
+  ghostEnd = 0;
+  ghostMirror = false;
+  ghostRot = 0;
+  brush: { kind: BrushKind; radius: number; strength: number } = { kind: 'raise', radius: 40, strength: 1 };
+  private cx = 0; private cy = 0; private scale = 0.5;
+  private mouse: Vec2 = [0, 0];
+  private drag: null | { mode: 'pan' | 'move' | 'measure' | 'brush'; start: Vec2; last: Vec2; ids?: string[]; model?: string; tunnel?: string; moved?: boolean } = null;
+  private terrainImg: HTMLCanvasElement | null = null;
+  private terrainKey = '';
+  measure: { a: Vec2; b: Vec2 } | null = null;
+  onReadout: (s: string) => void = () => {};
+  private fitted = false;
+  private userMoved = false;
+
+  constructor(private app: App, private host: HTMLElement) {
+    host.appendChild(this.canvas);
+    new ResizeObserver(() => this.resize()).observe(host);
+    this.canvas.addEventListener('wheel', (e) => this.onWheel(e), { passive: false });
+    this.canvas.addEventListener('pointerdown', (e) => this.onDown(e));
+    this.canvas.addEventListener('pointermove', (e) => this.onMove(e));
+    this.canvas.addEventListener('pointerup', (e) => this.onUp(e));
+    this.canvas.addEventListener('contextmenu', (e) => e.preventDefault());
+    this.canvas.tabIndex = 0;
+    this.canvas.addEventListener('keydown', (e) => this.onKey(e));
+    app.on((k) => {
+      if (k.has('terrain') || k.has('board') || k.has('preview') || k.has('project')) this.terrainKey = '';
+      if (k.has('project') || k.has('board')) this.fitted = false;
+      this.draw();
+    });
+  }
+
+  resize() {
+    const r = this.host.getBoundingClientRect();
+    const dpr = window.devicePixelRatio || 1;
+    this.canvas.width = Math.max(1, r.width * dpr); this.canvas.height = Math.max(1, r.height * dpr);
+    if (!this.userMoved) this.fitted = false;
+    this.draw();
+  }
+
+  fit() {
+    const { w, l } = this.app.boardSize();
+    const W = this.canvas.width, H = this.canvas.height;
+    if (W < 50 || H < 50) return;
+    this.scale = Math.min(W / (w * 1.1), H / (l * 1.1));
+    this.cx = w / 2; this.cy = l / 2; this.fitted = true; this.userMoved = false;
+  }
+
+  toScreen(p: Vec2): Vec2 { return [(p[0] - this.cx) * this.scale + this.canvas.width / 2, (this.cy - p[1]) * this.scale + this.canvas.height / 2]; }
+  toWorld(s: Vec2): Vec2 { return [(s[0] - this.canvas.width / 2) / this.scale + this.cx, this.cy - (s[1] - this.canvas.height / 2) / this.scale]; }
+  private evPt(e: PointerEvent | WheelEvent): Vec2 { const r = this.canvas.getBoundingClientRect(); const d = window.devicePixelRatio || 1; return [(e.clientX - r.left) * d, (e.clientY - r.top) * d]; }
+
+  setTool(t: Tool) { this.tool = t; if (t !== 'place') this.armed = null; this.measure = t === 'measure' ? this.measure : null; this.canvas.focus(); this.app.changed(['selection']); }
+  arm(piece: string) { this.armed = piece; this.tool = 'place'; this.ghostEnd = 0; this.ghostMirror = false; this.ghostRot = 0; this.canvas.focus(); this.app.changed(['selection']); }
+
+  private onWheel(e: WheelEvent) {
+    e.preventDefault();
+    const s = this.evPt(e), w = this.toWorld(s);
+    this.userMoved = true;
+    this.scale *= Math.exp(-e.deltaY * 0.0015);
+    this.scale = Math.min(20, Math.max(0.02, this.scale));
+    const w2 = this.toWorld(s);
+    this.cx += w[0] - w2[0]; this.cy += w[1] - w2[1];
+    this.draw();
+  }
+
+  /** Ghost placement: snap to the nearest open end within reach, else free at the cursor. */
+  ghost(): { pp: PlacedPiece; snapped: boolean } | null {
+    if (!this.armed) return null;
+    const app = this.app, cat = app.cat;
+    const def = cat.pieces[this.armed]; if (!def) return null;
+    const wps = worldPieces(cat, app.project.layout);
+    const { open } = connectivity(wps);
+    let best: Pose | null = null, bd = 80;
+    for (const o of open) { const d = dist(this.mouse, [o.pose.x, o.pose.y]); if (d < bd) { bd = d; best = o.pose; } }
+    const nEnds = pieceGeom(def, this.ghostMirror).ends.length;
+    const localEnd = this.ghostEnd % nEnds;
+    if (best) return { pp: placeAt(cat, this.armed, best, localEnd, this.ghostMirror), snapped: true };
+    const pp = placeAt(cat, this.armed, { x: this.mouse[0], y: this.mouse[1], h: this.ghostRot + 180 }, localEnd, this.ghostMirror);
+    return { pp, snapped: false };
+  }
+
+  private hitPiece(p: Vec2): WorldPiece | null {
+    const wps = worldPieces(this.app.cat, this.app.project.layout);
+    const w = this.app.cat.constants.roadbedWidth;
+    let best: WorldPiece | null = null, bd = w / 2 + 4 / this.scale;
+    for (const wp of wps) for (const s of wp.paths) {
+      const pts = sampleSeg(s, 4);
+      for (let k = 0; k + 1 < pts.length; k++) {
+        const d = distToSegment(p, [pts[k].x, pts[k].y], [pts[k + 1].x, pts[k + 1].y]);
+        if (d < bd) { bd = d; best = wp; }
+      }
+    }
+    return best;
+  }
+
+  private hitModel(p: Vec2): string | null {
+    for (const m of [...this.app.project.models.placed].reverse()) {
+      const fp = modelFootprint(this.app, m);
+      if (fp && pointInPoly(p, fp)) return m.id;
+    }
+    return null;
+  }
+
+  private hitTunnel(p: Vec2): string | null {
+    const t = [...this.app.project.tunnels].reverse().find((x) => insideTunnel(x, p[0], p[1]) <= 1);
+    return t?.id ?? null;
+  }
+
+  /** Default tunnel size: wide enough for the bore, lid and some mountain either side. */
+  tunnelDefaults() {
+    const cat = this.app.cat, lv = levelsFor(cat, this.app.project.fit);
+    const ho = cat.scale === 'HO';
+    return { length: ho ? 450 : 250, width: Math.round(2 * (lv.boreHalfWidth + this.app.project.lids.margin + (ho ? 40 : 25))) };
+  }
+
+  /** Drop a tunnel centred on the nearest track (aligned with it), or at the click if there's no track close by. */
+  placeTunnel(p: Vec2) {
+    let best: Pose | null = null, bd = 120;
+    for (const wp of worldPieces(this.app.cat, this.app.project.layout)) for (const s of wp.paths) for (const q of sampleSeg(s, 3)) {
+      const d = dist(p, [q.x, q.y]); if (d < bd) { bd = d; best = q; }
+    }
+    const { length, width } = this.tunnelDefaults();
+    const t = { id: uid('tun'), x: best ? best.x : p[0], y: best ? best.y : p[1], rot: best ? best.h : 0, length, width };
+    this.app.edit(['settings'], (pr) => pr.tunnels.push(t));
+    this.app.select({ kind: 'tunnel', id: t.id });
+    this.tool = 'select';
+    this.app.setStatus(best ? 'Tunnel placed over the track. Preview the fit to see the mountain.' : 'Tunnel placed (no track nearby: move it over the track)');
+  }
+
+  /** Points the measure tool snaps to: track ends, board vertices, tile seam corners. */
+  private snapPoint(p: Vec2): Vec2 {
+    const cands: Vec2[] = [];
+    for (const wp of worldPieces(this.app.cat, this.app.project.layout)) {
+      for (const e of wp.ends) cands.push([e.x, e.y]);
+      for (const s of wp.paths) for (const q of sampleSeg(s, 10)) cands.push([q.x, q.y]);
+    }
+    for (const r of this.app.board.rings) cands.push(...r);
+    const t = this.app.preview?.tiling;
+    if (t) for (const tile of t.tiles) for (const r of tile.rings) cands.push(...r);
+    let best = p, bd = 8 / this.scale;
+    for (const c of cands) { const d = dist(p, c); if (d < bd) { bd = d; best = c; } }
+    return best;
+  }
+
+  private connectedGroup(id: string): string[] {
+    const wps = worldPieces(this.app.cat, this.app.project.layout);
+    const idx = wps.findIndex((w) => w.placed.id === id);
+    const { links } = connectivity(wps);
+    const seen = new Set([idx]); const stack = [idx];
+    while (stack.length) { const n = stack.pop()!; for (const [a, b] of links) { const o = a.piece === n ? b.piece : b.piece === n ? a.piece : -1; if (o >= 0 && !seen.has(o)) { seen.add(o); stack.push(o); } } }
+    return [...seen].map((i) => wps[i].placed.id);
+  }
+
+  private onDown(e: PointerEvent) {
+    this.canvas.setPointerCapture(e.pointerId);
+    this.canvas.focus();
+    const s = this.evPt(e), p = this.toWorld(s);
+    this.mouse = p;
+    if (e.button === 1 || e.button === 2 || (e.button === 0 && e.altKey)) { this.drag = { mode: 'pan', start: s, last: s }; return; }
+    if (this.tool === 'place' && this.armed) {
+      const g = this.ghost();
+      if (g) { this.app.edit(['layout'], (pr) => pr.layout.pieces.push({ ...g.pp, pinned: true })); this.app.setStatus(g.snapped ? 'Placed and joined' : 'Placed (not joined)'); }
+      return;
+    }
+    if (this.tool === 'tunnel') { this.placeTunnel(p); return; }
+    if (this.tool === 'measure') { const a = this.snapPoint(p); this.measure = { a, b: a }; this.drag = { mode: 'measure', start: s, last: s }; return; }
+    if (this.tool === 'brush') { this.drag = { mode: 'brush', start: s, last: s }; this.paint(p); return; }
+    // select
+    const mid = this.hitModel(p);
+    const hp = mid ? null : this.hitPiece(p);
+    if (hp) {
+      this.app.select({ kind: 'piece', id: hp.placed.id });
+      this.drag = { mode: 'move', start: s, last: s, ids: this.connectedGroup(hp.placed.id) };
+    } else if (mid) {
+      this.app.select({ kind: 'model', id: mid });
+      this.drag = { mode: 'move', start: s, last: s, model: mid };
+    } else if (this.hitTunnel(p)) {
+      const tid = this.hitTunnel(p)!;
+      this.app.select({ kind: 'tunnel', id: tid });
+      this.drag = { mode: 'move', start: s, last: s, tunnel: tid };
+    } else {
+      this.app.select(null);
+      this.drag = { mode: 'pan', start: s, last: s };
+    }
+  }
+
+  private onMove(e: PointerEvent) {
+    const s = this.evPt(e), p = this.toWorld(s);
+    this.mouse = p;
+    const d = this.drag;
+    if (d?.mode === 'pan') { this.userMoved = true; this.cx -= (s[0] - d.last[0]) / this.scale; this.cy += (s[1] - d.last[1]) / this.scale; d.last = s; }
+    else if (d?.mode === 'move') {
+      const dx = (s[0] - d.last[0]) / this.scale, dy = -(s[1] - d.last[1]) / this.scale;
+      if (Math.hypot(s[0] - d.start[0], s[1] - d.start[1]) > 4 || d.moved) {
+        this.app.edit(d.ids ? ['layout'] : d.tunnel ? ['settings'] : ['models'], (pr) => {
+          if (d.tunnel) { const t = pr.tunnels.find((x) => x.id === d.tunnel); if (t) { t.x += dx; t.y += dy; } }
+          if (d.ids) for (const pc of pr.layout.pieces) { if (d.ids.includes(pc.id)) { pc.x += dx; pc.y += dy; } }
+          if (d.model) { const m = pr.models.placed.find((mm) => mm.id === d.model); if (m) { m.pos[0] += dx; m.pos[1] += dy; } }
+        }, !d.moved);
+        d.moved = true;
+      }
+      d.last = s;
+    } else if (d?.mode === 'measure' && this.measure) { this.measure.b = this.snapPoint(p); }
+    else if (d?.mode === 'brush') this.paint(p);
+    this.updateReadout();
+    this.draw();
+  }
+
+  private onUp(e: PointerEvent) {
+    if (this.drag?.mode === 'move' && this.drag.moved && this.drag.ids) this.snapGroup(this.drag.ids);
+    if (this.drag?.mode === 'brush') this.app.changed(['terrain']);
+    this.drag = null;
+    this.canvas.releasePointerCapture(e.pointerId);
+    this.draw();
+  }
+
+  /** After dragging a group, snap it onto a nearby open end of another group if one is close. */
+  private snapGroup(ids: string[]) {
+    const cat = this.app.cat;
+    const wps = worldPieces(cat, this.app.project.layout);
+    const { open } = connectivity(wps);
+    const mine = open.filter((o) => ids.includes(wps[o.piece].placed.id));
+    const other = open.filter((o) => !ids.includes(wps[o.piece].placed.id));
+    let best: { a: Pose; b: Pose } | null = null, bd = 25;
+    for (const a of mine) for (const b of other) {
+      const d = dist([a.pose.x, a.pose.y], [b.pose.x, b.pose.y]);
+      if (d < bd && Math.abs(normAngle(a.pose.h - b.pose.h - 180)) < 20) { bd = d; best = { a: a.pose, b: b.pose }; }
+    }
+    if (!best) return;
+    const t = snapTransform({ x: best.a.x, y: best.a.y, h: best.a.h }, best.b);
+    this.app.edit(['layout'], (pr) => {
+      for (const pc of pr.layout.pieces) if (ids.includes(pc.id)) {
+        const np = applyPose({ x: t.x, y: t.y, rot: t.rot }, { x: pc.x, y: pc.y, h: pc.rot });
+        pc.x = np.x; pc.y = np.y; pc.rot = np.h;
+      }
+    }, false);
+    this.app.setStatus('Snapped together');
+  }
+
+  private paint(p: Vec2) {
+    const app = this.app;
+    const base = app.terrain;
+    let id = app.project.terrain.editsAsset;
+    let delta = id ? unpackFloats(app.assets.get(id)!) : null;
+    if (!delta || delta.length !== base.h.length) { delta = new Float32Array(base.h.length); id = uid('edits'); app.project.terrain.editsAsset = id; }
+    const b = this.brush;
+    // apply the brush to the combined height, then store the difference
+    const combined = { ...base, h: new Float32Array(base.h) };
+    const before = new Float32Array(combined.h);
+    applyBrush(combined, b.kind, p[0], p[1], b.radius, b.strength, b.kind === 'flatten' ? sample(base, p[0], p[1]) : undefined);
+    for (let k = 0; k < delta.length; k++) delta[k] += combined.h[k] - before[k];
+    app.assets.set(id!, packFloats(delta));
+    app.changed(['terrain']);
+  }
+
+  private onKey(e: KeyboardEvent) {
+    const app = this.app;
+    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'z') { e.preventDefault(); if (e.shiftKey) app.redo(); else app.undo(); return; }
+    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'y') { e.preventDefault(); app.redo(); return; }
+    if (e.key === 'Escape') { this.setTool('select'); app.select(null); return; }
+    if (e.key === 'Delete' || e.key === 'Backspace') { this.deleteSelection(); return; }
+    if (e.key.toLowerCase() === 'r') { this.rotate(e.shiftKey ? -1 : 1); return; }
+    if (e.key.toLowerCase() === 'f') { this.flip(); return; }
+  }
+
+  deleteSelection() {
+    const s = this.app.selection;
+    if (s?.kind === 'piece') this.app.edit(['layout'], (p) => { p.layout.pieces = p.layout.pieces.filter((x) => x.id !== s.id); });
+    if (s?.kind === 'tunnel') this.app.edit(['settings'], (p) => { p.tunnels = p.tunnels.filter((x) => x.id !== s.id); });
+    if (s?.kind === 'model') this.app.edit(['models'], (p) => { p.models.placed = p.models.placed.filter((x) => x.id !== s.id); });
+    this.app.select(null);
+  }
+
+  /** Ghost: cycle the joining end (snapped) or turn 15° (free). Selected piece: re-attach by its next end, or turn 15°. */
+  rotate(dir = 1) {
+    const app = this.app, cat = app.cat;
+    if (this.tool === 'place' && this.armed) {
+      const g = this.ghost();
+      if (g?.snapped) this.ghostEnd = (this.ghostEnd + 1) % pieceGeom(cat.pieces[this.armed], this.ghostMirror).ends.length;
+      else this.ghostRot = normAngle(this.ghostRot + 15 * dir);
+      this.draw(); return;
+    }
+    const sel = app.selection;
+    if (sel?.kind === 'tunnel') { app.edit(['settings'], (p) => { const t = p.tunnels.find((x) => x.id === sel.id); if (t) t.rot = normAngle(t.rot + 15 * dir); }); return; }
+    const s = sel; if (s?.kind !== 'piece') return;
+    const wps = worldPieces(cat, app.project.layout);
+    const me = wps.find((w) => w.placed.id === s.id)!;
+    const others = wps.filter((w) => w.placed.id !== s.id);
+    const { open } = connectivity(others);
+    // find an open end of the others that one of my ends sits on
+    const join = open.find((o) => me.ends.some((e) => dist([e.x, e.y], [o.pose.x, o.pose.y]) < 1.5));
+    app.edit(['layout'], (p) => {
+      const pc = p.layout.pieces.find((x) => x.id === s.id)!;
+      if (join) {
+        const n = me.ends.length;
+        const cur = me.ends.findIndex((e) => dist([e.x, e.y], [join.pose.x, join.pose.y]) < 1.5);
+        const np = placeAt(cat, pc.piece, join.pose, (cur + 1) % n, pc.mirror);
+        pc.x = np.x; pc.y = np.y; pc.rot = np.rot;
+      } else {
+        const e0 = me.ends[0];
+        const r = 15 * dir;
+        const c = Math.cos((r * Math.PI) / 180), sn = Math.sin((r * Math.PI) / 180);
+        const dx = pc.x - e0.x, dy = pc.y - e0.y;
+        pc.x = e0.x + dx * c - dy * sn; pc.y = e0.y + dx * sn + dy * c; pc.rot = normAngle(pc.rot + r);
+      }
+    });
+  }
+
+  /** Curves mirror; turnouts swap to the opposite hand. */
+  flip() {
+    const app = this.app, cat = app.cat;
+    const swap = (piece: string): { piece: string; mirror: boolean | null } => {
+      const d = cat.pieces[piece];
+      if (d.kind === 'turnout') {
+        const other = Object.entries(cat.pieces).find(([, q]) => q.kind === 'turnout' && (q as TurnoutDef).hand !== d.hand && (q as TurnoutDef).divRadius === d.divRadius && (q as TurnoutDef).length === d.length);
+        return { piece: other ? other[0] : piece, mirror: null };
+      }
+      return { piece, mirror: d.kind === 'curve' ? true : null };
+    };
+    if (this.tool === 'place' && this.armed) {
+      const r = swap(this.armed);
+      if (r.mirror) this.ghostMirror = !this.ghostMirror; else this.armed = r.piece;
+      this.draw(); return;
+    }
+    const s = app.selection; if (s?.kind !== 'piece') return;
+    app.edit(['layout'], (p) => {
+      const pc = p.layout.pieces.find((x) => x.id === s.id)!;
+      const wp = worldPieces(cat, { pieces: [pc] })[0];
+      const r = swap(pc.piece);
+      const anchor = wp.ends[0];
+      if (r.mirror) pc.mirror = !pc.mirror; else pc.piece = r.piece;
+      const np = placeAt(cat, pc.piece, { x: anchor.x, y: anchor.y, h: normAngle(anchor.h + 180) }, 0, pc.mirror);
+      pc.x = np.x; pc.y = np.y; pc.rot = np.rot;
+    });
+  }
+
+  private updateReadout() {
+    const p = this.mouse;
+    const g = this.app.preview?.fittedGrid ?? this.app.terrain;
+    const z = sample(g, p[0], p[1]);
+    let s = `x ${p[0].toFixed(1)}  y ${p[1].toFixed(1)}  ground ${z.toFixed(1)} mm`;
+    if (this.measure) {
+      const d = dist(this.measure.a, this.measure.b);
+      const ratio = this.app.cat.ratio;
+      s += `\nDistance ${d.toFixed(1)} mm  (Δx ${(this.measure.b[0] - this.measure.a[0]).toFixed(1)}, Δy ${(this.measure.b[1] - this.measure.a[1]).toFixed(1)})  ≈ ${(d * ratio / 1000).toFixed(1)} scale m / ${(d * ratio / 304.8).toFixed(0)} scale ft`;
+    }
+    this.onReadout(s);
+  }
+
+  private terrainImage(): HTMLCanvasElement | null {
+    const g = this.app.preview?.fittedGrid ?? this.app.terrain;
+    const key = `${g.nx}x${g.ny}:${this.app.preview ? 'fit' : 'raw'}:${g.h.length}:${g.h[0]}:${g.h[g.h.length >> 1]}`;
+    if (this.terrainImg && this.terrainKey === key) return this.terrainImg;
+    const step = Math.max(1, Math.ceil(Math.max(g.nx, g.ny) / 700));
+    const w = Math.ceil(g.nx / step), h = Math.ceil(g.ny / step);
+    const c = document.createElement('canvas'); c.width = w; c.height = h;
+    const ctx = c.getContext('2d')!;
+    const img = ctx.createImageData(w, h);
+    const { min, max } = gridRange(g);
+    const span = max - min || 1;
+    for (let j = 0; j < h; j++) for (let i = 0; i < w; i++) {
+      const v = (g.h[Math.min(g.ny - 1, j * step) * g.nx + Math.min(g.nx - 1, i * step)] - min) / span;
+      // hypsometric tint: green lowland to brown to pale peaks
+      const r = v < 0.5 ? 120 + v * 140 : 190 + (v - 0.5) * 120;
+      const gg = v < 0.5 ? 160 - v * 40 : 140 + (v - 0.5) * 160;
+      const b = v < 0.5 ? 100 - v * 60 : 70 + (v - 0.5) * 300;
+      const k = ((h - 1 - j) * w + i) * 4;
+      img.data[k] = r; img.data[k + 1] = gg; img.data[k + 2] = b; img.data[k + 3] = 255;
+    }
+    ctx.putImageData(img, 0, 0);
+    this.terrainImg = c; this.terrainKey = key;
+    return c;
+  }
+
+  draw() {
+    const { ctx, canvas, app } = this;
+    if (!canvas.width) return;
+    if (!this.fitted) this.fit();
+    const css = getComputedStyle(document.documentElement);
+    const ink = css.getPropertyValue('--ink').trim() || '#222', accent = css.getPropertyValue('--accent').trim() || '#2463eb';
+    ctx.setTransform(1, 0, 0, 1, 0, 0);
+    ctx.clearRect(0, 0, canvas.width, canvas.height);
+    const dpr = window.devicePixelRatio || 1;
+    const board = app.board;
+    const path = (ring: Vec2[]) => { ctx.beginPath(); ring.forEach((p, i) => { const s = this.toScreen(p); if (i) ctx.lineTo(s[0], s[1]); else ctx.moveTo(s[0], s[1]); }); ctx.closePath(); };
+    // terrain clipped to the board
+    ctx.save();
+    ctx.beginPath();
+    for (const r of board.rings) { r.forEach((p, i) => { const s = this.toScreen(p); if (i) ctx.lineTo(s[0], s[1]); else ctx.moveTo(s[0], s[1]); }); ctx.closePath(); }
+    ctx.clip('evenodd');
+    const img = this.terrainImage();
+    const g = app.preview?.fittedGrid ?? app.terrain;
+    if (img) {
+      const a = this.toScreen([g.x0, g.y0 + (g.ny - 1) * g.cell]);
+      const b = this.toScreen([g.x0 + (g.nx - 1) * g.cell, g.y0]);
+      ctx.imageSmoothingEnabled = true;
+      ctx.drawImage(img, a[0], a[1], b[0] - a[0], b[1] - a[1]);
+    }
+    ctx.restore();
+    ctx.strokeStyle = ink; ctx.lineWidth = 2 * dpr;
+    for (const r of board.rings) { path(r); ctx.stroke(); }
+    for (const h of board.holes) { const s = this.toScreen([h.x, h.y]); ctx.beginPath(); ctx.arc(s[0], s[1], Math.max(2, h.diameter / 2 * this.scale), 0, Math.PI * 2); ctx.stroke(); }
+    // seams
+    const res = app.build ?? app.preview;
+    if (res) {
+      ctx.strokeStyle = 'rgba(30,60,140,0.8)'; ctx.lineWidth = 1.5 * dpr; ctx.setLineDash([8 * dpr, 6 * dpr]);
+      for (const t of res.tiling.tiles) for (const r of t.rings) { path(r); ctx.stroke(); }
+      ctx.setLineDash([]);
+      ctx.fillStyle = 'rgba(20,40,100,0.85)'; ctx.font = `${12 * dpr}px sans-serif`; ctx.textAlign = 'center';
+      for (const t of res.tiling.tiles) { const s = this.toScreen([(t.bounds.minX + t.bounds.maxX) / 2, (t.bounds.minY + t.bounds.maxY) / 2]); ctx.fillText(t.id, s[0], s[1]); }
+    }
+    // track
+    const cat = app.cat;
+    const wps = worldPieces(cat, app.project.layout);
+    const chk = checkLayout(cat, app.project.layout, app.project.inventory, board.rings, app.project.board.trackMargin);
+    const bad = new Set([...chk.overlaps.flatMap((o) => [o.a, o.b]), ...chk.outside.map((o) => o.piece)]);
+    const tunnelPieces = new Set<number>();
+    if (app.preview) for (const s of app.preview.fit.samples) if (s.kind === 'tunnel') tunnelPieces.add(s.piece);
+    const drawPiece = (wp: WorldPiece, color: string, alpha = 1) => {
+      ctx.globalAlpha = alpha;
+      ctx.lineCap = 'butt';
+      for (const s of wp.paths) {
+        const pts = sampleSeg(s, 4);
+        ctx.beginPath(); pts.forEach((q, i) => { const sc = this.toScreen([q.x, q.y]); if (i) ctx.lineTo(sc[0], sc[1]); else ctx.moveTo(sc[0], sc[1]); });
+        ctx.strokeStyle = color; ctx.lineWidth = Math.max(2, cat.constants.roadbedWidth * this.scale); ctx.stroke();
+        ctx.strokeStyle = 'rgba(255,255,255,0.7)'; ctx.lineWidth = Math.max(1, 1 * dpr); ctx.stroke();
+      }
+      ctx.globalAlpha = 1;
+    };
+    wps.forEach((wp, i) => {
+      const sel = app.selection?.kind === 'piece' && app.selection.id === wp.placed.id;
+      const color = sel ? accent : bad.has(i) ? '#c0392b' : tunnelPieces.has(i) ? '#8b5a2b' : '#555b66';
+      drawPiece(wp, color);
+      for (const w of wp.wirePoints) { const s = this.toScreen(w.p); ctx.fillStyle = w.kind === 'feeder' ? '#e9c46a' : '#f4a261'; ctx.beginPath(); ctx.arc(s[0], s[1], 4 * dpr, 0, Math.PI * 2); ctx.fill(); }
+      if (wp.placed.section && wp.placed.section !== 'auto') { const e = wp.ends[0]; const s = this.toScreen([e.x, e.y]); ctx.fillStyle = ink; ctx.font = `${10 * dpr}px sans-serif`; ctx.fillText(wp.placed.section === 'tunnel' ? 'T' : 'C', s[0] + 8, s[1] - 8); }
+    });
+    // tunnel overlay from preview
+    if (app.preview) {
+      ctx.strokeStyle = 'rgba(139,90,43,0.95)'; ctx.lineWidth = Math.max(2, (cat.constants.clearance.width + 4) * this.scale); ctx.globalAlpha = 0.35;
+      for (const line of app.preview.fit.tunnelLines) { ctx.beginPath(); line.forEach((p, i) => { const s = this.toScreen(p); if (i) ctx.lineTo(s[0], s[1]); else ctx.moveTo(s[0], s[1]); }); ctx.stroke(); }
+      ctx.globalAlpha = 1;
+      for (const run of app.preview.fit.runs) for (const pt of run.portals) { const s = this.toScreen([pt.x, pt.y]); ctx.fillStyle = '#8b5a2b'; ctx.fillRect(s[0] - 5, s[1] - 5, 10, 10); }
+    }
+    // open ends
+    for (const o of chk.openEnds) {
+      const s = this.toScreen([o.pose.x, o.pose.y]);
+      const a = (-o.pose.h * Math.PI) / 180;
+      ctx.fillStyle = '#e67e22';
+      ctx.beginPath(); ctx.moveTo(s[0] + Math.cos(a) * 10 * dpr, s[1] + Math.sin(a) * 10 * dpr);
+      ctx.lineTo(s[0] + Math.cos(a + 2.4) * 7 * dpr, s[1] + Math.sin(a + 2.4) * 7 * dpr);
+      ctx.lineTo(s[0] + Math.cos(a - 2.4) * 7 * dpr, s[1] + Math.sin(a - 2.4) * 7 * dpr); ctx.closePath(); ctx.fill();
+    }
+    // models
+    for (const m of app.project.models.placed) {
+      const fp = modelFootprint(app, m); if (!fp) continue;
+      path(fp);
+      const sel = app.selection?.kind === 'model' && app.selection.id === m.id;
+      ctx.fillStyle = m.mode === 'add' ? 'rgba(42,157,143,0.35)' : 'rgba(231,111,81,0.35)';
+      ctx.fill();
+      ctx.strokeStyle = sel ? accent : m.mode === 'add' ? '#2a9d8f' : '#e76f51'; ctx.lineWidth = (sel ? 2.5 : 1.5) * dpr;
+      if (m.separate) ctx.setLineDash([4 * dpr, 3 * dpr]);
+      ctx.stroke(); ctx.setLineDash([]);
+    }
+    // tunnel objects
+    for (const t of app.project.tunnels) {
+      const sel = app.selection?.kind === 'tunnel' && app.selection.id === t.id;
+      const c = this.toScreen([t.x, t.y]);
+      ctx.save();
+      ctx.translate(c[0], c[1]); ctx.rotate((-t.rot * Math.PI) / 180);
+      ctx.beginPath(); ctx.ellipse(0, 0, (t.length / 2) * this.scale, (t.width / 2) * this.scale, 0, 0, Math.PI * 2);
+      ctx.fillStyle = 'rgba(139,90,43,0.22)'; ctx.fill();
+      ctx.setLineDash([6 * dpr, 4 * dpr]); ctx.lineWidth = (sel ? 2.5 : 1.5) * dpr; ctx.strokeStyle = sel ? accent : '#8b5a2b'; ctx.stroke();
+      ctx.setLineDash([]);
+      ctx.restore();
+      ctx.fillStyle = '#5c3b1c'; ctx.font = `bold ${11 * dpr}px sans-serif`; ctx.textAlign = 'center';
+      ctx.fillText('Tunnel', c[0], c[1] - (t.width / 2) * this.scale - 4 * dpr);
+    }
+    // fixings & joints
+    if (app.build) {
+      for (const f of app.build.fixings) { const s = this.toScreen(f.p); ctx.strokeStyle = '#e76f51'; ctx.lineWidth = 1.5 * dpr; ctx.beginPath(); ctx.arc(s[0], s[1], 4 * dpr, 0, Math.PI * 2); ctx.stroke(); }
+      for (const j of app.build.joints) { const s = this.toScreen(j.p); ctx.fillStyle = j.style === 'magnets' ? '#c1121f' : '#2a9d8f'; ctx.beginPath(); ctx.arc(s[0], s[1], 3 * dpr, 0, Math.PI * 2); ctx.fill(); }
+    }
+    // ghost
+    const gh = this.tool === 'place' ? this.ghost() : null;
+    if (gh) drawPiece(worldPieces(cat, { pieces: [gh.pp] })[0], gh.snapped ? accent : '#888', 0.6);
+    // brush
+    if (this.tool === 'brush') { const s = this.toScreen(this.mouse); ctx.strokeStyle = accent; ctx.lineWidth = 1.5 * dpr; ctx.beginPath(); ctx.arc(s[0], s[1], this.brush.radius * this.scale, 0, Math.PI * 2); ctx.stroke(); }
+    // measurements
+    const drawMeasure = (a: Vec2, b: Vec2, label: string) => {
+      const sa = this.toScreen(a), sb = this.toScreen(b);
+      ctx.strokeStyle = '#0a9396'; ctx.fillStyle = '#0a9396'; ctx.lineWidth = 2 * dpr;
+      ctx.beginPath(); ctx.moveTo(sa[0], sa[1]); ctx.lineTo(sb[0], sb[1]); ctx.stroke();
+      for (const q of [sa, sb]) { ctx.beginPath(); ctx.arc(q[0], q[1], 3 * dpr, 0, Math.PI * 2); ctx.fill(); }
+      ctx.font = `bold ${12 * dpr}px sans-serif`; ctx.textAlign = 'left';
+      ctx.fillText(label, (sa[0] + sb[0]) / 2 + 6, (sa[1] + sb[1]) / 2 - 6);
+    };
+    for (const m of app.project.measurements) drawMeasure([m.a[0], m.a[1]], [m.b[0], m.b[1]], `${m.label ? m.label + ' ' : ''}${Math.hypot(m.b[0] - m.a[0], m.b[1] - m.a[1], m.b[2] - m.a[2]).toFixed(1)} mm`);
+    if (this.measure) drawMeasure(this.measure.a, this.measure.b, `${dist(this.measure.a, this.measure.b).toFixed(1)} mm`);
+  }
+
+  /** Save the current 2D measurement as a pinned dimension. */
+  pinMeasure() {
+    if (!this.measure) return;
+    const g = this.app.preview?.fittedGrid ?? this.app.terrain;
+    const { a, b } = this.measure;
+    this.app.edit(['measure'], (p) => p.measurements.push({ id: uid('dim'), a: [a[0], a[1], sample(g, a[0], a[1])], b: [b[0], b[1], sample(g, b[0], b[1])], inMap: true }));
+    this.measure = null;
+  }
+}
+
+function pointInPoly(p: Vec2, poly: Vec2[]): boolean {
+  let inside = false;
+  for (let i = 0, j = poly.length - 1; i < poly.length; j = i++) {
+    const a = poly[i], b = poly[j];
+    if ((a[1] > p[1]) !== (b[1] > p[1]) && p[0] < ((b[0] - a[0]) * (p[1] - a[1])) / (b[1] - a[1]) + a[0]) inside = !inside;
+  }
+  return inside;
+}
+

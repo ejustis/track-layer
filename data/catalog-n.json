@@ -1,0 +1,62 @@
+{
+  "scale": "N",
+  "ratio": 160,
+  "notes": "Dimensions in mm. On a part, 'verified: true' means the part number and contents were confirmed against a Kato or retailer listing on 2026-11-25. On a piece, it means the dimensions were confirmed. Anything unverified MUST be checked against Kato's published specs before printing.",
+  "constants": {
+    "roadbedWidth": 25,
+    "roadbedHeight": 7.0,
+    "railTopAboveRoadbedBottom": 7.0,
+    "trackSpacing": 33,
+    "railJoinerTolerance": 3,
+    "clearance": {
+      "comment": "Loosely based on NMRA S-7 N scale; measured from the top of rail, centred on the track. Unverified.",
+      "width": 26,
+      "height": 32,
+      "verified": false
+    }
+  },
+  "pieces": {
+    "S248": { "kind": "straight", "length": 248 },
+    "S186": { "kind": "straight", "length": 186 },
+    "S124": { "kind": "straight", "length": 124 },
+    "S124F": { "kind": "straight", "length": 124, "feeder": true },
+    "S64": { "kind": "straight", "length": 64 },
+    "S62": { "kind": "straight", "length": 62 },
+    "S62B": { "kind": "straight", "length": 62, "bumper": true },
+    "R216-45": { "kind": "curve", "radius": 216, "angle": 45 },
+    "R249-45": { "kind": "curve", "radius": 249, "angle": 45 },
+    "R282-45": { "kind": "curve", "radius": 282, "angle": 45 },
+    "R315-45": { "kind": "curve", "radius": 315, "angle": 45 },
+    "R348-45": { "kind": "curve", "radius": 348, "angle": 45 },
+    "R381-15": { "kind": "curve", "radius": 381, "angle": 15 },
+    "R481-15": { "kind": "curve", "radius": 481, "angle": 15 },
+    "R718-15": { "kind": "curve", "radius": 718, "angle": 15 },
+    "EP481-15L": { "kind": "turnout", "hand": "L", "length": 126, "divRadius": 481, "divAngle": 15, "motorSide": "R", "note": "One retailer lists 186mm straight; 126mm is the commonly quoted figure. Check against Kato." },
+    "EP481-15R": { "kind": "turnout", "hand": "R", "length": 126, "divRadius": 481, "divAngle": 15, "motorSide": "L", "note": "See EP481-15L." },
+    "EP718-15L": { "kind": "turnout", "hand": "L", "length": 186, "divRadius": 718, "divAngle": 15, "motorSide": "R" },
+    "EP718-15R": { "kind": "turnout", "hand": "R", "length": 186, "divRadius": 718, "divAngle": 15, "motorSide": "L" },
+    "X124-90": { "kind": "crossing", "length": 124, "angle": 90 }
+  },
+  "parts": {
+    "20-000": { "name": "S248 straight 248mm (4 pcs)", "contents": [{ "piece": "S248", "qty": 4 }], "verified": true },
+    "20-010": { "name": "S186 straight 186mm (4 pcs)", "contents": [{ "piece": "S186", "qty": 4 }] },
+    "20-020": { "name": "S124 straight 124mm (4 pcs)", "contents": [{ "piece": "S124", "qty": 4 }], "verified": true },
+    "20-021": { "name": "S124F feeder straight 124mm (1 pc)", "contents": [{ "piece": "S124F", "qty": 1 }] },
+    "20-030": { "name": "S64 straight 64mm (4 pcs)", "contents": [{ "piece": "S64", "qty": 4 }] },
+    "20-040": { "name": "S62 straight 62mm (4 pcs)", "contents": [{ "piece": "S62", "qty": 4 }] },
+    "20-046": { "name": "S62B end bumper 62mm (2 pcs)", "contents": [{ "piece": "S62B", "qty": 2 }] },
+    "20-090": { "name": "R216-45 curve (4 pcs)", "contents": [{ "piece": "R216-45", "qty": 4 }] },
+    "20-100": { "name": "R249-45 curve (4 pcs)", "contents": [{ "piece": "R249-45", "qty": 4 }], "verified": true },
+    "20-110": { "name": "R282-45 curve (4 pcs)", "contents": [{ "piece": "R282-45", "qty": 4 }] },
+    "20-120": { "name": "R315-45 curve (4 pcs)", "contents": [{ "piece": "R315-45", "qty": 4 }], "verified": true },
+    "20-130": { "name": "R348-45 curve (4 pcs)", "contents": [{ "piece": "R348-45", "qty": 4 }] },
+    "20-140": { "name": "R381-15 curve (4 pcs)", "contents": [{ "piece": "R381-15", "qty": 4 }] },
+    "20-170": { "name": "R481-15 curve (4 pcs)", "contents": [{ "piece": "R481-15", "qty": 4 }] },
+    "20-175": { "name": "R718-15 curve (4 pcs)", "contents": [{ "piece": "R718-15", "qty": 4 }] },
+    "20-220": { "name": "#4 turnout, left (EP481-15L)", "contents": [{ "piece": "EP481-15L", "qty": 1 }], "verified": true },
+    "20-221": { "name": "#4 turnout, right (EP481-15R)", "contents": [{ "piece": "EP481-15R", "qty": 1 }], "verified": true },
+    "20-202": { "name": "#6 turnout, left (EP718-15L)", "contents": [{ "piece": "EP718-15L", "qty": 1 }] },
+    "20-203": { "name": "#6 turnout, right (EP718-15R)", "contents": [{ "piece": "EP718-15R", "qty": 1 }], "verified": true },
+    "20-320": { "name": "90° crossing 124mm", "contents": [{ "piece": "X124-90", "qty": 1 }] }
+  }
+}

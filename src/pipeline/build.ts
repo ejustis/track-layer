@@ -1,0 +1,638 @@
+import type { ManifoldToplevel, Manifold, CrossSection } from 'manifold-3d';
+import { Vec2, Vec3, Polygon, bbox, pointInRings } from '../core';
+import { getCatalog, Scale } from '../catalog/catalog';
+import { Layout, worldPieces, railJoints } from '../track/layout';
+import { HeightGrid, cloneGrid, sample, erode, gridRange, makeGrid } from '../terrain/heightgrid';
+import { fitTerrain, FitParams, FitResult, TunnelObject } from '../terrain/fit';
+import { computeTiling, Printer, Tiling, AvoidPoint, Tile } from './tiling';
+import { heightfieldSolid, corridor, toTriMesh, TriMesh, manifoldFromTriMesh, disc, extrudeBetween } from '../geometry/mesh';
+import type { PrintSettings, JointSettings, FixingSettings, LidSettings, PlacedModel } from '../project/types';
+import type { BoardHole } from '../board/board';
+import {
+  Cutters, emptyCutters, FeatureCtx, planJoints, jointCutters, jointExtra, jointHardware, JointFeature,
+  planFixings, fixingCutters, fixingHardware, FixingFeature, HardwareItem,
+} from '../hardware/hardware';
+import { textPolys, textWidth, northArrow } from '../hardware/font';
+
+export interface BuildInput {
+  scale: Scale;
+  layout: Layout;
+  tunnels?: TunnelObject[];
+  board: Polygon[];
+  boardHoles: BoardHole[];
+  terrain: HeightGrid;
+  fit: FitParams;
+  printer: Printer;
+  print: PrintSettings;
+  joints: JointSettings;
+  fixing: FixingSettings;
+  lids: LidSettings;
+  models: PlacedModel[];
+  meshes: Record<string, TriMesh>;
+  onlyTiles?: string[];
+  previewOnly?: boolean; // stop after fit + tiling (fast)
+  skipGlobalParts?: boolean; // parallel builds: only one worker emits separate models, pins, portals and templates
+}
+
+export type PartKind = 'tile' | 'lid' | 'layer' | 'model' | 'pin' | 'portal' | 'template';
+
+export interface Part {
+  name: string;
+  kind: PartKind;
+  tile?: string;
+  mesh: TriMesh;
+  /** world-space bounds before the part was moved to the print origin */
+  world: { min: Vec3; max: Vec3 };
+  offset: Vec3;   // translation applied to move the part to the print origin
+  size: Vec3;
+  fits: boolean;
+  qty: number;
+  overhangArea: number;
+  notes: string[];
+}
+
+export interface BuildOutput {
+  parts: Part[];
+  tiling: Tiling;
+  fit: Pick<FitResult, 'runs' | 'levels' | 'samples' | 'centrelines' | 'tunnelLines'>;
+  fittedGrid: HeightGrid;
+  joints: JointFeature[];
+  fixings: FixingFeature[];
+  hardware: HardwareItem[];
+  lidTiles: string[];
+  separateModels: { name: string; at: Vec2 }[];
+  warnings: string[];
+}
+
+export type Progress = (msg: string, frac: number) => void;
+
+/** Distance (mm) from every grid node to the nearest of `pts`, computed out to `radius` (Infinity beyond). */
+export function distanceGrid(g: HeightGrid, pts: Vec2[], radius: number): Float32Array {
+  const d = new Float32Array(g.nx * g.ny).fill(Infinity);
+  const r = Math.ceil(radius / g.cell);
+  for (const [x, y] of pts) {
+    const ci = Math.round((x - g.x0) / g.cell), cj = Math.round((y - g.y0) / g.cell);
+    for (let j = Math.max(0, cj - r); j <= Math.min(g.ny - 1, cj + r); j++) {
+      const dy = g.y0 + j * g.cell - y;
+      for (let i = Math.max(0, ci - r); i <= Math.min(g.nx - 1, ci + r); i++) {
+        const dx = g.x0 + i * g.cell - x;
+        const v = Math.sqrt(dx * dx + dy * dy);
+        const k = j * g.nx + i;
+        if (v < d[k]) d[k] = v;
+      }
+    }
+  }
+  return d;
+}
+
+function densify(lines: Vec2[][], step: number): Vec2[] {
+  const out: Vec2[] = [];
+  for (const l of lines) for (let k = 0; k + 1 < l.length; k++) {
+    const [a, b] = [l[k], l[k + 1]];
+    const n = Math.max(1, Math.ceil(Math.hypot(b[0] - a[0], b[1] - a[1]) / step));
+    for (let s = 0; s < n; s++) out.push([a[0] + ((b[0] - a[0]) * s) / n, a[1] + ((b[1] - a[1]) * s) / n]);
+    if (k + 2 === l.length) out.push(b);
+  }
+  return out;
+}
+
+class Spatial {
+  private cells = new Map<string, Vec2[]>();
+  constructor(pts: Vec2[], private size = 50) {
+    for (const p of pts) {
+      const k = this.key(p[0], p[1]);
+      const a = this.cells.get(k); if (a) a.push(p); else this.cells.set(k, [p]);
+    }
+  }
+  private key(x: number, y: number) { return `${Math.floor(x / this.size)},${Math.floor(y / this.size)}`; }
+  nearest(p: Vec2, maxR: number): number {
+    let best = Infinity;
+    const n = Math.ceil(maxR / this.size);
+    const cx = Math.floor(p[0] / this.size), cy = Math.floor(p[1] / this.size);
+    for (let i = cx - n; i <= cx + n; i++) for (let j = cy - n; j <= cy + n; j++) {
+      for (const q of this.cells.get(`${i},${j}`) ?? []) best = Math.min(best, Math.hypot(q[0] - p[0], q[1] - p[1]));
+    }
+    return best;
+  }
+}
+
+function rasterCap(g: HeightGrid, c: Float32Array, polys: Polygon[], maxZ: number) {
+  if (!polys.length) return;
+  const b = bbox(polys.flat());
+  const i0 = Math.max(0, Math.floor((b.minX - g.x0) / g.cell)), i1 = Math.min(g.nx - 1, Math.ceil((b.maxX - g.x0) / g.cell));
+  const j0 = Math.max(0, Math.floor((b.minY - g.y0) / g.cell)), j1 = Math.min(g.ny - 1, Math.ceil((b.maxY - g.y0) / g.cell));
+  for (let j = j0; j <= j1; j++) for (let i = i0; i <= i1; i++) {
+    if (pointInRings([g.x0 + i * g.cell, g.y0 + j * g.cell], polys)) c[j * g.nx + i] = Math.min(c[j * g.nx + i], maxZ);
+  }
+}
+
+function polysOf(cs: CrossSection): Polygon[] {
+  return cs.toPolygons().map((r) => r.map((p) => [p[0], p[1]] as Vec2));
+}
+
+/** Build the solid for one placed model in world coordinates. */
+function modelSolid(wasm: ManifoldToplevel, m: PlacedModel, meshes: Record<string, TriMesh>, warnings: string[]): Manifold | null {
+  let base: Manifold;
+  try {
+    if (m.shape === 'box') base = wasm.Manifold.cube(m.size, false).translate([-m.size[0] / 2, -m.size[1] / 2, 0]);
+    else if (m.shape === 'cylinder') base = wasm.Manifold.cylinder(m.size[2], m.size[0] / 2, m.size[0] / 2, 48).scale([1, m.size[1] / m.size[0], 1]);
+    else if (m.shape === 'wedge') {
+      const cs = new wasm.CrossSection([[[-m.size[0] / 2, 0], [m.size[0] / 2, 0], [-m.size[0] / 2, m.size[2]]]]);
+      base = cs.extrude(m.size[1]).rotate([90, 0, 0]).translate([0, m.size[1] / 2, 0]);
+    } else {
+      const tm = m.asset ? meshes[m.asset] : undefined;
+      if (!tm) { warnings.push(`Model "${m.name}": mesh missing`); return null; }
+      const r = manifoldFromTriMesh(wasm, tm, m.hullFallback);
+      if (r.message) warnings.push(`Model "${m.name}": ${r.message}`);
+      base = r.manifold;
+    }
+  } catch (e) { warnings.push(`Model "${m.name}": ${(e as Error).message}`); return null; }
+  return base.scale(m.scale).rotate([m.rot[0], 0, 0]).rotate([0, m.rot[1], 0]).rotate([0, 0, m.rot[2]])
+    .translate([m.pos[0], m.pos[1], m.pos[2] - m.sink]);
+}
+
+function grow(m: Manifold, c: number): Manifold {
+  if (c <= 0) return m;
+  const b = m.boundingBox();
+  const size = [0, 1, 2].map((a) => b.max[a] - b.min[a]);
+  const ctr = [0, 1, 2].map((a) => (b.max[a] + b.min[a]) / 2) as Vec3;
+  const s = size.map((v) => (v + 2 * c) / Math.max(v, 1e-3)) as Vec3;
+  return m.translate([-ctr[0], -ctr[1], -ctr[2]]).scale(s).translate(ctr);
+}
+
+function overhangArea(m: Manifold, surfaceIDs: Set<number>): number {
+  if (!surfaceIDs.size) return 0;
+  const mesh = m.getMesh();
+  const np = mesh.numProp, tv = mesh.triVerts, vp = mesh.vertProperties;
+  const runIdx = mesh.runIndex, runId = mesh.runOriginalID;
+  let area = 0;
+  if (!runIdx || !runId) return 0;
+  for (let r = 0; r < runId.length; r++) {
+    if (!surfaceIDs.has(runId[r])) continue;
+    for (let t = runIdx[r]; t < runIdx[r + 1]; t += 3) {
+      const a = tv[t] * np, b = tv[t + 1] * np, c = tv[t + 2] * np;
+      const ux = vp[b] - vp[a], uy = vp[b + 1] - vp[a + 1], uz = vp[b + 2] - vp[a + 2];
+      const vx = vp[c] - vp[a], vy = vp[c + 1] - vp[a + 1], vz = vp[c + 2] - vp[a + 2];
+      const nx = uy * vz - uz * vy, ny = uz * vx - ux * vz, nz = ux * vy - uy * vx;
+      const l = Math.hypot(nx, ny, nz);
+      if (l === 0) continue;
+      if (nz / l < -Math.SQRT1_2 && Math.min(vp[a + 2], vp[b + 2], vp[c + 2]) > 0.5) area += l / 2;
+    }
+  }
+  return area;
+}
+
+export async function buildParts(wasm: ManifoldToplevel, input: BuildInput, progress: Progress = () => {}): Promise<BuildOutput> {
+  const warnings: string[] = [];
+  const cat = getCatalog(input.scale);
+  const C = cat.constants;
+  const { print, printer, joints: J, fixing: FX, lids: LIDS } = input;
+  progress('Fitting terrain to track', 0.02);
+  const wps = worldPieces(cat, input.layout);
+  const fit = fitTerrain(cat, input.terrain, wps, input.fit, input.tunnels ?? []);
+  const lv = fit.levels;
+  const grid = fit.grid;
+  const roadHW = C.roadbedWidth / 2;
+  const allTrackPts = densify(fit.centrelines, grid.cell);
+  const tunnelPts = densify(fit.tunnelLines, grid.cell);
+  const trackIndex = new Spatial(allTrackPts);
+  const wirePoints = wps.flatMap((w) => w.wirePoints);
+
+  // world solids for models
+  const modelInfo = input.models.map((m) => {
+    const solid = modelSolid(wasm, m, input.meshes, warnings);
+    if (!solid) return null;
+    const b = solid.boundingBox();
+    const id = solid.originalID();
+    return { m, solid, b, id };
+  }).filter(Boolean) as { m: PlacedModel; solid: Manifold; b: { min: Vec3; max: Vec3 }; id: number }[];
+  for (const mi of modelInfo) {
+    const out = [[mi.b.min[0], mi.b.min[1]], [mi.b.max[0], mi.b.min[1]], [mi.b.max[0], mi.b.max[1]], [mi.b.min[0], mi.b.max[1]]].some((p) => !pointInRings(p as Vec2, input.board));
+    if (out) warnings.push(`Model "${mi.m.name}" sticks out past the board; it will be clipped`);
+    if (mi.m.protectTrack) {
+      const c: Vec2 = [(mi.b.min[0] + mi.b.max[0]) / 2, (mi.b.min[1] + mi.b.max[1]) / 2];
+      const r = Math.hypot(mi.b.max[0] - mi.b.min[0], mi.b.max[1] - mi.b.min[1]) / 2;
+      if (mi.m.mode === 'add' && trackIndex.nearest(c, r + C.clearance.width) < r + C.clearance.width / 2 && mi.b.max[2] > lv.railTop) {
+        warnings.push(`Model "${mi.m.name}" comes close to the track; the train clearance will be cut out of it`);
+      }
+    }
+    const minDim = Math.min(...[0, 1, 2].map((a) => mi.b.max[a] - mi.b.min[a]));
+    if (minDim < 2 * print.wall) warnings.push(`Model "${mi.m.name}" is thinner than two walls (${minDim.toFixed(1)} mm)`);
+  }
+
+  // avoid points for cut lines
+  const avoid: AvoidPoint[] = [];
+  for (const w of wps) {
+    const d = cat.pieces[w.placed.piece];
+    if (d.kind === 'turnout' || d.kind === 'crossing') {
+      const c = w.ends.reduce((s, e) => [s[0] + e.x / w.ends.length, s[1] + e.y / w.ends.length] as Vec2, [0, 0] as Vec2);
+      avoid.push({ p: c, r: d.length * 0.7, w: 10, why: 'turnout' });
+    }
+  }
+  for (const run of fit.runs) for (const p of run.portals) avoid.push({ p: [p.x, p.y], r: 40, w: 10, why: 'portal' });
+  for (const mi of modelInfo) avoid.push({ p: [(mi.b.min[0] + mi.b.max[0]) / 2, (mi.b.min[1] + mi.b.max[1]) / 2], r: Math.max(mi.b.max[0] - mi.b.min[0], mi.b.max[1] - mi.b.min[1]) / 2 + 8, w: 6, why: 'model' });
+  for (const p of railJoints(wps)) avoid.push({ p, r: 8, w: 2, why: 'rail joiner' });
+  for (const w of wirePoints) avoid.push({ p: w.p, r: 15, w: 5, why: 'wire hole' });
+
+  progress('Cutting into tiles', 0.06);
+  const tiling = computeTiling(wasm, input.board, printer, jointExtra(J), avoid);
+  warnings.push(...tiling.warnings);
+  for (const mi of modelInfo) {
+    const crosses = tiling.xs.slice(1, -1).some((x) => x > mi.b.min[0] && x < mi.b.max[0]) || tiling.ys.slice(1, -1).some((y) => y > mi.b.min[1] && y < mi.b.max[1]);
+    if (crosses && !mi.m.separate) warnings.push(`Model "${mi.m.name}" crosses a tile seam (move it, or set it to print as a separate part)`);
+  }
+  const fitOut = { runs: fit.runs, levels: lv, samples: fit.samples, centrelines: fit.centrelines, tunnelLines: fit.tunnelLines };
+  if (input.previewOnly) {
+    return { parts: [], tiling, fit: fitOut, fittedGrid: grid, joints: [], fixings: [], hardware: [], lidTiles: [], separateModels: [], warnings };
+  }
+
+  // feature context
+  const pocketBoxes = modelInfo.filter((mi) => mi.m.mode === 'sub' || mi.m.separate).map((mi) => mi.b);
+  const ctx: FeatureCtx = {
+    heightAt: (x, y) => sample(grid, x, y),
+    clearOf: (p, r) => {
+      if (trackIndex.nearest(p, r + lv.boreHalfWidth + 5) < r + Math.max(lv.boreHalfWidth, roadHW + input.fit.shoulder)) return false;
+      if (wirePoints.some((w) => Math.hypot(w.p[0] - p[0], w.p[1] - p[1]) < r + roadHW + print.wireHole)) return false;
+      if (pocketBoxes.some((b) => p[0] > b.min[0] - r && p[0] < b.max[0] + r && p[1] > b.min[1] - r && p[1] < b.max[1] + r)) return false;
+      return true;
+    },
+    print,
+  };
+  const jointFeatures = planJoints(tiling.seams, J, ctx, warnings);
+  const fixings = planFixings(tiling.tiles, FX, input.boardHoles, ctx, warnings);
+
+  // ----- world track solids -----
+  progress('Building track seat and tunnels', 0.1);
+  const seatCS0 = corridor(wasm, fit.centrelines, roadHW + input.fit.seatTolerance);
+  const motorDiscs = wirePoints.filter((w) => w.kind === 'motor').map((w) => disc(w.p, 8, 16));
+  const seatCS = motorDiscs.length ? seatCS0.add(new wasm.CrossSection(motorDiscs, 'Positive')) : seatCS0;
+  const seat = extrudeBetween(seatCS, lv.roadbedBottom, lv.railTop + 0.5);
+  const envelope = extrudeBetween(corridor(wasm, fit.centrelines, C.clearance.width / 2), lv.railTop, lv.clearanceTop);
+  let bore: Manifold | null = null;
+  let lidCSWorld: CrossSection | null = null;
+  const zSplit = lv.boreWallTop;
+  if (fit.tunnelLines.length) {
+    const base = corridor(wasm, fit.tunnelLines, lv.boreHalfWidth);
+    const layers: Manifold[] = [extrudeBetween(base, lv.roadbedBottom, lv.boreWallTop)];
+    const step = 0.8;
+    for (let k = 1; k * step < lv.boreHalfWidth - 0.4; k++) {
+      const off = base.offset(-k * step, 'Miter', 2);
+      if (off.isEmpty()) break;
+      layers.push(extrudeBetween(off, lv.boreWallTop + (k - 1) * step, lv.boreWallTop + k * step + 0.01));
+    }
+    bore = wasm.Manifold.union(layers);
+    if (LIDS.mode === 'removable') lidCSWorld = corridor(wasm, fit.tunnelLines, lv.boreHalfWidth + LIDS.margin);
+    for (const run of fit.runs) {
+      if (LIDS.mode === 'solid' && run.length > (cat.scale === 'HO' ? 500 : 300)) warnings.push(`A ${Math.round(run.length)} mm tunnel has no access for cleaning or re-railing (solid lids chosen)`);
+    }
+  }
+
+  // ----- cavity height grid (hollowing) -----
+  let cavity: Float32Array | null = null;
+  let cavityGrid: HeightGrid | null = null;
+  const surfaceIDs = new Set<number>(modelInfo.filter((mi) => mi.m.mode === 'add').map((mi) => mi.id));
+  if (print.hollow) {
+    progress('Planning hollow shells', 0.14);
+    const er = erode(grid, print.wall);
+    cavity = new Float32Array(er.h.length);
+    for (let k = 0; k < cavity.length; k++) cavity[k] = er.h[k] - print.wall;
+    const floorCap = lv.roadbedBottom - print.minFloor;
+    const dTrack = distanceGrid(grid, allTrackPts, roadHW + input.fit.shoulder + print.wall + 2);
+    for (let k = 0; k < cavity.length; k++) if (dTrack[k] <= roadHW + input.fit.shoulder + print.wall) cavity[k] = Math.min(cavity[k], floorCap);
+    if (tunnelPts.length) {
+      const R = lv.boreHalfWidth + print.wall + (LIDS.mode === 'removable' ? LIDS.margin + print.wall : 0);
+      const dT = distanceGrid(grid, tunnelPts, R + 2);
+      for (let k = 0; k < cavity.length; k++) {
+        if (dT[k] <= lv.boreHalfWidth + print.wall) cavity[k] = Math.min(cavity[k], floorCap);
+        else if (dT[k] <= R) cavity[k] = Math.min(cavity[k], zSplit - 4 - print.wall);
+      }
+    }
+    for (const mi of modelInfo) {
+      if (mi.m.mode !== 'sub' && !mi.m.separate) continue;
+      const proj = mi.solid.project();
+      const grown = proj.offset(print.wall + 1, 'Round', 2, 24);
+      rasterCap(grid, cavity, polysOf(grown), mi.b.min[2] - print.minFloor);
+      proj.delete(); grown.delete();
+    }
+    for (let k = 0; k < cavity.length; k++) if (cavity[k] < 1.5) cavity[k] = -0.5;
+    // The cavity is hidden, so build it on a coarser grid (min-pooled, so the roof never gets thinner).
+    const f = Math.max(1, Math.round(2.5 / grid.cell));
+    if (f > 1) {
+      const cg = makeGrid((grid.nx - 1) * grid.cell, (grid.ny - 1) * grid.cell, grid.cell * f, grid.x0, grid.y0);
+      for (let j = 0; j < cg.ny; j++) for (let i = 0; i < cg.nx; i++) {
+        let m = Infinity;
+        for (let dj = -f; dj <= f; dj++) for (let di = -f; di <= f; di++) {
+          const gi = i * f + di, gj = j * f + dj;
+          if (gi < 0 || gj < 0 || gi >= grid.nx || gj >= grid.ny) continue;
+          m = Math.min(m, cavity[gj * grid.nx + gi]);
+        }
+        cg.h[j * cg.nx + i] = m === Infinity ? -0.5 : m;
+      }
+      cavityGrid = cg;
+    } else cavityGrid = { ...grid, h: cavity };
+  }
+
+  const gr = gridRange(grid);
+  const topZ = Math.max(gr.max, ...modelInfo.map((mi) => mi.b.max[2])) + 5;
+  const boardCS = new wasm.CrossSection(input.board, 'EvenOdd');
+
+  const parts: Part[] = [];
+  const lidTiles: string[] = [];
+  const bedX = printer.bedX - 2 * printer.margin, bedY = printer.bedY - 2 * printer.margin;
+
+  const pushPart = (m: Manifold, name: string, kind: PartKind, tile: string | undefined, notes: string[] = [], qty = 1) => {
+    if (m.isEmpty()) return;
+    const b = m.boundingBox();
+    const offset: Vec3 = [-b.min[0], -b.min[1], -b.min[2]];
+    const moved = m.translate(offset);
+    const size: Vec3 = [b.max[0] - b.min[0], b.max[1] - b.min[1], b.max[2] - b.min[2]];
+    const fitsFlat = (size[0] <= bedX && size[1] <= bedY) || (size[1] <= bedX && size[0] <= bedY);
+    const fits = fitsFlat && size[2] <= printer.maxZ;
+    if (!fits) notes.push(`Does not fit the printer (${size.map((v) => v.toFixed(0)).join(' × ')} mm)`);
+    parts.push({
+      name, kind, tile, mesh: toTriMesh(moved), world: { min: [...b.min] as Vec3, max: [...b.max] as Vec3 }, offset, size, fits, qty,
+      overhangArea: overhangArea(m, surfaceIDs), notes,
+    });
+    moved.delete();
+  };
+
+  /** Split a part into stacked layers when it is taller than the printer allows. */
+  const splitTall = (m: Manifold, name: string, kind: PartKind, tile: string, notes: string[], regPts: Vec2[], zBase: number) => {
+    const b = m.boundingBox();
+    const h = b.max[2] - zBase;
+    if (b.max[2] - b.min[2] <= printer.maxZ) { pushPart(m, name, kind, tile, notes); return; }
+    const n = Math.ceil(h / (printer.maxZ - 1));
+    let rest = m;
+    for (let k = 1; k < n; k++) {
+      const z = zBase + (h * k) / n;
+      // registration holes across the split
+      const holes = regPts.filter((p) => sample(grid, p[0], p[1]) > z + 10).slice(0, 3)
+        .map((p) => wasm.Manifold.cylinder(10, (LIDS.pinDiameter + LIDS.pinClearance) / 2, (LIDS.pinDiameter + LIDS.pinClearance) / 2, 20).translate([p[0], p[1], z - 5]));
+      if (holes.length) rest = rest.subtract(wasm.Manifold.union(holes));
+      const [above, below] = rest.splitByPlane([0, 0, 1], z);
+      pushPart(below, `${name}-L${k}`, 'layer', tile, [...notes, `Layer ${k} of ${n}`]);
+      rest = above;
+      if (!holes.length) warnings.push(`${name}: no room for registration pins between layers ${k} and ${k + 1}`);
+    }
+    pushPart(rest, `${name}-L${n}`, 'layer', tile, [...notes, `Layer ${n} of ${n}`]);
+  };
+
+  const ribsFor = (b: Tile['bounds']): CrossSection | null => {
+    if (print.ribSpacing <= 0) return null;
+    const polys: Vec2[][] = [];
+    const t = print.ribThickness / 2;
+    for (let x = Math.ceil(b.minX / print.ribSpacing) * print.ribSpacing; x < b.maxX; x += print.ribSpacing) polys.push([[x - t, b.minY - 5], [x + t, b.minY - 5], [x + t, b.maxY + 5], [x - t, b.maxY + 5]]);
+    for (let y = Math.ceil(b.minY / print.ribSpacing) * print.ribSpacing; y < b.maxY; y += print.ribSpacing) polys.push([[b.minX - 5, y - t], [b.maxX + 5, y - t], [b.maxX + 5, y + t], [b.minX - 5, y + t]]);
+    return polys.length ? new wasm.CrossSection(polys, 'Positive') : null;
+  };
+
+  const tiles = input.onlyTiles ? tiling.tiles.filter((t) => input.onlyTiles!.includes(t.id)) : tiling.tiles;
+  for (let ti = 0; ti < tiles.length; ti++) {
+    const tile = tiles[ti];
+    progress(`Building tile ${tile.id}`, 0.18 + (0.72 * ti) / tiles.length);
+    const cut: Cutters = emptyCutters();
+    for (const f of jointFeatures) jointCutters(wasm, f, tile, J, cut);
+    for (const f of fixings) if (f.tile === tile.id) fixingCutters(wasm, f, FX, print, cut);
+    // footprint (with puzzle tabs)
+    let fp = new wasm.CrossSection(tile.rings, 'EvenOdd');
+    if (cut.footprintAdd.length) fp = fp.add(new wasm.CrossSection(cut.footprintAdd, 'Positive')).intersect(boardCS);
+    if (cut.footprintSub.length) fp = fp.subtract(new wasm.CrossSection(cut.footprintSub, 'Positive'));
+    const fb = fp.bounds();
+    const i0 = Math.floor((fb.min[0] - grid.x0) / grid.cell) - 2, i1 = Math.ceil((fb.max[0] - grid.x0) / grid.cell) + 2;
+    const j0 = Math.floor((fb.min[1] - grid.y0) / grid.cell) - 2, j1 = Math.ceil((fb.max[1] - grid.y0) / grid.cell) + 2;
+    const prism = fp.extrude(topZ + 2);
+    let solid = heightfieldSolid(wasm, grid, i0, i1, j0, j1, 0).asOriginal();
+    // additive models (protected first)
+    const inTile = (mi: { b: { min: Vec3; max: Vec3 } }) => mi.b.max[0] > fb.min[0] && mi.b.min[0] < fb.max[0] && mi.b.max[1] > fb.min[1] && mi.b.min[1] < fb.max[1];
+    const addModel = (mi: typeof modelInfo[number]) => {
+      let s = mi.solid;
+      if (mi.m.extendBase) {
+        const proj = s.project();
+        s = s.add(extrudeBetween(proj, 0, mi.b.min[2] + 0.5));
+      }
+      solid = solid.add(s);
+    };
+    for (const mi of modelInfo) if (mi.m.mode === 'add' && !mi.m.separate && mi.m.protectTrack && inTile(mi)) addModel(mi);
+    for (const mi of modelInfo) {
+      if (!inTile(mi)) continue;
+      if (mi.m.mode === 'sub' || mi.m.separate) {
+        let s = grow(mi.solid, mi.m.clearance ?? print.tolerance);
+        if (mi.m.mode === 'sub') s = s.trimByPlane([0, 0, 1], mi.m.depthLimit);
+        solid = solid.subtract(s);
+      }
+    }
+    solid = solid.subtract(seat).subtract(envelope);
+    if (bore) solid = solid.subtract(bore);
+    for (const mi of modelInfo) if (mi.m.mode === 'add' && !mi.m.separate && !mi.m.protectTrack && inTile(mi)) addModel(mi);
+    solid = solid.intersect(prism);
+
+    // label pad position
+    let labelAt: Vec2 | null = null;
+    const labelPx = cat.scale === 'HO' ? 1.6 : 1.2;
+    const labelW = textWidth(tile.id, labelPx) + 12, labelH = 7 * labelPx + 4;
+    if (print.labels) {
+      const inset = fp.offset(-(Math.max(print.wall, 3) + Math.max(labelW, labelH) / 2 + 2), 'Miter', 2);
+      const pts = polysOf(inset);
+      inset.delete();
+      if (pts.length) {
+        const ib = bbox(pts.flat());
+        const cands: Vec2[] = [];
+        for (let fx = 0.5; fx >= 0; fx -= 0.1) for (const sx of [1, -1]) for (const sy of [1, -1]) cands.push([(ib.minX + ib.maxX) / 2 + sx * fx * (ib.maxX - ib.minX), (ib.minY + ib.maxY) / 2 + sy * fx * (ib.maxY - ib.minY)]);
+        cands.reverse();
+        labelAt = cands.find((p) => pointInRings(p, pts) && ctx.clearOf(p, Math.max(labelW, labelH) / 2)) ?? cands.find((p) => pointInRings(p, pts)) ?? null;
+      }
+      if (!labelAt) warnings.push(`Tile ${tile.id}: no room for the underside label`);
+    }
+
+    // registration points for tall tiles / lids
+    const regPts: Vec2[] = [];
+    {
+      const b = tile.bounds;
+      for (let fx = 0.25; fx < 1; fx += 0.25) for (let fy = 0.25; fy < 1; fy += 0.25) {
+        const p: Vec2 = [b.minX + fx * (b.maxX - b.minX), b.minY + fy * (b.maxY - b.minY)];
+        if (pointInRings(p, tile.rings) && ctx.clearOf(p, 6)) regPts.push(p);
+      }
+      regPts.sort((p, q) => sample(grid, q[0], q[1]) - sample(grid, p[0], p[1]));
+    }
+
+    // hollow
+    if (cavityGrid) {
+      const cgd = cavityGrid;
+      const rim = FX.style === 'glue' ? Math.max(print.wall, FX.glue.rimWidth) : Math.max(print.wall, 3);
+      const ci0 = Math.floor((fb.min[0] - cgd.x0) / cgd.cell) - 1, ci1 = Math.ceil((fb.max[0] - cgd.x0) / cgd.cell) + 1;
+      const cj0 = Math.floor((fb.min[1] - cgd.y0) / cgd.cell) - 1, cj1 = Math.ceil((fb.max[1] - cgd.y0) / cgd.cell) + 1;
+      let cav = heightfieldSolid(wasm, cgd, ci0, ci1, cj0, cj1, -1);
+      const inner = fp.offset(-rim, 'Miter', 2);
+      cav = cav.intersect(extrudeBetween(inner, -1, topZ));
+      const keep: Vec2[][] = [...cut.keep];
+      for (const w of wirePoints) keep.push(disc(w.p, print.wireHole / 2 + roadHW + print.wall, 20));
+      for (const p of regPts.slice(0, 3)) keep.push(disc(p, LIDS.pinDiameter / 2 + print.wall + 2, 16));
+      if (labelAt) keep.push([[labelAt[0] - labelW / 2, labelAt[1] - labelH / 2], [labelAt[0] + labelW / 2, labelAt[1] - labelH / 2], [labelAt[0] + labelW / 2, labelAt[1] + labelH / 2], [labelAt[0] - labelW / 2, labelAt[1] + labelH / 2]]);
+      const ribs = ribsFor(tile.bounds);
+      let keepCS = new wasm.CrossSection(keep, 'Positive');
+      if (ribs) keepCS = keepCS.add(ribs);
+      cav = cav.subtract(extrudeBetween(keepCS, -2, topZ + 1));
+      solid = solid.subtract(cav);
+      cav.delete(); inner.delete(); keepCS.delete();
+    }
+
+    // wire holes: slots across the roadbed so the wire can drop on either side
+    for (const w of wps) for (const wp of w.wirePoints) {
+      if (!pointInRings(wp.p, tile.rings)) continue;
+      const hdg = w.ends[1] ? Math.atan2(w.ends[1].y - w.ends[0].y, w.ends[1].x - w.ends[0].x) : 0;
+      const nx = -Math.sin(hdg), ny = Math.cos(hdg);
+      const half = wp.kind === 'motor' ? 2 : roadHW + 3;
+      const a: Vec2 = [wp.p[0] - nx * half, wp.p[1] - ny * half], b: Vec2 = [wp.p[0] + nx * half, wp.p[1] + ny * half];
+      const slot = corridor(wasm, [[a, b]], print.wireHole / 2).add(new wasm.CrossSection([disc(a, print.wireHole / 2), disc(b, print.wireHole / 2)], 'Positive'));
+      cut.sub.push(extrudeBetween(slot, -1, topZ + 1));
+    }
+    // label (debossed into the underside, mirrored so it reads with the tile upside down)
+    if (labelAt) {
+      const txt = textPolys(tile.id, labelPx, true).map((poly) => poly.map(([x, y]) => [x + labelAt![0] - labelW / 2 + 2 + 0, y + labelAt![1] - (7 * labelPx) / 2] as Vec2));
+      const arrow = northArrow(7 * labelPx).map((poly) => poly.map(([x, y]) => [x + labelAt![0] + labelW / 2 - 5, y + labelAt![1]] as Vec2));
+      cut.sub.push(extrudeBetween(new wasm.CrossSection([...txt, ...arrow], 'Positive'), -1, 0.6));
+    }
+    if (cut.sub.length) solid = solid.subtract(wasm.Manifold.union(cut.sub));
+    if (cut.add.length) solid = solid.add(wasm.Manifold.union(cut.add));
+
+    const notes: string[] = [];
+    // tunnel lids
+    if (lidCSWorld) {
+      const lidCS = lidCSWorld.intersect(fp);
+      if (!lidCS.isEmpty()) {
+        const lidCut = extrudeBetween(lidCS, zSplit, topZ + 3);
+        let lid = solid.intersect(lidCut);
+        let base = solid.subtract(lidCut);
+        if (!lid.isEmpty() && lid.volume() > 1) {
+          // register pins and finger notches
+          const reg: Manifold[] = [];
+          const notchCut: Manifold[] = [];
+          const pinR = (LIDS.pinDiameter + LIDS.pinClearance) / 2, depth = 4;
+          const off = lv.boreHalfWidth + LIDS.margin / 2;
+          let notchDone = false;
+          // spread pins along the part of each tunnel inside this tile: at least two, then every ~70 mm
+          for (const line of fit.tunnelLines) {
+            const inside = line.filter((q) => pointInRings(q, tile.rings));
+            if (inside.length < 2) continue;
+            const cum = [0];
+            for (let k = 1; k < inside.length; k++) cum.push(cum[k - 1] + Math.hypot(inside[k][0] - inside[k - 1][0], inside[k][1] - inside[k - 1][1]));
+            const L = cum[cum.length - 1];
+            if (L < 10) continue;
+            const n = Math.max(2, Math.round(L / 70));
+            const targets = Array.from({ length: n }, (_, k) => (L * (k + 0.5)) / n);
+            for (const tgt of targets) {
+              const k = Math.max(1, cum.findIndex((c) => c >= tgt));
+              const [a, b] = [inside[k - 1], inside[k]];
+              const h = Math.atan2(b[1] - a[1], b[0] - a[0]);
+              for (const sgn of [1, -1]) {
+                const p: Vec2 = [b[0] - Math.sin(h) * off * sgn, b[1] + Math.cos(h) * off * sgn];
+                if (!pointInRings(p, tile.rings) || sample(grid, p[0], p[1]) < zSplit + depth + print.wall) continue;
+                reg.push(wasm.Manifold.cylinder(2 * depth, pinR, pinR, 20).translate([p[0], p[1], zSplit - depth]));
+                if (LIDS.notch && !notchDone) {
+                  const q: Vec2 = [b[0] - Math.sin(h) * (lv.boreHalfWidth + LIDS.margin) * sgn, b[1] + Math.cos(h) * (lv.boreHalfWidth + LIDS.margin) * sgn];
+                  notchCut.push(wasm.Manifold.cube([14, 8, 5], true).rotate([0, 0, (h * 180) / Math.PI]).translate([q[0], q[1], zSplit]));
+                  notchDone = true;
+                }
+              }
+            }
+          }
+          if (reg.length) { const u = wasm.Manifold.union(reg); lid = lid.subtract(u); base = base.subtract(u); }
+          else warnings.push(`Tile ${tile.id}: tunnel lid has no room for register pins`);
+          if (notchCut.length) { const u = wasm.Manifold.union(notchCut); lid = lid.subtract(u); base = base.subtract(u); }
+          lidTiles.push(tile.id);
+          splitTall(lid, `${tile.id}-lid`, 'lid', tile.id, [`Register pins: ${reg.length}`], regPts, zSplit);
+          solid = base;
+          notes.push('Has a removable tunnel lid');
+        }
+      }
+    }
+    splitTall(solid, tile.id, 'tile', tile.id, notes, regPts, 0);
+    fp.delete(); prism.delete();
+  }
+
+  // separate parts
+  const separateModels: BuildOutput['separateModels'] = [];
+  const globalParts = !input.skipGlobalParts;
+  const boardPrism = boardCS.extrude(topZ + 10).translate([0, 0, -topZ]);
+  for (const mi of modelInfo) {
+    if (!mi.m.separate || mi.m.mode !== 'add') continue;
+    separateModels.push({ name: mi.m.name, at: [(mi.b.min[0] + mi.b.max[0]) / 2, (mi.b.min[1] + mi.b.max[1]) / 2] });
+    if (!globalParts) continue;
+    let s = mi.solid;
+    if (mi.m.extendBase) {
+      const proj = s.project();
+      const pb = proj.bounds();
+      const ground = Math.min(sample(grid, pb.min[0], pb.min[1]), sample(grid, pb.max[0], pb.max[1]), sample(grid, (pb.min[0] + pb.max[0]) / 2, (pb.min[1] + pb.max[1]) / 2));
+      s = s.add(extrudeBetween(proj, Math.max(0, ground - 2), mi.b.min[2] + 0.5));
+    }
+    s = s.intersect(boardCS.extrude(topZ + 20).translate([0, 0, -10]));
+    pushPart(s, `model-${mi.m.name}`, 'model', undefined, ['Print separately; drops into its pocket']);
+  }
+  boardPrism.delete();
+
+  // pins and portals
+  if (globalParts && J.style === 'pins' && J.pins.printed && jointFeatures.length) {
+    const r = J.pins.diameter / 2;
+    const pin = wasm.Manifold.cylinder(J.pins.length, r, r, 24);
+    pushPart(pin, 'joint-pin', 'pin', undefined, [`Print ${jointFeatures.length}`], jointFeatures.length);
+  }
+  if (globalParts && fit.runs.length && LIDS.mode === 'removable') {
+    const r = LIDS.pinDiameter / 2;
+    pushPart(wasm.Manifold.cylinder(7.4, r, r, 20), 'lid-pin', 'pin', undefined, ['Or use filament offcuts'], 0);
+  }
+  const portalCount = fit.runs.reduce((s, r) => s + r.portals.length, 0);
+  if (globalParts && print.portals && portalCount) {
+    const hw = lv.boreHalfWidth + 0.3, wallH = lv.boreWallTop - lv.roadbedBottom;
+    const outer = wasm.CrossSection.square([2 * hw + 30, lv.boreTop - lv.roadbedBottom + 12]).translate([-(hw + 15), 0]);
+    const hole = new wasm.CrossSection([[[-hw, -1], [hw, -1], [hw, wallH], [0, wallH + hw], [-hw, wallH]]]);
+    const face = outer.subtract(hole).extrude(3);
+    pushPart(face, 'tunnel-portal', 'portal', undefined, [`Print ${portalCount}; glue at each portal`], portalCount);
+  }
+
+  // thin printed drilling-template pieces, one per tile
+  if (globalParts && FX.style !== 'glue' && FX.templatePieces) {
+    for (const tile of tiling.tiles) {
+      const fs = fixings.filter((f) => f.tile === tile.id);
+      if (!fs.length) continue;
+      let plate = new wasm.CrossSection(tile.rings, 'EvenOdd');
+      const holes = fs.map((f) => disc(f.p, 1.2, 16));
+      const b = tile.bounds;
+      const label = textPolys(`${tile.id}`, 2, false).map((poly) => poly.map(([x, y]) => [x + (b.minX + b.maxX) / 2 - textWidth(tile.id, 2) / 2, y + (b.minY + b.maxY) / 2] as Vec2));
+      plate = plate.subtract(new wasm.CrossSection([...holes, ...label], 'Positive'));
+      pushPart(plate.extrude(1.2), `${tile.id}-drill-template`, 'template', tile.id, ['Lay on the board, mark through the holes']);
+      plate.delete();
+    }
+  }
+
+  // hardware list
+  const hardware: HardwareItem[] = [...jointHardware(jointFeatures, J), ...fixingHardware(fixings, FX)];
+  finaliseLidPins(parts, hardware, LIDS.pinDiameter);
+
+  // thin ground warning
+  let thin = 0;
+  for (let k = 0; k < grid.h.length; k++) if (grid.h[k] < print.minFloor) thin++;
+  if (thin) warnings.push(`${Math.round(thin * grid.cell * grid.cell)} mm² of ground is thinner than the minimum floor (${print.minFloor} mm); raise the base height`);
+
+  progress('Done', 1);
+  boardCS.delete();
+  return { parts, tiling, fit: fitOut, fittedGrid: grid, joints: jointFeatures, fixings, hardware, lidTiles, separateModels, warnings };
+}
+
+/** Count lid register pins across all lid parts and update the hardware list and the pin part's quantity. */
+export function finaliseLidPins(parts: Part[], hardware: HardwareItem[], pinDiameter: number): void {
+  const n = parts.filter((p) => p.kind === 'lid' || (p.kind === 'layer' && p.name.includes('-lid'))).reduce((s, p) => s + Number((p.notes.find((x) => x.startsWith('Register pins:')) ?? ':0').split(':')[1]), 0);
+  const i = hardware.findIndex((h) => h.item.startsWith('Lid register pin'));
+  if (i >= 0) hardware.splice(i, 1);
+  if (n) hardware.push({ item: `Lid register pin ${pinDiameter}×7.4 mm (printed, or filament offcuts)`, qty: n });
+  const pin = parts.find((p) => p.name === 'lid-pin');
+  if (pin) pin.qty = n;
+}
+
+/** Raw terrain grid for a project (before fitting). Brush edits are added on top. */
+export function withEdits(base: HeightGrid, edits?: Float32Array): HeightGrid {
+  if (!edits || edits.length !== base.h.length) return base;
+  const g = cloneGrid(base);
+  for (let k = 0; k < g.h.length; k++) g.h[k] = Math.max(0, g.h[k] + edits[k]);
+  return g;
+}
+
