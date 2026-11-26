@@ -6,5 +6,6 @@ export default defineConfig({
   worker: { format: 'es' },
   build: { target: 'es2022' },
   optimizeDeps: { exclude: ['manifold-3d'] },
-  test: { environment: 'node', testTimeout: 60000 },
+  // Benchmarks live in tests/bench and only run with BENCH=1 (npm run bench).
+  test: { environment: 'node', testTimeout: 120000, include: process.env.BENCH ? ['tests/bench/*.test.ts'] : ['tests/*.test.ts'] },
 } as any);

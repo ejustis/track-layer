@@ -2,8 +2,8 @@ import type { App } from './state';
 import { Vec2, Pose, dist, uid, normAngle, distToSegment } from '../core';
 import { worldPieces, connectivity, placeAt, WorldPiece, PlacedPiece, checkLayout } from '../track/layout';
 import { sampleSeg, pieceGeom, snapTransform, applyPose } from '../track/geometry';
-import { gridRange, applyBrush, BrushKind, sample } from '../terrain/heightgrid';
-import { packFloats, unpackFloats } from '../project/store';
+import { gridRange, BrushKind, sample, HeightGrid } from '../terrain/heightgrid';
+import { time } from '../perf';
 import type { TurnoutDef } from '../catalog/catalog';
 import { modelFootprint } from './modelutil';
 import { insideTunnel, levelsFor } from '../terrain/fit';
@@ -22,8 +22,8 @@ export class Editor2D {
   private cx = 0; private cy = 0; private scale = 0.5;
   private mouse: Vec2 = [0, 0];
   private drag: null | { mode: 'pan' | 'move' | 'measure' | 'brush'; start: Vec2; last: Vec2; ids?: string[]; model?: string; tunnel?: string; moved?: boolean } = null;
-  private terrainImg: HTMLCanvasElement | null = null;
-  private terrainKey = '';
+  private img: { canvas: HTMLCanvasElement; data: ImageData; grid: HeightGrid; version: number; step: number; min: number; span: number; nx: number; ny: number } | null = null;
+  private chk: { version: number; result: ReturnType<typeof checkLayout> } | null = null;
   measure: { a: Vec2; b: Vec2 } | null = null;
   onReadout: (s: string) => void = () => {};
   private fitted = false;
@@ -40,7 +40,6 @@ export class Editor2D {
     this.canvas.tabIndex = 0;
     this.canvas.addEventListener('keydown', (e) => this.onKey(e));
     app.on((k) => {
-      if (k.has('terrain') || k.has('board') || k.has('preview') || k.has('project')) this.terrainKey = '';
       if (k.has('project') || k.has('board')) this.fitted = false;
       this.draw();
     });
@@ -181,7 +180,7 @@ export class Editor2D {
     }
     if (this.tool === 'tunnel') { this.placeTunnel(p); return; }
     if (this.tool === 'measure') { const a = this.snapPoint(p); this.measure = { a, b: a }; this.drag = { mode: 'measure', start: s, last: s }; return; }
-    if (this.tool === 'brush') { this.drag = { mode: 'brush', start: s, last: s }; this.paint(p); return; }
+    if (this.tool === 'brush') { this.drag = { mode: 'brush', start: s, last: s }; this.app.beginStroke(); this.paint(p); return; }
     // select
     const mid = this.hitModel(p);
     const hp = mid ? null : this.hitPiece(p);
@@ -205,6 +204,7 @@ export class Editor2D {
     const s = this.evPt(e), p = this.toWorld(s);
     this.mouse = p;
     const d = this.drag;
+    if (d?.mode === 'brush') { this.paint(p); return; } // redraw happens on the app's change notification
     if (d?.mode === 'pan') { this.userMoved = true; this.cx -= (s[0] - d.last[0]) / this.scale; this.cy += (s[1] - d.last[1]) / this.scale; d.last = s; }
     else if (d?.mode === 'move') {
       const dx = (s[0] - d.last[0]) / this.scale, dy = -(s[1] - d.last[1]) / this.scale;
@@ -218,14 +218,13 @@ export class Editor2D {
       }
       d.last = s;
     } else if (d?.mode === 'measure' && this.measure) { this.measure.b = this.snapPoint(p); }
-    else if (d?.mode === 'brush') this.paint(p);
     this.updateReadout();
     this.draw();
   }
 
   private onUp(e: PointerEvent) {
     if (this.drag?.mode === 'move' && this.drag.moved && this.drag.ids) this.snapGroup(this.drag.ids);
-    if (this.drag?.mode === 'brush') this.app.changed(['terrain']);
+    if (this.drag?.mode === 'brush') this.app.endStroke();
     this.drag = null;
     this.canvas.releasePointerCapture(e.pointerId);
     this.draw();
@@ -255,19 +254,8 @@ export class Editor2D {
   }
 
   private paint(p: Vec2) {
-    const app = this.app;
-    const base = app.terrain;
-    let id = app.project.terrain.editsAsset;
-    let delta = id ? unpackFloats(app.assets.get(id)!) : null;
-    if (!delta || delta.length !== base.h.length) { delta = new Float32Array(base.h.length); id = uid('edits'); app.project.terrain.editsAsset = id; }
     const b = this.brush;
-    // apply the brush to the combined height, then store the difference
-    const combined = { ...base, h: new Float32Array(base.h) };
-    const before = new Float32Array(combined.h);
-    applyBrush(combined, b.kind, p[0], p[1], b.radius, b.strength, b.kind === 'flatten' ? sample(base, p[0], p[1]) : undefined);
-    for (let k = 0; k < delta.length; k++) delta[k] += combined.h[k] - before[k];
-    app.assets.set(id!, packFloats(delta));
-    app.changed(['terrain']);
+    this.app.strokeAt(b.kind, p[0], p[1], b.radius, b.strength);
   }
 
   private onKey(e: KeyboardEvent) {
@@ -364,32 +352,68 @@ export class Editor2D {
     this.onReadout(s);
   }
 
-  private terrainImage(): HTMLCanvasElement | null {
-    const g = this.app.preview?.fittedGrid ?? this.app.terrain;
-    const key = `${g.nx}x${g.ny}:${this.app.preview ? 'fit' : 'raw'}:${g.h.length}:${g.h[0]}:${g.h[g.h.length >> 1]}`;
-    if (this.terrainImg && this.terrainKey === key) return this.terrainImg;
-    const step = Math.max(1, Math.ceil(Math.max(g.nx, g.ny) / 700));
-    const w = Math.ceil(g.nx / step), h = Math.ceil(g.ny / step);
-    const c = document.createElement('canvas'); c.width = w; c.height = h;
-    const ctx = c.getContext('2d')!;
-    const img = ctx.createImageData(w, h);
-    const { min, max } = gridRange(g);
-    const span = max - min || 1;
-    for (let j = 0; j < h; j++) for (let i = 0; i < w; i++) {
-      const v = (g.h[Math.min(g.ny - 1, j * step) * g.nx + Math.min(g.nx - 1, i * step)] - min) / span;
-      // hypsometric tint: green lowland to brown to pale peaks
-      const r = v < 0.5 ? 120 + v * 140 : 190 + (v - 0.5) * 120;
-      const gg = v < 0.5 ? 160 - v * 40 : 140 + (v - 0.5) * 160;
-      const b = v < 0.5 ? 100 - v * 60 : 70 + (v - 0.5) * 300;
-      const k = ((h - 1 - j) * w + i) * 4;
-      img.data[k] = r; img.data[k + 1] = gg; img.data[k + 2] = b; img.data[k + 3] = 255;
-    }
-    ctx.putImageData(img, 0, 0);
-    this.terrainImg = c; this.terrainKey = key;
-    return c;
+  /** Hypsometric tint: green lowland to brown to pale peaks. */
+  private tint(img: ImageData, k: number, v: number) {
+    v = v < 0 ? 0 : v > 1 ? 1 : v;
+    img.data[k] = v < 0.5 ? 120 + v * 140 : 190 + (v - 0.5) * 120;
+    img.data[k + 1] = v < 0.5 ? 160 - v * 40 : 140 + (v - 0.5) * 160;
+    img.data[k + 2] = v < 0.5 ? 100 - v * 60 : 70 + (v - 0.5) * 300;
+    img.data[k + 3] = 255;
   }
 
-  draw() {
+  /**
+   * Terrain image, rebuilt only when the terrain version changes. During a brush stroke only the
+   * touched cells are repainted (with the colour range frozen at the start of the stroke).
+   */
+  private terrainImage(): HTMLCanvasElement | null {
+    const app = this.app;
+    const g = app.preview?.fittedGrid ?? app.terrain;
+    const im = this.img;
+    if (im && im.version === app.terrainVersion && im.grid === g) return im.canvas;
+    if (im && im.grid === g && app.dirtyRect && im.nx === g.nx && im.ny === g.ny) {
+      time('terrain image (partial)', () => {
+        const r = app.dirtyRect!;
+        const st = im.step, w = im.data.width, h = im.data.height;
+        const pi0 = Math.floor(r.i0 / st), pi1 = Math.min(w - 1, Math.ceil(r.i1 / st));
+        const pj0 = Math.floor(r.j0 / st), pj1 = Math.min(h - 1, Math.ceil(r.j1 / st));
+        for (let j = pj0; j <= pj1; j++) for (let i = pi0; i <= pi1; i++) {
+          this.tint(im.data, ((h - 1 - j) * w + i) * 4, (g.h[Math.min(g.ny - 1, j * st) * g.nx + Math.min(g.nx - 1, i * st)] - im.min) / im.span);
+        }
+        im.canvas.getContext('2d')!.putImageData(im.data, 0, 0, pi0, h - 1 - pj1, pi1 - pi0 + 1, pj1 - pj0 + 1);
+      });
+      im.version = app.terrainVersion;
+      return im.canvas;
+    }
+    return time('terrain image (full)', () => {
+      const step = Math.max(1, Math.ceil(Math.max(g.nx, g.ny) / 700));
+      const w = Math.ceil(g.nx / step), h = Math.ceil(g.ny / step);
+      const canvas = im && im.canvas.width === w && im.canvas.height === h ? im.canvas : document.createElement('canvas');
+      canvas.width = w; canvas.height = h;
+      const ctx = canvas.getContext('2d')!;
+      const data = ctx.createImageData(w, h);
+      const { min, max } = gridRange(g);
+      const span = max - min || 1;
+      for (let j = 0; j < h; j++) for (let i = 0; i < w; i++) {
+        this.tint(data, ((h - 1 - j) * w + i) * 4, (g.h[Math.min(g.ny - 1, j * step) * g.nx + Math.min(g.nx - 1, i * step)] - min) / span);
+      }
+      ctx.putImageData(data, 0, 0);
+      this.img = { canvas, data, grid: g, version: app.terrainVersion, step, min, span, nx: g.nx, ny: g.ny };
+      return canvas;
+    });
+  }
+
+  /** Layout checks only change with the track, board or settings. */
+  private checks() {
+    const app = this.app;
+    if (!this.chk || this.chk.version !== app.layoutVersion) {
+      this.chk = { version: app.layoutVersion, result: time('checkLayout', () => checkLayout(app.cat, app.project.layout, app.project.inventory, app.board.rings, app.project.board.trackMargin)) };
+    }
+    return this.chk.result;
+  }
+
+  draw() { time('2D draw', () => this.drawNow()); }
+
+  private drawNow() {
     const { ctx, canvas, app } = this;
     if (!canvas.width) return;
     if (!this.fitted) this.fit();
@@ -418,18 +442,18 @@ export class Editor2D {
     for (const r of board.rings) { path(r); ctx.stroke(); }
     for (const h of board.holes) { const s = this.toScreen([h.x, h.y]); ctx.beginPath(); ctx.arc(s[0], s[1], Math.max(2, h.diameter / 2 * this.scale), 0, Math.PI * 2); ctx.stroke(); }
     // seams
-    const res = app.build ?? app.preview;
-    if (res) {
+    const tiling = (app.build ?? app.preview)?.tiling ?? app.lastTiling;
+    if (tiling) {
       ctx.strokeStyle = 'rgba(30,60,140,0.8)'; ctx.lineWidth = 1.5 * dpr; ctx.setLineDash([8 * dpr, 6 * dpr]);
-      for (const t of res.tiling.tiles) for (const r of t.rings) { path(r); ctx.stroke(); }
+      for (const t of tiling.tiles) for (const r of t.rings) { path(r); ctx.stroke(); }
       ctx.setLineDash([]);
       ctx.fillStyle = 'rgba(20,40,100,0.85)'; ctx.font = `${12 * dpr}px sans-serif`; ctx.textAlign = 'center';
-      for (const t of res.tiling.tiles) { const s = this.toScreen([(t.bounds.minX + t.bounds.maxX) / 2, (t.bounds.minY + t.bounds.maxY) / 2]); ctx.fillText(t.id, s[0], s[1]); }
+      for (const t of tiling.tiles) { const s = this.toScreen([(t.bounds.minX + t.bounds.maxX) / 2, (t.bounds.minY + t.bounds.maxY) / 2]); ctx.fillText(t.id, s[0], s[1]); }
     }
     // track
     const cat = app.cat;
     const wps = worldPieces(cat, app.project.layout);
-    const chk = checkLayout(cat, app.project.layout, app.project.inventory, board.rings, app.project.board.trackMargin);
+    const chk = this.checks();
     const bad = new Set([...chk.overlaps.flatMap((o) => [o.a, o.b]), ...chk.outside.map((o) => o.piece)]);
     const tunnelPieces = new Set<number>();
     if (app.preview) for (const s of app.preview.fit.samples) if (s.kind === 'tunnel') tunnelPieces.add(s.piece);

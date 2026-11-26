@@ -2,8 +2,10 @@ import type { ManifoldToplevel, Manifold, CrossSection } from 'manifold-3d';
 import { Vec2, Vec3, Polygon, bbox, pointInRings } from '../core';
 import { getCatalog, Scale } from '../catalog/catalog';
 import { Layout, worldPieces, railJoints } from '../track/layout';
-import { HeightGrid, cloneGrid, sample, erode, gridRange, makeGrid } from '../terrain/heightgrid';
+import { HeightGrid, sample, erode, gridRange, makeGrid } from '../terrain/heightgrid';
 import { fitTerrain, FitParams, FitResult, TunnelObject } from '../terrain/fit';
+import { distanceField } from '../terrain/distance';
+import { time } from '../perf';
 import { computeTiling, Printer, Tiling, AvoidPoint, Tile } from './tiling';
 import { heightfieldSolid, corridor, toTriMesh, TriMesh, manifoldFromTriMesh, disc, extrudeBetween } from '../geometry/mesh';
 import type { PrintSettings, JointSettings, FixingSettings, LidSettings, PlacedModel } from '../project/types';
@@ -31,7 +33,8 @@ export interface BuildInput {
   meshes: Record<string, TriMesh>;
   onlyTiles?: string[];
   previewOnly?: boolean; // stop after fit + tiling (fast)
-  skipGlobalParts?: boolean; // parallel builds: only one worker emits separate models, pins, portals and templates
+  skipGlobalParts?: boolean;
+  tileShard?: { k: number; n: number }; // parallel builds: build every n-th tile starting at k // parallel builds: only one worker emits separate models, pins, portals and templates
 }
 
 export type PartKind = 'tile' | 'lid' | 'layer' | 'model' | 'pin' | 'portal' | 'template';
@@ -65,25 +68,6 @@ export interface BuildOutput {
 }
 
 export type Progress = (msg: string, frac: number) => void;
-
-/** Distance (mm) from every grid node to the nearest of `pts`, computed out to `radius` (Infinity beyond). */
-export function distanceGrid(g: HeightGrid, pts: Vec2[], radius: number): Float32Array {
-  const d = new Float32Array(g.nx * g.ny).fill(Infinity);
-  const r = Math.ceil(radius / g.cell);
-  for (const [x, y] of pts) {
-    const ci = Math.round((x - g.x0) / g.cell), cj = Math.round((y - g.y0) / g.cell);
-    for (let j = Math.max(0, cj - r); j <= Math.min(g.ny - 1, cj + r); j++) {
-      const dy = g.y0 + j * g.cell - y;
-      for (let i = Math.max(0, ci - r); i <= Math.min(g.nx - 1, ci + r); i++) {
-        const dx = g.x0 + i * g.cell - x;
-        const v = Math.sqrt(dx * dx + dy * dy);
-        const k = j * g.nx + i;
-        if (v < d[k]) d[k] = v;
-      }
-    }
-  }
-  return d;
-}
 
 function densify(lines: Vec2[][], step: number): Vec2[] {
   const out: Vec2[] = [];
@@ -189,7 +173,7 @@ export async function buildParts(wasm: ManifoldToplevel, input: BuildInput, prog
   const { print, printer, joints: J, fixing: FX, lids: LIDS } = input;
   progress('Fitting terrain to track', 0.02);
   const wps = worldPieces(cat, input.layout);
-  const fit = fitTerrain(cat, input.terrain, wps, input.fit, input.tunnels ?? []);
+  const fit = time('fitTerrain', () => fitTerrain(cat, input.terrain, wps, input.fit, input.tunnels ?? []));
   const lv = fit.levels;
   const grid = fit.grid;
   const roadHW = C.roadbedWidth / 2;
@@ -235,7 +219,7 @@ export async function buildParts(wasm: ManifoldToplevel, input: BuildInput, prog
   for (const w of wirePoints) avoid.push({ p: w.p, r: 15, w: 5, why: 'wire hole' });
 
   progress('Cutting into tiles', 0.06);
-  const tiling = computeTiling(wasm, input.board, printer, jointExtra(J), avoid);
+  const tiling = time('computeTiling', () => computeTiling(wasm, input.board, printer, jointExtra(J), avoid));
   warnings.push(...tiling.warnings);
   for (const mi of modelInfo) {
     const crosses = tiling.xs.slice(1, -1).some((x) => x > mi.b.min[0] && x < mi.b.max[0]) || tiling.ys.slice(1, -1).some((y) => y > mi.b.min[1] && y < mi.b.max[1]);
@@ -297,11 +281,11 @@ export async function buildParts(wasm: ManifoldToplevel, input: BuildInput, prog
     cavity = new Float32Array(er.h.length);
     for (let k = 0; k < cavity.length; k++) cavity[k] = er.h[k] - print.wall;
     const floorCap = lv.roadbedBottom - print.minFloor;
-    const dTrack = distanceGrid(grid, allTrackPts, roadHW + input.fit.shoulder + print.wall + 2);
+    const dTrack = distanceField(grid, fit.centrelines, [], roadHW + input.fit.shoulder + print.wall + 2);
     for (let k = 0; k < cavity.length; k++) if (dTrack[k] <= roadHW + input.fit.shoulder + print.wall) cavity[k] = Math.min(cavity[k], floorCap);
     if (tunnelPts.length) {
       const R = lv.boreHalfWidth + print.wall + (LIDS.mode === 'removable' ? LIDS.margin + print.wall : 0);
-      const dT = distanceGrid(grid, tunnelPts, R + 2);
+      const dT = distanceField(grid, fit.tunnelLines, [], R + 2);
       for (let k = 0; k < cavity.length; k++) {
         if (dT[k] <= lv.boreHalfWidth + print.wall) cavity[k] = Math.min(cavity[k], floorCap);
         else if (dT[k] <= R) cavity[k] = Math.min(cavity[k], zSplit - 4 - print.wall);
@@ -386,7 +370,8 @@ export async function buildParts(wasm: ManifoldToplevel, input: BuildInput, prog
     return polys.length ? new wasm.CrossSection(polys, 'Positive') : null;
   };
 
-  const tiles = input.onlyTiles ? tiling.tiles.filter((t) => input.onlyTiles!.includes(t.id)) : tiling.tiles;
+  let tiles = input.onlyTiles ? tiling.tiles.filter((t) => input.onlyTiles!.includes(t.id)) : tiling.tiles;
+  if (input.tileShard) { const { k, n } = input.tileShard; tiles = tiles.filter((_, i) => i % n === k); }
   for (let ti = 0; ti < tiles.length; ti++) {
     const tile = tiles[ti];
     progress(`Building tile ${tile.id}`, 0.18 + (0.72 * ti) / tiles.length);
@@ -628,11 +613,4 @@ export function finaliseLidPins(parts: Part[], hardware: HardwareItem[], pinDiam
   if (pin) pin.qty = n;
 }
 
-/** Raw terrain grid for a project (before fitting). Brush edits are added on top. */
-export function withEdits(base: HeightGrid, edits?: Float32Array): HeightGrid {
-  if (!edits || edits.length !== base.h.length) return base;
-  const g = cloneGrid(base);
-  for (let k = 0; k < g.h.length; k++) g.h[k] = Math.max(0, g.h[k] + edits[k]);
-  return g;
-}
 

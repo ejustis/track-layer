@@ -188,10 +188,10 @@ export class Panels {
       el('div', { class: 'btns' }, ...(['raise', 'lower', 'smooth', 'flatten'] as const).map((k) => btn(k[0].toUpperCase() + k.slice(1), () => { this.ed.brush.kind = k; this.ed.setTool('brush'); this.render(); }, this.ed.tool === 'brush' && this.ed.brush.kind === k ? 'active' : ''))),
       sliderRow('Radius (mm)', this.ed.brush.radius, 5, 200, 5, (v) => { this.ed.brush.radius = v; }),
       sliderRow('Strength', this.ed.brush.strength, 0.1, 5, 0.1, (v) => { this.ed.brush.strength = v; }),
-      el('div', { class: 'btns' }, btn('Stop brushing', () => { this.ed.setTool('select'); this.render(); }), btn('Clear brush edits', () => set((q) => { q.editsAsset = undefined; }))),
+      el('div', { class: 'btns' }, btn('Stop brushing', () => { this.ed.setTool('select'); this.render(); }), btn('Clear brush edits', () => set((q) => { q.editsAsset = undefined; q.editsLattice = undefined; }))),
       hint('Paint in the 2D view. Edits are stored on top of the generated or imported terrain.'),
       h3('Resolution'),
-      numRow('Mesh cell size', app.project.print.cell, (v) => app.edit(['terrain', 'settings'], (q) => { q.print.cell = Math.max(0.5, v); q.terrain.editsAsset = undefined; }), { unit: 'mm', hint: 'Smaller is smoother but slower to build. Changing it clears brush edits.' }),
+      numRow('Mesh cell size', app.project.print.cell, (v) => app.edit(['terrain', 'settings'], (q) => { q.print.cell = Math.max(0.5, v); }), { unit: 'mm', hint: `Used when building tiles; smaller is smoother but slower. While editing, terrain is shown at ${app.previewCell} mm.` }),
     );
     return out;
   }
@@ -313,8 +313,10 @@ export class Panels {
       chkRow('Finger notch', lids.notch, (v) => app.edit(['settings'], (q) => { q.lids.notch = v; })),
     );
     out.push(chkRow('Export portal faces', app.project.print.portals, (v) => app.edit(['settings'], (q) => { q.print.portals = v; })));
-    out.push(el('div', { class: 'btns' }, btn(app.buildState.running ? 'Working…' : 'Preview fit and tiles', () => app.runPreview(), 'primary')),
-      hint('The preview flattens the track bed, decides tunnels vs cuts and lays out the tiles. Tunnels show brown in the 2D view.'));
+    out.push(el('div', { class: 'btns' }, btn(app.previewState.running ? 'Updating…' : 'Refresh preview', () => app.runPreview(), 'primary')),
+      chkRow('Update the preview automatically', app.autoPreview, (v) => { app.autoPreview = v; if (v) app.schedulePreview(0); this.render(); }),
+      hint(`The preview flattens the track bed, decides tunnels vs cuts and lays out the tiles, at ${app.previewCell} mm resolution. Tunnels show brown in the 2D view.`),
+      app.previewState.error ? el('div', { class: 'bad' }, app.previewState.error) : null);
     if (app.preview) {
       const runs = app.preview.fit.runs;
       out.push(el('div', { class: 'muted' }, `${runs.length} tunnel(s)${runs.length ? `: ${runs.map((r) => `${r.length.toFixed(0)} mm`).join(', ')}` : ''} · ${app.preview.tiling.tiles.length} tiles`));

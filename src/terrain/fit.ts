@@ -4,6 +4,7 @@ import type { WorldPiece } from '../track/layout';
 import { sampleSeg } from '../track/geometry';
 import { HeightGrid, cloneGrid, sample } from './heightgrid';
 import { makeNoise2 } from './noise';
+import { distanceField } from './distance';
 
 export interface FitParams {
   formationHeight: number; // ground level at the track (mm above the board)
@@ -211,6 +212,19 @@ export function fitTerrain(cat: Catalog, srcIn: HeightGrid, wps: WorldPiece[], p
   // ground is too low. The mountain is a smooth hill (full height over the bore and lid, an S-curve
   // flank whose steepest part matches the mountain slope), roughened with noise, and blended into the
   // existing ground with a soft maximum so there is no crease at its foot.
+  /** Polylines through consecutive track nodes that satisfy `pred` (for the distance transforms). */
+  const runsOf = (pred: (i: number) => boolean): Vec2[][] => {
+    const out: Vec2[][] = [];
+    for (const ids of lineNodes) {
+      let cur: Vec2[] = [];
+      for (const i of ids) {
+        if (pred(i)) cur.push([nodes[i].x, nodes[i].y]);
+        else { if (cur.length) out.push(cur); cur = []; }
+      }
+      if (cur.length) out.push(cur);
+    }
+    return out;
+  };
   const needIdx = nodes.map((_, i) => i).filter((i) => tunnel[i] && forced[i] && ground[i] < needForTunnel + 1);
   if (needIdx.length || tunnels.length) {
     src = cloneGrid(src);
@@ -222,18 +236,15 @@ export function fitTerrain(cat: Catalog, srcIn: HeightGrid, wps: WorldPiece[], p
     const flank = (d: number) => (d <= 0 ? top : d >= span ? 0 : top * (1 - smooth01(d / span)));
     const mtn = new Float32Array(src.h.length).fill(-Infinity);
     const isCore = new Uint8Array(src.h.length);
-    const R = Math.ceil((core + span) / src.cell);
-    for (let k = 0; k < needIdx.length; k++) {
-      const n = nodes[needIdx[k]];
-      const ci = Math.round((n.x - src.x0) / src.cell), cj = Math.round((n.y - src.y0) / src.cell);
-      for (let j = Math.max(0, cj - R); j <= Math.min(src.ny - 1, cj + R); j++) for (let i = Math.max(0, ci - R); i <= Math.min(src.nx - 1, ci + R); i++) {
-        const d = Math.hypot(src.x0 + i * src.cell - n.x, src.y0 + j * src.cell - n.y);
-        const idx = j * src.nx + i;
-        // a gentle crown along the ridge, then the flank
-        const h = d <= core ? top + (core - d) * 0.3 : flank(d - core);
-        if (h > mtn[idx]) mtn[idx] = h;
-        if (d <= core) isCore[idx] = 1;
-      }
+    // one distance transform from the forced track, then the profile as a function of distance
+    const needSet = new Set(needIdx);
+    const dF = needIdx.length ? distanceField(src, runsOf((i) => needSet.has(i)), [], core + span) : null;
+    if (dF) for (let idx = 0; idx < dF.length; idx++) {
+      const d = dF[idx];
+      if (!Number.isFinite(d)) continue;
+      // a gentle crown along the ridge, then the flank
+      mtn[idx] = d <= core ? top + (core - d) * 0.3 : flank(d - core);
+      if (d <= core) isCore[idx] = 1;
     }
     for (const t of tunnels) {
       const half = Math.max(t.length, t.width) / 2 + span;
@@ -309,27 +320,15 @@ export function fitTerrain(cat: Catalog, srcIn: HeightGrid, wps: WorldPiece[], p
   const tanA = Math.tan((p.bankAngle * Math.PI) / 180);
   const portalWing = lv.boreHalfWidth + p.roofMin + 4; // portal face half-width
   const flatHalf = halfRoad + p.shoulder;
-  const reach = flatHalf + 400;
-  const best = new Float32Array(out.h.length).fill(Infinity); // distance to nearest cut node
-  const bestTunnel = new Float32Array(out.h.length).fill(Infinity);
-  const r = Math.ceil(reach / out.cell);
-  // spatial pass: for each node, update cells within reach (capped by how high the bank could go)
+  // Distances to open-cut track and to tunnel track: exact distance transforms, O(cells).
+  // Each is capped where it stops mattering (beyond it the banks can't reach any terrain, or the
+  // portal protection has fallen below the formation), which matches the old stamped version.
   let maxH = -Infinity;
   for (const v of src.h) if (v > maxH) maxH = v;
-  const bankReach = Math.min(reach, flatHalf + Math.max(maxH - lv.formation, lv.formation) / Math.max(tanA, 0.05) + out.cell * 2);
-  const rr = Math.min(r, Math.ceil(bankReach / out.cell));
-  nodes.forEach((n, k) => {
-    const ci = Math.round((n.x - out.x0) / out.cell), cj = Math.round((n.y - out.y0) / out.cell);
-    const target = tunnel[k] ? bestTunnel : best;
-    const lim = tunnel[k] ? Math.ceil((portalWing + Math.max(0, needForTunnel - lv.formation) / Math.max(tanA, 0.05) + 2) / out.cell) : rr;
-    for (let j = Math.max(0, cj - lim); j <= Math.min(out.ny - 1, cj + lim); j++) {
-      for (let i = Math.max(0, ci - lim); i <= Math.min(out.nx - 1, ci + lim); i++) {
-        const d = Math.hypot(out.x0 + i * out.cell - n.x, out.y0 + j * out.cell - n.y);
-        const idx = j * out.nx + i;
-        if (d < target[idx]) target[idx] = d;
-      }
-    }
-  });
+  const bankReach = flatHalf + Math.max(maxH - lv.formation, lv.formation) / Math.max(tanA, 0.05) + out.cell * 2;
+  const tunnelReach = portalWing + Math.max(0, needForTunnel - lv.formation) / Math.max(tanA, 0.05) + 2 * out.cell;
+  const best = distanceField(out, runsOf((i) => !tunnel[i]), [], bankReach);
+  const bestTunnel = distanceField(out, runsOf((i) => tunnel[i]), [], tunnelReach);
   for (let idx = 0; idx < out.h.length; idx++) {
     const d = best[idx]; // distance to the nearest open-cut track
     if (!Number.isFinite(d)) continue;

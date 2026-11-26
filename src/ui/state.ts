@@ -1,18 +1,22 @@
 import type { ManifoldToplevel } from 'manifold-3d';
 import type { Project } from '../project/types';
-import { Assets, autosave, saveLandscape, loadLandscape } from '../project/store';
+import { Assets, autosave, saveLandscape, loadLandscape, packFloats } from '../project/store';
 import { defaultProject } from '../project/defaults';
-import { projectBoard, projectTerrain } from '../project/derive';
+import { projectBoard, projectTerrain, baseTerrain, editsGrid, addEdits, previewCell } from '../project/derive';
 import type { Board } from '../board/board';
-import type { HeightGrid } from '../terrain/heightgrid';
+import { HeightGrid, applyBrush, BrushKind, sample, makeGrid } from '../terrain/heightgrid';
 import { getCatalog, Catalog } from '../catalog/catalog';
 import type { BuildOutput, BuildInput } from '../pipeline/build';
-import { BuildClient } from '../pipeline/client';
+import { BuildClient, Superseded } from '../pipeline/client';
 import { unpackMesh } from '../project/store';
 import type { TriMesh } from '../geometry/mesh';
 import { boardBounds } from '../board/board';
+import type { Tiling } from '../pipeline/tiling';
+import { uid } from '../core';
+import { time, timeAsync } from '../perf';
 
-export type ChangeKind = 'layout' | 'board' | 'terrain' | 'models' | 'settings' | 'build' | 'selection' | 'preview' | 'project' | 'measure';
+/** 'terrain-edit' = a brush stroke: the cached base terrain stays, only the edited cells change. */
+export type ChangeKind = 'layout' | 'board' | 'terrain' | 'terrain-edit' | 'models' | 'settings' | 'build' | 'selection' | 'preview' | 'project' | 'measure';
 
 export type Selection =
   | { kind: 'piece'; id: string }
@@ -23,6 +27,9 @@ export type Selection =
 
 type Listener = (kinds: Set<ChangeKind>) => void;
 
+/** Grid-index rectangle touched by the last brush step (for partial redraws). */
+export interface CellRect { i0: number; i1: number; j0: number; j1: number }
+
 export class App {
   project: Project;
   assets: Assets = new Map();
@@ -30,14 +37,28 @@ export class App {
   selection: Selection = null;
   preview: BuildOutput | null = null;
   build: BuildOutput | null = null;
+  /** Last tiling seen, kept while a new preview is computing so seams don't flicker. */
+  lastTiling: Tiling | null = null;
   buildState: { running: boolean; msg: string; frac: number; error?: string } = { running: false, msg: '', frac: 0 };
+  previewState: { running: boolean; error?: string; ms?: number } = { running: false };
+  /** Bumped whenever the displayed terrain changes (base, edits or a new fit preview). */
+  terrainVersion = 0;
+  /** Bumped whenever track, board or check-relevant settings change. */
+  layoutVersion = 0;
+  /** Cells changed by the latest brush step, or null for a full change. */
+  dirtyRect: CellRect | null = null;
+  autoPreview = true;
   status = '';
   private listeners: Listener[] = [];
   private undoStack: string[] = [];
   private redoStack: string[] = [];
   private boardCache: Board | null = null;
+  private baseCache: HeightGrid | null = null;
   private terrainCache: HeightGrid | null = null;
+  private stroke: { edits: HeightGrid } | null = null;
   private saveTimer: number | undefined;
+  private previewTimer: number | undefined;
+  private previewSeq = 0;
   private client = new BuildClient();
   private pending = new Set<ChangeKind>();
   private raf = 0;
@@ -51,8 +72,15 @@ export class App {
     return this.boardCache;
   }
 
+  /** Cell size of the terrain shown while editing. */
+  get previewCell(): number { return previewCell(this.project, this.board); }
+
+  /** Terrain before fitting, at preview resolution, with brush edits. Brush strokes modify it in place. */
   get terrain(): HeightGrid {
-    if (!this.terrainCache) this.terrainCache = projectTerrain(this.project, this.assets, this.board);
+    if (!this.terrainCache) {
+      if (!this.baseCache) this.baseCache = baseTerrain(this.project, this.assets, this.board, this.previewCell);
+      this.terrainCache = addEdits(this.baseCache, editsGrid(this.project, this.assets, this.board));
+    }
     return this.terrainCache;
   }
 
@@ -70,24 +98,94 @@ export class App {
   }
 
   changed(kinds: ChangeKind[]) {
+    let previewStale = false;
     for (const k of kinds) {
-      if (k === 'board') { this.boardCache = null; this.terrainCache = null; }
-      if (k === 'terrain') this.terrainCache = null;
-      if (k === 'project') { this.boardCache = null; this.terrainCache = null; this.preview = null; this.build = null; }
-      if (['layout', 'board', 'terrain', 'models', 'settings'].includes(k)) {
+      if (k === 'board' || k === 'project') { this.boardCache = null; this.baseCache = null; this.terrainCache = null; }
+      if (k === 'terrain') { this.baseCache = null; this.terrainCache = null; }
+      if (k === 'board' || k === 'terrain' || k === 'terrain-edit' || k === 'project') this.terrainVersion++;
+      if (k === 'layout' || k === 'board' || k === 'settings' || k === 'project') this.layoutVersion++;
+      if (k !== 'terrain-edit') this.dirtyRect = null;
+      if (['layout', 'board', 'terrain', 'terrain-edit', 'models', 'settings', 'project'].includes(k)) {
         // results are stale once inputs change
         if (this.build) { this.build = null; this.pending.add('build'); }
-        this.preview = null; this.pending.add('preview');
       }
+      if (['layout', 'board', 'terrain', 'terrain-edit', 'settings', 'project'].includes(k)) {
+        if (this.preview) { this.lastTiling = this.preview.tiling; this.preview = null; this.terrainVersion++; }
+        this.pending.add('preview');
+        previewStale = true;
+      }
+      if (k === 'project') { this.build = null; this.lastTiling = null; }
       this.pending.add(k);
     }
-    if (kinds.some((k) => k !== 'selection' && k !== 'build' && k !== 'preview')) this.scheduleSave();
+    if (previewStale && !this.stroke) this.schedulePreview();
+    if (kinds.some((k) => !['selection', 'build', 'preview', 'terrain-edit'].includes(k))) this.scheduleSave();
     if (!this.raf) this.raf = requestAnimationFrame(() => {
       this.raf = 0;
       const ks = new Set(this.pending); this.pending.clear();
       for (const l of this.listeners) l(ks);
+      this.dirtyRect = null; // consumed by this round of listeners
     });
   }
+
+  /** Debounced live fit preview (latest request wins in a persistent worker). */
+  schedulePreview(delay = 150) {
+    if (!this.autoPreview) return;
+    clearTimeout(this.previewTimer);
+    this.previewTimer = window.setTimeout(() => { void this.runPreview(); }, delay);
+  }
+
+  // ---------- brush strokes ----------
+
+  /** Start a stroke: one undo step covers the whole stroke. */
+  beginStroke() {
+    this.undoStack.push(JSON.stringify(this.project));
+    if (this.undoStack.length > 100) this.undoStack.shift();
+    this.redoStack = [];
+    const t = this.terrain;
+    // edits live on the preview lattice; carry over earlier edits (resampled if the lattice moved)
+    const edits = makeGrid((t.nx - 1) * t.cell, (t.ny - 1) * t.cell, t.cell, t.x0, t.y0, 0);
+    const old = editsGrid(this.project, this.assets, this.board);
+    if (old) {
+      const same = old.nx === edits.nx && old.ny === edits.ny && old.cell === edits.cell;
+      for (let j = 0; j < edits.ny; j++) for (let i = 0; i < edits.nx; i++) {
+        const k = j * edits.nx + i;
+        edits.h[k] = same ? old.h[k] : sample(old, edits.x0 + i * edits.cell, edits.y0 + j * edits.cell);
+      }
+    }
+    this.stroke = { edits };
+    clearTimeout(this.previewTimer);
+  }
+
+  /** Apply one brush step to the shown terrain and the edits delta, touching only the brush's cells. */
+  strokeAt(kind: BrushKind, x: number, y: number, radius: number, strength: number) {
+    if (!this.stroke) this.beginStroke();
+    const t = this.terrain, e = this.stroke!.edits;
+    const r = Math.ceil(radius / t.cell) + 1;
+    const ci = Math.round((x - t.x0) / t.cell), cj = Math.round((y - t.y0) / t.cell);
+    const rect = { i0: Math.max(0, ci - r), i1: Math.min(t.nx - 1, ci + r), j0: Math.max(0, cj - r), j1: Math.min(t.ny - 1, cj + r) };
+    const before: number[] = [];
+    for (let j = rect.j0; j <= rect.j1; j++) for (let i = rect.i0; i <= rect.i1; i++) before.push(t.h[j * t.nx + i]);
+    applyBrush(t, kind, x, y, radius, strength, kind === 'flatten' ? sample(t, x, y) : undefined);
+    let n = 0;
+    for (let j = rect.j0; j <= rect.j1; j++) for (let i = rect.i0; i <= rect.i1; i++) { const k = j * t.nx + i; e.h[k] += t.h[k] - before[n++]; }
+    this.dirtyRect = this.dirtyRect ? { i0: Math.min(this.dirtyRect.i0, rect.i0), i1: Math.max(this.dirtyRect.i1, rect.i1), j0: Math.min(this.dirtyRect.j0, rect.j0), j1: Math.max(this.dirtyRect.j1, rect.j1) } : rect;
+    this.changed(['terrain-edit']);
+  }
+
+  /** Store the edits (as a new asset, so undo can go back to the previous one), then refresh the fit. */
+  endStroke() {
+    if (!this.stroke) return;
+    const e = this.stroke.edits;
+    this.stroke = null;
+    const id = uid('edits');
+    this.assets.set(id, packFloats(e.h));
+    this.project.terrain.editsAsset = id;
+    this.project.terrain.editsLattice = { cell: e.cell, nx: e.nx, ny: e.ny };
+    this.scheduleSave();
+    this.schedulePreview(50);
+  }
+
+  get stroking(): boolean { return !!this.stroke; }
 
   select(s: Selection) { this.selection = s; this.changed(['selection']); }
 
@@ -108,12 +206,17 @@ export class App {
 
   setStatus(s: string) { this.status = s; const el = document.getElementById('status'); if (el) el.textContent = s; }
 
+  /** Autosave a moment after the last change, when the browser is idle. */
   private scheduleSave() {
     clearTimeout(this.saveTimer);
-    this.saveTimer = window.setTimeout(async () => {
-      await autosave(this.project, this.assets);
-      this.setStatus(`Autosaved ${new Date().toLocaleTimeString()}`);
-    }, 1500);
+    this.saveTimer = window.setTimeout(() => {
+      const run = async () => {
+        await timeAsync('autosave', () => autosave(this.project, this.assets));
+        this.setStatus(`Autosaved ${new Date().toLocaleTimeString()}`);
+      };
+      const ric = (window as any).requestIdleCallback as ((cb: () => void, o?: { timeout: number }) => void) | undefined;
+      if (ric) ric(() => { void run(); }, { timeout: 3000 }); else void run();
+    }, 1000);
   }
 
   replaceProject(p: Project, assets: Assets) {
@@ -133,26 +236,34 @@ export class App {
 
   buildInput(previewOnly: boolean, onlyTiles?: string[]): BuildInput {
     const p = this.project;
-    const t = this.terrain;
+    // previews use the editing resolution; builds use full resolution
+    const t = previewOnly ? this.terrain : time('full-resolution terrain', () => projectTerrain(p, this.assets, this.board));
     return {
       scale: p.scale, layout: p.layout, tunnels: p.tunnels, board: this.board.rings, boardHoles: this.board.holes,
       terrain: { ...t, h: new Float32Array(t.h) }, fit: p.fit, printer: p.printer, print: p.print, joints: p.joints,
-      fixing: p.fixing, lids: p.lids, models: p.models.placed, meshes: previewOnly ? {} : this.meshes(), previewOnly, onlyTiles,
+      fixing: p.fixing, lids: p.lids, models: previewOnly ? [] : p.models.placed, meshes: previewOnly ? {} : this.meshes(), previewOnly, onlyTiles,
     };
   }
 
+  /** Fit + tiling preview at editing resolution. Newer requests supersede older ones. */
   async runPreview() {
-    this.buildState = { running: true, msg: 'Fitting terrain…', frac: 0 };
-    this.changed(['build']);
+    clearTimeout(this.previewTimer);
+    this.previewState = { running: true };
+    const t0 = performance.now();
+    const mine = ++this.previewSeq;
     try {
-      const input = this.buildInput(true);
-      input.models = []; // models don't affect the fit preview
-      this.preview = await this.client.run(input, (msg, frac) => { this.buildState = { running: true, msg, frac }; this.changed(['build']); });
-      this.buildState = { running: false, msg: 'Preview ready', frac: 1 };
+      const out = await this.client.preview(this.buildInput(true));
+      if (mine !== this.previewSeq || this.stroke) return; // a newer request (or a brush stroke) has replaced this one
+      this.preview = out;
+      this.lastTiling = out.tiling;
+      this.previewState = { running: false, ms: performance.now() - t0 };
+      this.terrainVersion++;
+      this.changed(['preview']);
     } catch (e) {
-      this.buildState = { running: false, msg: '', frac: 0, error: (e as Error).message };
+      if (e instanceof Superseded) return;
+      this.previewState = { running: false, error: (e as Error).message };
+      this.changed(['preview']);
     }
-    this.changed(['preview', 'build']);
   }
 
   async runBuild(onlyTiles?: string[]) {
@@ -160,11 +271,10 @@ export class App {
     this.changed(['build']);
     const t0 = performance.now();
     try {
-      if (!onlyTiles && !this.preview) await this.runPreview();
-      this.buildState = { running: true, msg: 'Starting…', frac: 0 };
-      const ids = this.preview?.tiling.tiles.map((t) => t.id);
-      this.build = await this.client.run(this.buildInput(false, onlyTiles), (msg, frac) => { this.buildState = { running: true, msg, frac }; this.changed(['build']); }, ids);
+      this.build = await this.client.run(this.buildInput(false, onlyTiles), (msg, frac) => { this.buildState = { running: true, msg, frac }; this.changed(['build']); });
       this.preview = this.build;
+      this.lastTiling = this.build.tiling;
+      this.terrainVersion++;
       this.buildState = { running: false, msg: `Built ${this.build.parts.length} parts in ${((performance.now() - t0) / 1000).toFixed(1)} s`, frac: 1 };
     } catch (e) {
       this.buildState = { running: false, msg: '', frac: 0, error: (e as Error).message };

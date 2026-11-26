@@ -105,10 +105,18 @@ export type BrushKind = 'raise' | 'lower' | 'smooth' | 'flatten';
 export function applyBrush(g: HeightGrid, kind: BrushKind, cx: number, cy: number, radius: number, strength: number, target?: number): void {
   const r = Math.ceil(radius / g.cell);
   const ci = Math.round((cx - g.x0) / g.cell), cj = Math.round((cy - g.y0) / g.cell);
-  const src = kind === 'smooth' ? new Float32Array(g.h) : g.h;
+  const i0 = Math.max(0, ci - r), i1 = Math.min(g.nx - 1, ci + r), j0 = Math.max(0, cj - r), j1 = Math.min(g.ny - 1, cj + r);
+  // smoothing reads the heights from before this step: copy just the brush window (plus a 1-cell border)
+  let win: Float32Array | null = null;
+  const wi0 = Math.max(0, i0 - 1), wj0 = Math.max(0, j0 - 1), wi1 = Math.min(g.nx - 1, i1 + 1), wj1 = Math.min(g.ny - 1, j1 + 1);
+  const ww = wi1 - wi0 + 1;
+  if (kind === 'smooth') {
+    win = new Float32Array(ww * (wj1 - wj0 + 1));
+    for (let j = wj0; j <= wj1; j++) win.set(g.h.subarray(j * g.nx + wi0, j * g.nx + wi1 + 1), (j - wj0) * ww);
+  }
   const flatTo = target ?? sample(g, cx, cy);
-  for (let j = Math.max(0, cj - r); j <= Math.min(g.ny - 1, cj + r); j++) {
-    for (let i = Math.max(0, ci - r); i <= Math.min(g.nx - 1, ci + r); i++) {
+  for (let j = j0; j <= j1; j++) {
+    for (let i = i0; i <= i1; i++) {
       const d = Math.hypot(i - ci, j - cj) * g.cell;
       if (d > radius) continue;
       const w = 0.5 * (1 + Math.cos((Math.PI * d) / radius)) * strength; // cosine falloff
@@ -120,8 +128,8 @@ export function applyBrush(g: HeightGrid, kind: BrushKind, cx: number, cy: numbe
         let s = 0, n = 0;
         for (let dj = -1; dj <= 1; dj++) for (let di = -1; di <= 1; di++) {
           const ii = i + di, jj = j + dj;
-          if (ii < 0 || jj < 0 || ii >= g.nx || jj >= g.ny) continue;
-          s += src[jj * g.nx + ii]; n++;
+          if (ii < wi0 || jj < wj0 || ii > wi1 || jj > wj1) continue;
+          s += win![(jj - wj0) * ww + (ii - wi0)]; n++;
         }
         g.h[k] += (s / n - g.h[k]) * Math.min(1, w);
       }

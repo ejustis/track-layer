@@ -77,23 +77,43 @@ export function migrate(raw: any): Project {
 }
 
 // ---------- autosave (IndexedDB) ----------
-const DB = 'train-gen', STORE = 'autosave';
+// The project JSON and each asset are separate records, and an asset is only rewritten when its
+// bytes object changes (assets are replaced, never mutated, when they change). Older versions
+// stored one zip under 'autosave'/'current'; that is still read once for migration.
+const DB = 'train-gen', LEGACY = 'autosave', KV = 'kv';
+const written = new Map<string, Uint8Array>();
 
 function openDB(): Promise<IDBDatabase> {
   return new Promise((res, rej) => {
-    const r = indexedDB.open(DB, 1);
-    r.onupgradeneeded = () => r.result.createObjectStore(STORE);
+    const r = indexedDB.open(DB, 2);
+    r.onupgradeneeded = () => {
+      const db = r.result;
+      if (!db.objectStoreNames.contains(LEGACY)) db.createObjectStore(LEGACY);
+      if (!db.objectStoreNames.contains(KV)) db.createObjectStore(KV);
+    };
     r.onsuccess = () => res(r.result);
     r.onerror = () => rej(r.error);
   });
 }
 
+function req<T>(r: IDBRequest<T>): Promise<T> {
+  return new Promise((res, rej) => { r.onsuccess = () => res(r.result); r.onerror = () => rej(r.error); });
+}
+
 export async function autosave(p: Project, assets: Assets): Promise<void> {
   try {
     const db = await openDB();
+    const ids = referencedAssets(p).filter((id) => assets.has(id));
     await new Promise<void>((res, rej) => {
-      const tx = db.transaction(STORE, 'readwrite');
-      tx.objectStore(STORE).put(saveLandscape(p, assets), 'current');
+      const tx = db.transaction(KV, 'readwrite');
+      const st = tx.objectStore(KV);
+      st.put(JSON.stringify(p), 'project');
+      for (const id of ids) {
+        const a = assets.get(id)!;
+        if (written.get(id) !== a) { st.put(a, `asset:${id}`); written.set(id, a); }
+      }
+      for (const id of [...written.keys()]) if (!ids.includes(id)) { st.delete(`asset:${id}`); written.delete(id); }
+      st.put(ids, 'assetIds');
       tx.oncomplete = () => res();
       tx.onerror = () => rej(tx.error);
     });
@@ -106,14 +126,21 @@ export async function autosave(p: Project, assets: Assets): Promise<void> {
 export async function loadAutosave(): Promise<{ project: Project; assets: Assets } | null> {
   try {
     const db = await openDB();
-    const buf = await new Promise<Uint8Array | undefined>((res, rej) => {
-      const tx = db.transaction(STORE, 'readonly');
-      const r = tx.objectStore(STORE).get('current');
-      r.onsuccess = () => res(r.result);
-      r.onerror = () => rej(r.error);
-    });
+    const tx = db.transaction([KV, LEGACY], 'readonly');
+    const json = await req(tx.objectStore(KV).get('project')) as string | undefined;
+    if (json) {
+      const ids = (await req(tx.objectStore(KV).get('assetIds')) as string[] | undefined) ?? [];
+      const assets: Assets = new Map();
+      for (const id of ids) {
+        const a = await req(tx.objectStore(KV).get(`asset:${id}`)) as Uint8Array | undefined;
+        if (a) { assets.set(id, a); written.set(id, a); }
+      }
+      db.close();
+      return { project: migrate(JSON.parse(json)), assets };
+    }
+    const legacy = await req(tx.objectStore(LEGACY).get('current')) as Uint8Array | undefined;
     db.close();
-    return buf ? loadLandscape(buf) : null;
+    return legacy ? loadLandscape(legacy) : null;
   } catch {
     return null;
   }

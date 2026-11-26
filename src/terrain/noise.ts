@@ -16,27 +16,35 @@ export const defaultNoise: NoiseParams = {
   seed: 1, maxHeight: 60, baseHeight: 8, scale: 350, octaves: 5, roughness: 0.5, ridge: 0.3, mountainMask: 0.5,
 };
 
-/** 2D gradient noise (Perlin-style) with a seeded permutation table. */
+/**
+ * 2D gradient noise (Perlin-style) with a seeded permutation table. Gradients come from lookup
+ * tables (same values as the original branchy version, so a seed gives the same terrain).
+ */
 export function makeNoise2(seed: number): (x: number, y: number) => number {
   const r = rng(seed);
   const perm = new Uint8Array(512);
   const p = Array.from({ length: 256 }, (_, i) => i);
   for (let i = 255; i > 0; i--) { const j = Math.floor(r() * (i + 1)); [p[i], p[j]] = [p[j], p[i]]; }
   for (let i = 0; i < 512; i++) perm[i] = p[i & 255];
-  const grad = (h: number, x: number, y: number) => {
-    const g = h & 7;
-    const u = g < 4 ? x : y, v = g < 4 ? y : x;
-    return ((g & 1) ? -u : u) + ((g & 2) ? -2 * v : 2 * v);
-  };
-  const fade = (t: number) => t * t * t * (t * (t * 6 - 15) + 10);
+  // gradient for hash h: g = h & 7; g < 4 -> (±1, ±2), else (±2, ±1); bit 0 flips the 1, bit 1 flips the 2
+  const GX = new Float64Array(8), GY = new Float64Array(8);
+  for (let g = 0; g < 8; g++) {
+    const a = g & 1 ? -1 : 1, b = g & 2 ? -2 : 2;
+    if (g < 4) { GX[g] = a; GY[g] = b; } else { GX[g] = b; GY[g] = a; }
+  }
   return (x: number, y: number) => {
-    const X = Math.floor(x) & 255, Y = Math.floor(y) & 255;
-    x -= Math.floor(x); y -= Math.floor(y);
-    const u = fade(x), v = fade(y);
+    const fx = Math.floor(x), fy = Math.floor(y);
+    const X = fx & 255, Y = fy & 255;
+    x -= fx; y -= fy;
+    const u = x * x * x * (x * (x * 6 - 15) + 10), v = y * y * y * (y * (y * 6 - 15) + 10);
     const a = perm[X] + Y, b = perm[X + 1] + Y;
-    const l1 = grad(perm[a], x, y) * (1 - u) + grad(perm[b], x - 1, y) * u;
-    const l2 = grad(perm[a + 1], x, y - 1) * (1 - u) + grad(perm[b + 1], x - 1, y - 1) * u;
-    return (l1 * (1 - v) + l2 * v) * 0.35; // roughly -1..1
+    const g00 = perm[a] & 7, g10 = perm[b] & 7, g01 = perm[a + 1] & 7, g11 = perm[b + 1] & 7;
+    const n00 = GX[g00] * x + GY[g00] * y;
+    const n10 = GX[g10] * (x - 1) + GY[g10] * y;
+    const n01 = GX[g01] * x + GY[g01] * (y - 1);
+    const n11 = GX[g11] * (x - 1) + GY[g11] * (y - 1);
+    const l1 = n00 + (n10 - n00) * u, l2 = n01 + (n11 - n01) * u;
+    return (l1 + (l2 - l1) * v) * 0.35; // roughly -1..1
   };
 }
 

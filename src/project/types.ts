@@ -52,6 +52,7 @@ export interface TerrainSettings {
   noise: NoiseParams;
   heightmap?: { asset: string; name: string; width: number; height: number; fit: FitMode; vertical: number; base: number; geo?: { min: number; max: number } };
   editsAsset?: string;     // brush edits stored as a delta grid
+  editsLattice?: { cell: number; nx: number; ny: number }; // grid the edits were painted on (origin 0,0)
 }
 
 export interface BoardSettings {

@@ -59,11 +59,17 @@ const renderTb2 = () => tb2.replaceChildren(
   btn('Pin measurement', () => editor.pinMeasure()),
   btn('Add tunnel', () => { editor.setTool('tunnel'); renderTb2(); }, editor.tool === 'tunnel' ? 'active' : '', 'Click on the track to drop a tunnel'),
   btn('Fit view', () => { editor.fit(); editor.draw(); }),
-  btn('Preview fit', () => app.runPreview()),
+  btn('Refresh preview', () => app.runPreview()),
 );
 renderTb2();
 v2host.appendChild(tb2);
 app.on((k) => { if (k.has('selection') || k.has('layout')) renderTb2(); });
+app.on((k) => {
+  if (!k.has('preview')) return;
+  const ps = app.previewState;
+  if (ps.error) app.setStatus(`Preview failed: ${ps.error}`);
+  else if (app.preview && ps.ms !== undefined && !app.build) app.setStatus(`Fit preview updated in ${Math.round(ps.ms)} ms`);
+});
 
 
 // view switch

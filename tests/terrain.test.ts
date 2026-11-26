@@ -95,3 +95,27 @@ describe('tunnel objects', () => {
     expect(sample(r.grid, 100 + 248 * 1.5, 300 + 20)).toBeGreaterThan(levelsFor(N, fp).boreTop);
   });
 });
+
+describe('preview resolution', () => {
+  it('picks a coarser cell for editing and resamples brush edits between lattices', async () => {
+    const { previewCell, addEdits, projectTerrain } = await import('../src/project/derive');
+    const { defaultProject } = await import('../src/project/defaults');
+    const { parametricBoard } = await import('../src/board/board');
+    const { packFloats } = await import('../src/project/store');
+    const p = defaultProject('N');
+    p.board.spec = { width: 1000, length: 650, corners: [] };
+    p.terrain.source = 'flat';
+    p.terrain.flatHeight = 10;
+    const board = parametricBoard(p.board.spec);
+    expect(previewCell(p, board)).toBe(2);
+    // edits painted on the 2 mm preview lattice: +5 mm everywhere
+    const edits = makeGrid(1000, 650, 2, 0, 0, 5);
+    const assets = new Map([['e', packFloats(edits.h)]]);
+    p.terrain.editsAsset = 'e';
+    p.terrain.editsLattice = { cell: 2, nx: edits.nx, ny: edits.ny };
+    const full = projectTerrain(p, assets, board, 1);
+    expect(full.cell).toBe(1);
+    expect(sample(full, 333, 222)).toBeCloseTo(15);
+    expect(sample(addEdits(makeGrid(100, 100, 2, 0, 0, 3), { ...edits }), 50, 50)).toBeCloseTo(8);
+  });
+});

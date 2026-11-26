@@ -3,7 +3,8 @@ import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js';
 import type { App } from './state';
 import type { TriMesh } from '../geometry/mesh';
 import { corridor, extrudeBetween, manifoldFromTriMesh, heightfieldSolid } from '../geometry/mesh';
-import { pointInRings, uid, Vec3 } from '../core';
+import { uid, Vec3 } from '../core';
+import { time } from '../perf';
 import { worldPieces } from '../track/layout';
 import { sampleSeg } from '../track/geometry';
 import { levelsFor } from '../terrain/fit';
@@ -65,8 +66,8 @@ export class View3D {
     this.renderer.domElement.addEventListener('pointermove', (e) => this.onHover(e));
     this.renderer.domElement.addEventListener('click', (e) => this.onClick(e));
     app.on((k) => {
-      if (k.has('terrain') || k.has('board') || k.has('preview') || k.has('project')) this.rebuildTerrain();
-      if (k.has('layout') || k.has('preview') || k.has('project') || k.has('settings')) this.rebuildTrack();
+      if (k.has('terrain') || k.has('terrain-edit') || k.has('board') || k.has('preview') || k.has('project')) this.rebuildTerrain();
+      if (k.has('layout') || k.has('project') || k.has('settings')) this.rebuildTrack();
       if (k.has('models') || k.has('project')) this.rebuildModels();
       if (k.has('build') || k.has('project')) this.rebuildParts();
       if (k.has('measure') || k.has('project')) this.rebuildOverlay();
@@ -124,44 +125,89 @@ export class View3D {
     this.rebuildOverlay();
   }
 
+  /** Vertices inside the board, by scanline even-odd fill of the board rings (cached per board and grid). */
+  private insideMask(nx: number, ny: number, x0: number, y0: number, dx: number, dy: number): Uint8Array {
+    const rings = this.app.board.rings;
+    const key = `${nx}x${ny}:${x0},${y0}:${dx},${dy}`;
+    if (this.maskCache && this.maskCache.board === this.app.board && this.maskCache.key === key) return this.maskCache.mask;
+    const mask = new Uint8Array(nx * ny);
+    const xs: number[] = [];
+    for (let j = 0; j < ny; j++) {
+      const y = y0 + j * dy;
+      xs.length = 0;
+      for (const r of rings) for (let k = 0, m = r.length - 1; k < r.length; m = k++) {
+        const [ax, ay] = r[k], [bx, by] = r[m];
+        if ((ay > y) !== (by > y)) xs.push(ax + ((y - ay) * (bx - ax)) / (by - ay));
+      }
+      xs.sort((p, q) => p - q);
+      for (let t = 0; t + 1 < xs.length; t += 2) {
+        const i0 = Math.max(0, Math.ceil((xs[t] - x0) / dx)), i1 = Math.min(nx - 1, Math.floor((xs[t + 1] - x0) / dx));
+        for (let i = i0; i <= i1; i++) mask[j * nx + i] = 1;
+      }
+    }
+    this.maskCache = { board: this.app.board, key, mask };
+    return mask;
+  }
+  private maskCache: { board: unknown; key: string; mask: Uint8Array } | null = null;
+  private terrainMesh: { mesh: THREE.Mesh; key: string; step: number } | null = null;
+  private slabBoard: unknown = null;
+
   rebuildTerrain() {
     if (!this.visible) { this.dirty = true; return; }
-    const g = this.groups.terrain; this.clear(g);
-    this.clear(this.groups.board);
-    const app = this.app;
-    const grid = app.preview?.fittedGrid ?? app.terrain;
-    const step = Math.max(1, Math.ceil(Math.max(grid.nx, grid.ny) / 450));
-    const nx = Math.ceil(grid.nx / step), ny = Math.ceil(grid.ny / step);
-    const pos = new Float32Array(nx * ny * 3);
-    const inside = new Uint8Array(nx * ny);
-    const rings = app.board.rings;
-    for (let j = 0; j < ny; j++) for (let i = 0; i < nx; i++) {
-      const gi = Math.min(grid.nx - 1, i * step), gj = Math.min(grid.ny - 1, j * step);
-      const x = grid.x0 + gi * grid.cell, y = grid.y0 + gj * grid.cell;
-      const k = j * nx + i;
-      pos[k * 3] = x; pos[k * 3 + 1] = y; pos[k * 3 + 2] = grid.h[gj * grid.nx + gi];
-      inside[k] = pointInRings([x, y], rings) ? 1 : 0;
-    }
-    const idx: number[] = [];
-    for (let j = 0; j + 1 < ny; j++) for (let i = 0; i + 1 < nx; i++) {
-      const a = j * nx + i, b = a + 1, c = a + nx + 1, d = a + nx;
-      if (inside[a] + inside[b] + inside[c] + inside[d] < 3) continue;
-      idx.push(a, b, c, a, c, d);
-    }
-    const geo = new THREE.BufferGeometry();
-    geo.setAttribute('position', new THREE.BufferAttribute(pos, 3));
-    geo.setIndex(idx); geo.computeVertexNormals();
-    const mesh = new THREE.Mesh(geo, MAT.terrain);
-    mesh.name = 'terrain';
-    g.add(mesh);
-    g.visible = !(this.showTiles && app.build);
-    // board slab
-    const shape = new THREE.Shape(rings[0].map(([x, y]) => new THREE.Vector2(x, y)));
-    for (const r of rings.slice(1)) shape.holes.push(new THREE.Path(r.map(([x, y]) => new THREE.Vector2(x, y))));
-    const slab = new THREE.Mesh(new THREE.ExtrudeGeometry(shape, { depth: 12, bevelEnabled: false }), MAT.board);
-    slab.position.z = -12.01;
-    slab.name = 'board';
-    this.groups.board.add(slab);
+    time('3D terrain', () => {
+      const app = this.app;
+      const grid = app.preview?.fittedGrid ?? app.terrain;
+      const step = Math.max(1, Math.ceil(Math.max(grid.nx, grid.ny) / 450));
+      const nx = Math.ceil(grid.nx / step), ny = Math.ceil(grid.ny / step);
+      const inside = this.insideMask(nx, ny, grid.x0, grid.y0, grid.cell * step, grid.cell * step);
+      const key = `${nx}x${ny}:${grid.cell}:${step}:${grid.x0},${grid.y0}`;
+      const tm = this.terrainMesh;
+      if (tm && tm.key === key && this.maskCache?.mask === inside && tm.mesh.parent) {
+        // same lattice: just move the vertices
+        const attr = tm.mesh.geometry.getAttribute('position') as THREE.BufferAttribute;
+        const pos = attr.array as Float32Array;
+        for (let j = 0; j < ny; j++) for (let i = 0; i < nx; i++) {
+          pos[(j * nx + i) * 3 + 2] = grid.h[Math.min(grid.ny - 1, j * step) * grid.nx + Math.min(grid.nx - 1, i * step)];
+        }
+        attr.needsUpdate = true;
+        tm.mesh.geometry.computeVertexNormals();
+        tm.mesh.geometry.computeBoundingSphere();
+      } else {
+        const g = this.groups.terrain; this.clear(g);
+        const pos = new Float32Array(nx * ny * 3);
+        for (let j = 0; j < ny; j++) for (let i = 0; i < nx; i++) {
+          const gi = Math.min(grid.nx - 1, i * step), gj = Math.min(grid.ny - 1, j * step);
+          const k = j * nx + i;
+          pos[k * 3] = grid.x0 + gi * grid.cell; pos[k * 3 + 1] = grid.y0 + gj * grid.cell; pos[k * 3 + 2] = grid.h[gj * grid.nx + gi];
+        }
+        const idx: number[] = [];
+        for (let j = 0; j + 1 < ny; j++) for (let i = 0; i + 1 < nx; i++) {
+          const a = j * nx + i, b = a + 1, c = a + nx + 1, d = a + nx;
+          if (inside[a] + inside[b] + inside[c] + inside[d] < 3) continue;
+          idx.push(a, b, c, a, c, d);
+        }
+        const geo = new THREE.BufferGeometry();
+        geo.setAttribute('position', new THREE.BufferAttribute(pos, 3));
+        geo.setIndex(idx); geo.computeVertexNormals();
+        const mesh = new THREE.Mesh(geo, MAT.terrain);
+        mesh.name = 'terrain';
+        g.add(mesh);
+        this.terrainMesh = { mesh, key, step };
+      }
+      this.groups.terrain.visible = !(this.showTiles && app.build);
+      // board slab only changes with the board
+      if (this.slabBoard !== app.board) {
+        this.clear(this.groups.board);
+        const rings = app.board.rings;
+        const shape = new THREE.Shape(rings[0].map(([x, y]) => new THREE.Vector2(x, y)));
+        for (const r of rings.slice(1)) shape.holes.push(new THREE.Path(r.map(([x, y]) => new THREE.Vector2(x, y))));
+        const slab = new THREE.Mesh(new THREE.ExtrudeGeometry(shape, { depth: 12, bevelEnabled: false }), MAT.board);
+        slab.position.z = -12.01;
+        slab.name = 'board';
+        this.groups.board.add(slab);
+        this.slabBoard = app.board;
+      }
+    });
   }
 
   rebuildTrack() {

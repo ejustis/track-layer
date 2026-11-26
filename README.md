@@ -22,7 +22,10 @@ npm run dev        # http://localhost:5173
 npm test           # unit + geometry tests (Vitest)
 npm run typecheck
 npm run build      # static site in dist/
+npm run bench      # timing benchmarks (terrain, fit, build); not part of npm test
 ```
+
+Add `?perf` to the page URL to log how long terrain generation, fitting, tiling, redraws and autosave take.
 
 Pushing to `main` deploys to GitHub Pages via `.github/workflows/pages.yml`. In the repository settings, set Pages → Source to "GitHub Actions".
 

@@ -91,3 +91,32 @@ Anything marked **check** needs your confirmation or a test print.
 | 6.9 | **"Force tunnel" on a piece now builds a mountain too**, as a ridge along the forced track using the same slope. Before, it only relabelled the section and could bore through thin air. | Same cause as 6.8. |
 | 6.10 | **Raised mountains blend in:** an S-curve flank (steepest part = mountain slope) instead of a straight cone, a gentle crown along the ridge, noise roughening the raised ground (about ±22 % of its height, never below the needed roof over the bore), and a soft maximum (12 mm blend) where it meets the existing ground. | Tunnels looked like blocks dropped on the terrain. |
 | 6.11 | **Portals:** one continuous rule shapes the ground near the track. The upper limit is the larger of the formation and a "portal protection" height (the tunnel's needed height near the bore, falling away sideways at the bank angle), plus the bank rise measured from the open track. The portal face is then only as tall as the tunnel needs, with sloping wings, and the mountain climbs away behind it. | It used to be a full-height cliff, and then a flat shelf behind the portal. This applies to natural tunnels too. |
+
+## Performance pass (editing speed)
+Measured on the default 1000 × 650 mm N board (oval, tunnel object, terrain max height 110). Node numbers come from `npm run bench`; browser numbers from the app at `?perf`.
+
+| Step | Before | After |
+|---|---|---|
+| Terrain fit, 1 mm cells | 7.4 s | 0.66–0.98 s |
+| Terrain fit, 2 mm (editing resolution) | 1.3 s | 0.08–0.16 s (Node), 0.16–0.28 s (worker) |
+| Terrain generation, 2 mm | 0.2–0.5 s | 0.05–0.09 s |
+| Terrain slider → new terrain on screen | ~0.6 s + full-resolution redraw | 0.1–0.16 s |
+| Fit setting / terrain change → fitted preview | manual button, ~4 s | automatic, ~0.45–0.6 s |
+| One brush step (stroke + redraw) | full regeneration (~0.6 s+) | < 1 ms + ~3 ms redraw |
+| Autosave | whole zip each time | project JSON + changed assets only, 3–8 ms |
+| Full build, 4 mountain tiles, 1 mm, one thread | 47–49 s | 34–37 s |
+
+| # | Decision | Why |
+|---|---|---|
+| P.1 | **Stay a browser app.** The time went into brute-force algorithms and redoing work, not into JavaScript itself. Native code would give maybe 2–3× on the same algorithms and lose GitHub Pages. The geometry engine is already native code (WebAssembly). | The fixes below gave 10–100× on the editing paths. |
+| P.2 | **Exact Euclidean distance transform** (Felzenszwalb–Huttenlocher, `src/terrain/distance.ts`) replaces per-sample square stamping in the fit, the tunnel mountain and the build's distance grids. Track polylines are rasterised every half cell. | O(cells) instead of O(samples × radius²). The tunnel and fit results are unchanged. |
+| P.3 | **Editing runs at a preview resolution** (longest side ≈ 500 cells, 2 mm on the default board). Full resolution is generated only when building tiles. | 4× fewer cells everywhere while editing. |
+| P.4 | **Brush edits live on their own lattice** (`terrain.editsLattice`) and are resampled bilinearly onto whatever grid needs them. Changing the mesh cell size no longer clears them. | Brushes paint at preview resolution; builds still get the edits. |
+| P.5 | **Brush strokes touch only the brush's cells:** the cached terrain is edited in place, the 2D image is repainted for that rectangle only, and the 3D mesh heights are rewritten in place. One undo step per stroke; the edits asset is stored when the stroke ends. | Nothing regenerates during a stroke. |
+| P.6 | **Faster noise:** lookup-table gradients instead of branches. Verified identical to the old noise on 60,000 points, so a seed still gives the same terrain. | Generation was a large part of each slider change. |
+| P.7 | **Persistent workers:** one for live previews (the newest request wins, and queued older ones are dropped) and a pool for full builds. The engine loads once per worker. Full builds split tiles by index across the pool. | Previously every preview created a worker and reloaded WebAssembly. |
+| P.8 | **The live preview runs automatically** 150 ms after a change (switchable on the Fit tab), and the old tile seams stay visible until the new preview arrives. | No button press, and no flicker. |
+| P.9 | **Cached redraw work:** layout checks are cached by a layout version, the terrain image by a terrain version, and the 3D view's inside-the-board mask is computed by scanline once per board. | These ran on every redraw before. |
+| P.10 | **Autosave writes the project JSON and each changed asset as separate IndexedDB records** at idle time. The old single-zip autosave is still read once for migration. | Saving no longer re-zips heightmaps and models after every change. |
+
+**Still slow: full tile builds.** These are dominated by manifold booleans on dense 1 mm terrain meshes; the editing paths no longer are. The next step there is an adaptive (simplified) terrain mesh before the booleans, not a native rewrite.
