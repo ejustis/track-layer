@@ -18,6 +18,7 @@ import { sample } from '../terrain/heightgrid';
 import { levelsFor, defaultFit, defaultBankBlend, TunnelObject } from '../terrain/fit';
 import { localBounds, worldCorners } from './modelutil';
 import { sampleSeg } from '../track/geometry';
+import { icon, IconName } from './icons';
 import { exportZip, exportTestZip, partsList, drawAssemblyMap } from '../export/exporter';
 import type { FitMode } from '../terrain/heightgrid';
 
@@ -35,6 +36,9 @@ export class Panels {
   private trackOffset = 20;
   private paper: 'a4' | 'letter' = 'a4';
   private mapURL = '';
+
+  /** Called when a tab is picked (main uses it to expand a collapsed sidebar). */
+  onTabPicked: () => void = () => {};
 
   constructor(private app: App, private ed: Editor2D, public v3: View3D, private tabsEl: HTMLElement, private panelEl: HTMLElement) {
     this.renderTabs();
@@ -56,13 +60,13 @@ export class Panels {
   }
 
   private renderTabs() {
-    this.tabsEl.replaceChildren(...TABS.map(([id, label]) => el('button', { role: 'tab', 'aria-selected': String(id === this.tab), onclick: () => this.show(id) }, label)));
+    this.tabsEl.replaceChildren(...TABS.map(([id, label]) => el('button', { role: 'tab', 'aria-selected': String(id === this.tab), title: label, onclick: () => { this.show(id); this.onTabPicked(); } }, icon(id as IconName, 18), el('span', { class: 'tab-label' }, label))));
   }
 
   render() {
     const scroll = this.panelEl.scrollTop;
     const fn = { project: this.projectTab, board: this.boardTab, terrain: this.terrainTab, track: this.trackTab, fit: this.fitTab, models: this.modelsTab, print: this.printTab, export: this.exportTab }[this.tab];
-    this.panelEl.replaceChildren(...(fn.call(this).filter(Boolean) as Node[]));
+    this.panelEl.replaceChildren(...cards(fn.call(this).filter(Boolean) as Node[]));
     this.panelEl.scrollTop = scroll;
   }
 
@@ -646,4 +650,16 @@ export class Panels {
     out.push(el('img', { src: this.mapURL, style: 'width:100%;border:1px solid var(--line);border-radius:6px', alt: 'Assembly map preview' }));
     return out;
   }
+}
+
+/** Group a tab's flat node list into cards: each <h3> starts a new card holding it and what follows. */
+function cards(nodes: Node[]): Node[] {
+  const out: Node[] = [];
+  let cur: HTMLElement | null = null;
+  for (const n of nodes) {
+    if (n instanceof HTMLHeadingElement && n.tagName === 'H3') { cur = el('section', { class: 'card' }); out.push(cur); }
+    if (!cur) { cur = el('section', { class: 'card' }); out.push(cur); }
+    cur.append(n);
+  }
+  return out;
 }

@@ -141,3 +141,11 @@ Measured on the default 1000 × 650 mm N board (oval, tunnel object, terrain max
 | S.1 | **Bank smoothing** (Fit tab, default 30 mm for N, 45 mm for HO; 0 = the old hard edges). The foot of each cut bank or embankment eases out of the shoulder with a parabolic fillet over that distance, so the slope grows from flat to the bank angle. Its top rounds into the natural ground with a smooth min/max (blend height = smoothing × tan(bank angle)) instead of a hard clamp. | Track running beside a hill sat in a sharp V-notch. This gives a soft valley, like the tunnel mountains' smoothstep flanks. |
 | S.2 | **Smoothing can only lower a cut bank, never raise it.** The fillet sits below the straight bank, and the smooth min never goes above it. Near the foot the blend width shrinks to half the gap between the cut and fill limits. | The train's clearance never shrinks, and the shoulder edge stays exactly at the formation with no dimple. |
 | S.3 | The bank's distance field reaches 1.5 × smoothing further. | Otherwise the rounded top was cut off where the field stopped, leaving a step. |
+
+## UI layout and themes
+
+| # | Decision | Why |
+|---|---|---|
+| U.1 | **Three themes (Train workbench, Light, Dark) as CSS custom properties switched by `data-theme` on `<html>`.** Train is the default. An inline script in `index.html` applies the saved theme and sidebar layout before first paint. Canvas colours (seams, track, tunnels, models, measurements) are tokens too; the 2D editor reads them on each draw, and the 3D view on a `themechange` event. | No flash on load, and no UI framework. One set of tokens drives the panels and both views. |
+| U.2 | **Sidebar can be resized (drag, arrow keys, double-click to reset; 280–720 px) and collapsed to an icon rail (`[` or the chevron).** Width and state are kept in `localStorage`. | Users choose how much room goes to settings vs. the plan. The views' existing ResizeObservers re-fit the canvases. |
+| U.3 | **Panels are grouped into cards automatically**: each `h3` in a tab starts a card. | Easier to scan, without changing every tab function. |

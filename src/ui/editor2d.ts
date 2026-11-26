@@ -43,6 +43,7 @@ export class Editor2D {
       if (k.has('project') || k.has('board')) this.fitted = false;
       this.draw();
     });
+    window.addEventListener('themechange', () => this.draw());
   }
 
   resize() {
@@ -418,7 +419,17 @@ export class Editor2D {
     if (!canvas.width) return;
     if (!this.fitted) this.fit();
     const css = getComputedStyle(document.documentElement);
-    const ink = css.getPropertyValue('--ink').trim() || '#222', accent = css.getPropertyValue('--accent').trim() || '#2463eb';
+    const v = (n: string, f: string) => css.getPropertyValue(n).trim() || f;
+    const ink = v('--ink', '#222'), accent = v('--accent', '#2463eb');
+    const seam = v('--seam', '#3653a8'), trackC = v('--track', '#555b66'), trackBad = v('--track-bad', '#c0392b');
+    const tunnelC = v('--tunnel', '#8b5a2b'), tunnelInk = v('--tunnel-ink', '#5c3b1c'), measureC = v('--measure', '#0a9396');
+    const addC = v('--model-add', '#2a9d8f'), subC = v('--model-sub', '#e76f51'), openEnd = v('--open-end', '#e67e22');
+    const alpha = (c: string, a: number) => {
+      const m = /^#([0-9a-f]{6})$/i.exec(c);
+      if (!m) return c;
+      const n = parseInt(m[1], 16);
+      return `rgba(${n >> 16},${(n >> 8) & 255},${n & 255},${a})`;
+    };
     ctx.setTransform(1, 0, 0, 1, 0, 0);
     ctx.clearRect(0, 0, canvas.width, canvas.height);
     const dpr = window.devicePixelRatio || 1;
@@ -444,15 +455,16 @@ export class Editor2D {
     // seams
     const tiling = (app.build ?? app.preview)?.tiling ?? app.lastTiling;
     if (tiling) {
-      ctx.strokeStyle = 'rgba(30,60,140,0.8)'; ctx.lineWidth = 1.5 * dpr; ctx.setLineDash([8 * dpr, 6 * dpr]);
+      ctx.strokeStyle = seam; ctx.lineWidth = 1.5 * dpr; ctx.setLineDash([8 * dpr, 6 * dpr]);
       for (const t of tiling.tiles) for (const r of t.rings) { path(r); ctx.stroke(); }
       ctx.setLineDash([]);
       if (app.testPair) {
-        ctx.fillStyle = 'rgba(36,99,235,0.18)';
+        ctx.fillStyle = alpha(accent, 0.18);
         for (const t of tiling.tiles) if (app.testPair.includes(t.id)) for (const r of t.rings) { path(r); ctx.fill(); }
       }
-      ctx.fillStyle = 'rgba(20,40,100,0.85)'; ctx.font = `${12 * dpr}px sans-serif`; ctx.textAlign = 'center';
-      for (const t of tiling.tiles) { const s = this.toScreen([(t.bounds.minX + t.bounds.maxX) / 2, (t.bounds.minY + t.bounds.maxY) / 2]); ctx.fillText(t.id, s[0], s[1]); }
+      ctx.fillStyle = seam; ctx.font = `bold ${12 * dpr}px sans-serif`; ctx.textAlign = 'center';
+      ctx.strokeStyle = v('--panel', '#fff'); ctx.lineWidth = 3 * dpr; ctx.lineJoin = 'round';
+      for (const t of tiling.tiles) { const s = this.toScreen([(t.bounds.minX + t.bounds.maxX) / 2, (t.bounds.minY + t.bounds.maxY) / 2]); ctx.strokeText(t.id, s[0], s[1]); ctx.fillText(t.id, s[0], s[1]); }
     }
     // track
     const cat = app.cat;
@@ -474,23 +486,23 @@ export class Editor2D {
     };
     wps.forEach((wp, i) => {
       const sel = app.selection?.kind === 'piece' && app.selection.id === wp.placed.id;
-      const color = sel ? accent : bad.has(i) ? '#c0392b' : tunnelPieces.has(i) ? '#8b5a2b' : '#555b66';
+      const color = sel ? accent : bad.has(i) ? trackBad : tunnelPieces.has(i) ? tunnelC : trackC;
       drawPiece(wp, color);
       for (const w of wp.wirePoints) { const s = this.toScreen(w.p); ctx.fillStyle = w.kind === 'feeder' ? '#e9c46a' : '#f4a261'; ctx.beginPath(); ctx.arc(s[0], s[1], 4 * dpr, 0, Math.PI * 2); ctx.fill(); }
       if (wp.placed.section && wp.placed.section !== 'auto') { const e = wp.ends[0]; const s = this.toScreen([e.x, e.y]); ctx.fillStyle = ink; ctx.font = `${10 * dpr}px sans-serif`; ctx.fillText(wp.placed.section === 'tunnel' ? 'T' : 'C', s[0] + 8, s[1] - 8); }
     });
     // tunnel overlay from preview
     if (app.preview) {
-      ctx.strokeStyle = 'rgba(139,90,43,0.95)'; ctx.lineWidth = Math.max(2, (cat.constants.clearance.width + 4) * this.scale); ctx.globalAlpha = 0.35;
+      ctx.strokeStyle = tunnelC; ctx.lineWidth = Math.max(2, (cat.constants.clearance.width + 4) * this.scale); ctx.globalAlpha = 0.35;
       for (const line of app.preview.fit.tunnelLines) { ctx.beginPath(); line.forEach((p, i) => { const s = this.toScreen(p); if (i) ctx.lineTo(s[0], s[1]); else ctx.moveTo(s[0], s[1]); }); ctx.stroke(); }
       ctx.globalAlpha = 1;
-      for (const run of app.preview.fit.runs) for (const pt of run.portals) { const s = this.toScreen([pt.x, pt.y]); ctx.fillStyle = '#8b5a2b'; ctx.fillRect(s[0] - 5, s[1] - 5, 10, 10); }
+      for (const run of app.preview.fit.runs) for (const pt of run.portals) { const s = this.toScreen([pt.x, pt.y]); ctx.fillStyle = tunnelC; ctx.fillRect(s[0] - 5, s[1] - 5, 10, 10); }
     }
     // open ends
     for (const o of chk.openEnds) {
       const s = this.toScreen([o.pose.x, o.pose.y]);
       const a = (-o.pose.h * Math.PI) / 180;
-      ctx.fillStyle = '#e67e22';
+      ctx.fillStyle = openEnd;
       ctx.beginPath(); ctx.moveTo(s[0] + Math.cos(a) * 10 * dpr, s[1] + Math.sin(a) * 10 * dpr);
       ctx.lineTo(s[0] + Math.cos(a + 2.4) * 7 * dpr, s[1] + Math.sin(a + 2.4) * 7 * dpr);
       ctx.lineTo(s[0] + Math.cos(a - 2.4) * 7 * dpr, s[1] + Math.sin(a - 2.4) * 7 * dpr); ctx.closePath(); ctx.fill();
@@ -500,9 +512,9 @@ export class Editor2D {
       const fp = modelFootprint(app, m); if (!fp) continue;
       path(fp);
       const sel = app.selection?.kind === 'model' && app.selection.id === m.id;
-      ctx.fillStyle = m.mode === 'add' ? 'rgba(42,157,143,0.35)' : 'rgba(231,111,81,0.35)';
+      ctx.fillStyle = alpha(m.mode === 'add' ? addC : subC, 0.35);
       ctx.fill();
-      ctx.strokeStyle = sel ? accent : m.mode === 'add' ? '#2a9d8f' : '#e76f51'; ctx.lineWidth = (sel ? 2.5 : 1.5) * dpr;
+      ctx.strokeStyle = sel ? accent : m.mode === 'add' ? addC : subC; ctx.lineWidth = (sel ? 2.5 : 1.5) * dpr;
       if (m.separate) ctx.setLineDash([4 * dpr, 3 * dpr]);
       ctx.stroke(); ctx.setLineDash([]);
     }
@@ -513,27 +525,27 @@ export class Editor2D {
       ctx.save();
       ctx.translate(c[0], c[1]); ctx.rotate((-t.rot * Math.PI) / 180);
       ctx.beginPath(); ctx.ellipse(0, 0, (t.length / 2) * this.scale, (t.width / 2) * this.scale, 0, 0, Math.PI * 2);
-      ctx.fillStyle = 'rgba(139,90,43,0.22)'; ctx.fill();
-      ctx.setLineDash([6 * dpr, 4 * dpr]); ctx.lineWidth = (sel ? 2.5 : 1.5) * dpr; ctx.strokeStyle = sel ? accent : '#8b5a2b'; ctx.stroke();
+      ctx.fillStyle = alpha(tunnelC, 0.22); ctx.fill();
+      ctx.setLineDash([6 * dpr, 4 * dpr]); ctx.lineWidth = (sel ? 2.5 : 1.5) * dpr; ctx.strokeStyle = sel ? accent : tunnelC; ctx.stroke();
       ctx.setLineDash([]);
       ctx.restore();
-      ctx.fillStyle = '#5c3b1c'; ctx.font = `bold ${11 * dpr}px sans-serif`; ctx.textAlign = 'center';
+      ctx.fillStyle = tunnelInk; ctx.font = `bold ${11 * dpr}px sans-serif`; ctx.textAlign = 'center';
       ctx.fillText('Tunnel', c[0], c[1] - (t.width / 2) * this.scale - 4 * dpr);
     }
     // fixings & joints
     if (app.build) {
-      for (const f of app.build.fixings) { const s = this.toScreen(f.p); ctx.strokeStyle = '#e76f51'; ctx.lineWidth = 1.5 * dpr; ctx.beginPath(); ctx.arc(s[0], s[1], 4 * dpr, 0, Math.PI * 2); ctx.stroke(); }
-      for (const j of app.build.joints) { const s = this.toScreen(j.p); ctx.fillStyle = j.style === 'magnets' ? '#c1121f' : '#2a9d8f'; ctx.beginPath(); ctx.arc(s[0], s[1], 3 * dpr, 0, Math.PI * 2); ctx.fill(); }
+      for (const f of app.build.fixings) { const s = this.toScreen(f.p); ctx.strokeStyle = subC; ctx.lineWidth = 1.5 * dpr; ctx.beginPath(); ctx.arc(s[0], s[1], 4 * dpr, 0, Math.PI * 2); ctx.stroke(); }
+      for (const j of app.build.joints) { const s = this.toScreen(j.p); ctx.fillStyle = j.style === 'magnets' ? trackBad : addC; ctx.beginPath(); ctx.arc(s[0], s[1], 3 * dpr, 0, Math.PI * 2); ctx.fill(); }
     }
     // ghost
     const gh = this.tool === 'place' ? this.ghost() : null;
-    if (gh) drawPiece(worldPieces(cat, { pieces: [gh.pp] })[0], gh.snapped ? accent : '#888', 0.6);
+    if (gh) drawPiece(worldPieces(cat, { pieces: [gh.pp] })[0], gh.snapped ? accent : v('--muted', '#888'), 0.6);
     // brush
     if (this.tool === 'brush') { const s = this.toScreen(this.mouse); ctx.strokeStyle = accent; ctx.lineWidth = 1.5 * dpr; ctx.beginPath(); ctx.arc(s[0], s[1], this.brush.radius * this.scale, 0, Math.PI * 2); ctx.stroke(); }
     // measurements
     const drawMeasure = (a: Vec2, b: Vec2, label: string) => {
       const sa = this.toScreen(a), sb = this.toScreen(b);
-      ctx.strokeStyle = '#0a9396'; ctx.fillStyle = '#0a9396'; ctx.lineWidth = 2 * dpr;
+      ctx.strokeStyle = measureC; ctx.fillStyle = measureC; ctx.lineWidth = 2 * dpr;
       ctx.beginPath(); ctx.moveTo(sa[0], sa[1]); ctx.lineTo(sb[0], sb[1]); ctx.stroke();
       for (const q of [sa, sb]) { ctx.beginPath(); ctx.arc(q[0], q[1], 3 * dpr, 0, Math.PI * 2); ctx.fill(); }
       ctx.font = `bold ${12 * dpr}px sans-serif`; ctx.textAlign = 'left';

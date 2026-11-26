@@ -6,6 +6,9 @@ import { Panels } from './ui/panels';
 import { el, btn, download } from './ui/forms';
 import { getManifold } from './geometry/manifold';
 import { loadAutosave } from './project/store';
+import { themePicker } from './ui/theme';
+import { SidebarLayout } from './ui/layout';
+import { icon } from './ui/icons';
 
 const app = new App();
 (window as any).app = app; // handy for debugging in the console
@@ -36,16 +39,21 @@ const applySection = () => {
   view3d.setSection(secOn.checked, ax, (parseFloat(secPos.value) / 1000) * (ax === 'x' ? w : l));
 };
 secAxis.onchange = applySection; secPos.oninput = applySection; secOn.onchange = applySection;
+const seg = (...kids: (Node | null)[]) => el('div', { class: 'seg' }, ...kids);
 const renderTb3 = () => {
   tb3.replaceChildren(
-    ...tools.map(([t, l]) => btn(l, () => { view3d.tool = t; view3d.clearPicks(); read3.textContent = view3d.toolHint(); renderTb3(); }, view3d.tool === t ? 'active' : '')),
-    btn('Pin measurement', () => { if (!view3d.pinMeasure()) read3.textContent = 'Measure a distance first.'; }),
-    btn('Clearance check', () => { read3.textContent = 'Checking…'; setTimeout(() => { read3.textContent = view3d.clearanceCheck(); }, 10); }),
-    btn(view3d.showTiles ? 'Show terrain' : 'Show tiles', () => { view3d.showTiles = !view3d.showTiles; view3d.rebuildParts(); view3d.rebuildTerrain(); renderTb3(); }),
-    btn(view3d.scaleUnits ? 'Units: scale' : 'Units: mm', () => { view3d.scaleUnits = !view3d.scaleUnits; view3d.rebuildOverlay(); renderTb3(); }),
-    el('label', { style: 'display:flex;align-items:center;gap:4px;background:var(--panel);padding:2px 6px;border-radius:6px;border:1px solid var(--line)' }, secOn, secAxis, secPos),
-    el('label', { style: 'display:flex;align-items:center;gap:4px;background:var(--panel);padding:2px 6px;border-radius:6px;border:1px solid var(--line)' }, 'Explode',
-      (() => { const r = el('input', { type: 'range', min: '0', max: '5', step: '0.5', value: String(view3d.explode), style: 'width:70px' }) as HTMLInputElement; r.oninput = () => { view3d.explode = parseFloat(r.value); view3d.rebuildParts(); }; return r; })()),
+    seg(...tools.map(([t, l]) => btn(l, () => { view3d.tool = t; view3d.clearPicks(); read3.textContent = view3d.toolHint(); renderTb3(); }, view3d.tool === t ? 'active' : ''))),
+    seg(
+      btn('Pin measurement', () => { if (!view3d.pinMeasure()) read3.textContent = 'Measure a distance first.'; }),
+      btn('Clearance check', () => { read3.textContent = 'Checking…'; setTimeout(() => { read3.textContent = view3d.clearanceCheck(); }, 10); }),
+    ),
+    seg(
+      btn(view3d.showTiles ? 'Show terrain' : 'Show tiles', () => { view3d.showTiles = !view3d.showTiles; view3d.rebuildParts(); view3d.rebuildTerrain(); renderTb3(); }),
+      btn(view3d.scaleUnits ? 'Units: scale' : 'Units: mm', () => { view3d.scaleUnits = !view3d.scaleUnits; view3d.rebuildOverlay(); renderTb3(); }),
+    ),
+    seg(el('label', { title: 'Cross-section' }, secOn, secAxis, secPos)),
+    seg(el('label', {}, 'Explode',
+      (() => { const r = el('input', { type: 'range', min: '0', max: '5', step: '0.5', value: String(view3d.explode), style: 'width:70px' }) as HTMLInputElement; r.oninput = () => { view3d.explode = parseFloat(r.value); view3d.rebuildParts(); }; return r; })())),
   );
 };
 renderTb3();
@@ -54,12 +62,16 @@ v3host.appendChild(tb3);
 // 2D toolbar
 const tb2 = el('div', { class: 'toolbar' });
 const renderTb2 = () => tb2.replaceChildren(
-  btn('Select', () => { editor.setTool('select'); renderTb2(); }, editor.tool === 'select' ? 'active' : ''),
-  btn('Measure', () => { editor.setTool('measure'); renderTb2(); }, editor.tool === 'measure' ? 'active' : ''),
-  btn('Pin measurement', () => editor.pinMeasure()),
-  btn('Add tunnel', () => { editor.setTool('tunnel'); renderTb2(); }, editor.tool === 'tunnel' ? 'active' : '', 'Click on the track to drop a tunnel'),
-  btn('Fit view', () => { editor.fit(); editor.draw(); }),
-  btn('Refresh preview', () => app.runPreview()),
+  seg(
+    btn('Select', () => { editor.setTool('select'); renderTb2(); }, editor.tool === 'select' ? 'active' : ''),
+    btn('Measure', () => { editor.setTool('measure'); renderTb2(); }, editor.tool === 'measure' ? 'active' : ''),
+    btn('Add tunnel', () => { editor.setTool('tunnel'); renderTb2(); }, editor.tool === 'tunnel' ? 'active' : '', 'Click on the track to drop a tunnel'),
+  ),
+  seg(
+    btn('Pin measurement', () => editor.pinMeasure()),
+    btn('Fit view', () => { editor.fit(); editor.draw(); }),
+    btn('Refresh preview', () => app.runPreview()),
+  ),
 );
 renderTb2();
 v2host.appendChild(tb2);
@@ -81,7 +93,7 @@ const setMode = (m: '2d' | '3d') => {
   v3host.style.display = m === '3d' ? '' : 'none';
   view3d.setVisible(m === '3d');
   if (m === '2d') editor.resize();
-  sw.replaceChildren(btn('2D plan', () => setMode('2d'), m === '2d' ? 'primary' : ''), btn('3D view', () => setMode('3d'), m === '3d' ? 'primary' : ''));
+  sw.replaceChildren(btn('2D plan', () => setMode('2d'), m === '2d' ? 'active' : ''), btn('3D view', () => setMode('3d'), m === '3d' ? 'active' : ''));
 };
 setMode('2d');
 app.on((k) => { if (k.has('build') && app.build && mode === '2d' && !app.buildState.running) { /* stay; user can switch */ } });
@@ -89,12 +101,30 @@ app.on((k) => { if (k.has('build') && app.build && mode === '2d' && !app.buildSt
 // panels
 const panels = new Panels(app, editor, view3d, document.getElementById('tabs')!, document.getElementById('panel')!);
 
+// sidebar: drag to resize, [ to collapse to an icon rail; picking a tab on the rail opens it
+const layout = new SidebarLayout();
+panels.onTabPicked = () => { if (layout.collapsed) layout.setCollapsed(false); };
+
 // top bar
+document.querySelector('.brand-mark')!.append(icon('loco', 20));
+const iconBtn = (ic: 'undo' | 'redo', label: string, key: string, fn: () => void) =>
+  el('button', { class: 'icon-only', onclick: fn, title: `${label} (${key})`, 'aria-label': label }, icon(ic, 18));
 document.getElementById('project-actions')!.append(
-  btn('Undo', () => app.undo(), '', 'Ctrl+Z'),
-  btn('Redo', () => app.redo(), '', 'Ctrl+Y'),
-  btn('Save', () => download(`${app.project.name.replace(/[^\w.-]+/g, '_')}.landscape`, app.saveFile())),
+  el('div', { class: 'seg' }, iconBtn('undo', 'Undo', 'Ctrl+Z', () => app.undo()), iconBtn('redo', 'Redo', 'Ctrl+Y', () => app.redo())),
+  el('button', { class: 'primary save', onclick: () => download(`${app.project.name.replace(/[^\w.-]+/g, '_')}.landscape`, app.saveFile()) }, icon('save', 16), 'Save'),
 );
+document.getElementById('theme-slot')!.append(themePicker());
+const brandSub = document.getElementById('brand-sub')!;
+app.on((k) => { if (k.has('project')) brandSub.textContent = `${app.project.name} · ${app.project.scale} scale`; });
+
+// status pill: dot shows idle / working / error
+const statusEl = document.getElementById('status')!;
+new MutationObserver(() => {
+  const t = statusEl.textContent ?? '';
+  statusEl.classList.toggle('busy', /…|\.\.\.$/.test(t) || app.buildState.running);
+  statusEl.classList.toggle('error', /fail|error|could not/i.test(t));
+  statusEl.title = t;
+}).observe(statusEl, { childList: true, characterData: true, subtree: true });
 window.addEventListener('keydown', (e) => {
   if ((e.target as HTMLElement)?.tagName === 'INPUT' || (e.target as HTMLElement)?.tagName === 'TEXTAREA') return;
   if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'z') { e.preventDefault(); if (e.shiftKey) app.redo(); else app.undo(); }

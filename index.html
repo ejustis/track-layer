@@ -1,24 +1,46 @@
 <!doctype html>
-<html lang="en">
+<html lang="en" data-theme="train">
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>Track Landscape Generator</title>
   <meta name="description" content="Generate printable landscape tiles around Kato Unitrack layouts (N and HO), entirely in your browser." />
+  <script>
+    // Apply the saved theme and sidebar layout before first paint so nothing flashes.
+    (function () {
+      var d = document.documentElement;
+      try {
+        var t = localStorage.getItem('tlg.theme');
+        if (t === 'train' || t === 'light' || t === 'dark') d.dataset.theme = t;
+        var w = parseFloat(localStorage.getItem('tlg.sidebarW') || '');
+        if (w >= 280 && w <= 720) d.style.setProperty('--sidebar-w', w + 'px');
+        if (localStorage.getItem('tlg.sidebarCollapsed') === '1') d.classList.add('sidebar-collapsed');
+      } catch (e) { /* storage blocked: defaults apply */ }
+    })();
+  </script>
 </head>
 <body>
   <div id="app">
     <header id="topbar">
-      <div class="brand">Track Landscape Generator</div>
+      <div class="brand">
+        <span class="brand-mark" aria-hidden="true"></span>
+        <span class="brand-text"><span class="brand-name">Track Landscape Generator</span><span class="brand-sub" id="brand-sub"></span></span>
+      </div>
       <div id="project-actions"></div>
       <div id="status" aria-live="polite"></div>
+      <div id="theme-slot"></div>
     </header>
     <aside id="sidebar">
+      <div id="sidebar-head">
+        <span class="sidebar-title">Workbench</span>
+        <button id="collapse" type="button"></button>
+      </div>
       <nav id="tabs" role="tablist"></nav>
       <div id="panel"></div>
     </aside>
+    <div id="splitter" role="separator" aria-orientation="vertical" aria-label="Resize sidebar" tabindex="0" title="Drag to resize · double-click to reset"></div>
     <main id="views">
-      <div id="view-switch"></div>
+      <div id="view-switch" class="seg"></div>
       <div id="view2d" class="view"></div>
       <div id="view3d" class="view"></div>
     </main>

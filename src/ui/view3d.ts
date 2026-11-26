@@ -55,8 +55,8 @@ export class View3D {
     this.labelHost.style.cssText = 'position:absolute;inset:0;pointer-events:none;overflow:hidden';
     host.appendChild(this.labelHost);
     this.camera.up.set(0, 0, 1);
-    const bg = getComputedStyle(document.documentElement).getPropertyValue('--canvas').trim();
-    this.scene.background = new THREE.Color(bg || '#eef1f5');
+    this.applyTheme();
+    window.addEventListener('themechange', () => this.applyTheme());
     this.controls = new OrbitControls(this.camera, this.renderer.domElement);
     this.controls.enableDamping = true;
     this.scene.add(new THREE.HemisphereLight(0xffffff, 0x445566, 1.4));
@@ -82,6 +82,15 @@ export class View3D {
     };
     loop();
   }
+
+  /** Match the scene background and measurement colours to the page theme. */
+  applyTheme() {
+    const css = getComputedStyle(document.documentElement);
+    this.scene.background = new THREE.Color(css.getPropertyValue('--canvas').trim() || '#eef1f5');
+    this.measureColor = new THREE.Color(css.getPropertyValue('--measure').trim() || '#0a9396').getHex();
+    this.rebuildOverlay();
+  }
+  private measureColor = 0x0a9396;
 
   setVisible(v: boolean) {
     this.visible = v;
@@ -285,14 +294,14 @@ export class View3D {
     const g = this.groups.overlay; this.clear(g);
     for (const l of this.labels) l.remove();
     this.labels = [];
-    const line = (a: Vec3, b: Vec3, color = 0x0a9396, text?: string) => {
+    const line = (a: Vec3, b: Vec3, color = this.measureColor, text?: string) => {
       const geo = new THREE.BufferGeometry().setFromPoints([new THREE.Vector3(...a), new THREE.Vector3(...b)]);
       const ln = new THREE.Line(geo, new THREE.LineBasicMaterial({ color, depthTest: false }));
       ln.renderOrder = 10;
       g.add(ln);
       if (text) this.addLabel(text, [(a[0] + b[0]) / 2, (a[1] + b[1]) / 2, (a[2] + b[2]) / 2]);
     };
-    for (const m of this.app.project.measurements) line(m.a, m.b, 0x0a9396, `${m.label ? m.label + ' ' : ''}${this.fmt(Math.hypot(m.b[0] - m.a[0], m.b[1] - m.a[1], m.b[2] - m.a[2]))}`);
+    for (const m of this.app.project.measurements) line(m.a, m.b, this.measureColor, `${m.label ? m.label + ' ' : ''}${this.fmt(Math.hypot(m.b[0] - m.a[0], m.b[1] - m.a[1], m.b[2] - m.a[2]))}`);
     if (this.lastMeasure) line(this.lastMeasure.a, this.lastMeasure.b, 0xff7f11, this.fmt(Math.hypot(...[0, 1, 2].map((k) => this.lastMeasure!.b[k] - this.lastMeasure!.a[k]) as [number, number, number])));
     if (this.section.on) this.sliceOutline();
   }
