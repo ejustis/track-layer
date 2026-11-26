@@ -105,4 +105,13 @@ export interface Project {
   models: { library: LibraryModel[]; placed: PlacedModel[] };
   measurements: SavedMeasure[];
   exportFormat: '3mf' | 'stl';
+  /** Guided setup: the tab the user was on and the tabs whose guide has been shown. */
+  guide?: GuideState;
+}
+
+export interface GuideState {
+  tab: string;
+  seen: string[];
+  /** Open each tab's guide automatically on its first visit (true for new projects). */
+  auto: boolean;
 }

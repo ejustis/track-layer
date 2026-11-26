@@ -186,3 +186,40 @@ ul { margin: 2px 0; padding-left: 18px; }
 .sidebar-collapsed .tab-label { display: none; }
 button.save { display: inline-flex; align-items: center; gap: 6px; height: 34px; padding: 0 14px; }
 #theme-slot .seg button { height: 28px; }
+
+/* ---------- Guided setup ---------- */
+#tour-btn { display: inline-flex; align-items: center; gap: 6px; height: 34px; padding: 0 12px; flex-shrink: 0; }
+#tabs button { position: relative; }
+.step-badge { position: absolute; top: 4px; right: 6px; width: 16px; height: 16px; border-radius: 50%; box-sizing: border-box; display: flex; align-items: center; justify-content: center; font-size: 10px; font-weight: 700; line-height: 1; border: 1px solid var(--line); color: var(--muted); }
+.step-badge.current { border: 1.5px solid var(--accent); color: var(--accent); }
+.step-badge.done { border-color: var(--accent); background: var(--accent); color: var(--accent-ink); }
+.sidebar-collapsed .step-badge { top: 1px; right: 1px; width: 14px; height: 14px; font-size: 9px; }
+.sidebar-collapsed #tabs button[aria-selected="true"] .step-badge { background: var(--accent-ink); color: var(--accent); border-color: var(--accent-ink); }
+#guide-footer { flex-shrink: 0; display: flex; flex-direction: column; gap: 8px; padding: 12px 14px; border-top: 1px solid var(--line); background: var(--panel); }
+.sidebar-collapsed #guide-footer { display: none; }
+.guide-meta { display: flex; align-items: center; justify-content: space-between; gap: 8px; font-size: 12px; color: var(--muted); }
+.guide-dots { display: flex; gap: 4px; }
+.guide-dots span { width: 6px; height: 6px; border-radius: 3px; background: var(--line); transition: width .15s; }
+.guide-dots span.past { background: var(--accent); }
+.guide-dots span.cur { width: 16px; background: var(--accent); }
+.guide-nav { display: flex; gap: 8px; }
+.guide-nav button { height: 36px; border-radius: 9px; }
+.guide-next { flex: 1; display: inline-flex; align-items: center; justify-content: center; gap: 6px; }
+
+.tour-spot { position: fixed; z-index: 1000; pointer-events: none; border-radius: 12px; box-shadow: 0 0 0 3px var(--accent), 0 0 0 200vmax rgba(20,16,10,0.45); }
+.tour-pop { position: fixed; z-index: 1001; width: min(340px, calc(100vw - 24px)); background: var(--panel); color: var(--ink); border: 1px solid var(--line); border-radius: 14px; box-shadow: 0 18px 48px rgba(0,0,0,0.28); padding: 16px 18px; display: flex; flex-direction: column; gap: 10px; animation: tour-in .16s ease-out; }
+.tour-pop::before { content: ""; position: absolute; width: 12px; height: 12px; background: var(--panel); border: 1px solid var(--line); display: none; }
+.tour-pop[data-side="right"]::before { display: block; left: -7px; top: calc(var(--ay) - 6px); border-width: 0 0 1px 1px; transform: rotate(45deg); }
+.tour-pop[data-side="below"]::before { display: block; top: -7px; left: calc(var(--ax) - 6px); border-width: 1px 0 0 1px; transform: rotate(45deg); }
+.tour-pop[data-side="above"]::before { display: block; bottom: -7px; left: calc(var(--ax) - 6px); border-width: 0 1px 1px 0; transform: rotate(45deg); }
+.tour-head { display: flex; align-items: center; justify-content: space-between; font-size: 12px; }
+.tour-eyebrow { font-family: var(--font-head); font-size: 11px; font-weight: 700; letter-spacing: .12em; text-transform: uppercase; color: var(--accent); }
+.tour-pop h2 { margin: 0; font-family: var(--font-head); font-size: 18px; line-height: 1.25; }
+.tour-pop p { margin: 0; line-height: 1.5; }
+.tour-actions { display: flex; align-items: center; gap: 8px; padding-top: 4px; }
+.tour-actions button { height: 32px; }
+.tour-skip { border: 0; background: transparent; color: var(--muted); text-decoration: underline; padding: 0 4px; }
+.tour-skip:hover { color: var(--ink); }
+@keyframes tour-in { from { opacity: 0; transform: translateY(4px); } }
+@media (prefers-reduced-motion: reduce) { .tour-pop { animation: none; } .guide-dots span { transition: none; } }
+@media (max-width: 800px) { #tour-btn { width: 34px; padding: 0; justify-content: center; font-size: 0; gap: 0; } }

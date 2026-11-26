@@ -104,6 +104,9 @@ const panels = new Panels(app, editor, view3d, document.getElementById('tabs')!,
 // sidebar: drag to resize, [ to collapse to an icon rail; picking a tab on the rail opens it
 const layout = new SidebarLayout();
 panels.onTabPicked = () => { if (layout.collapsed) layout.setCollapsed(false); };
+const tourBtn = document.getElementById('tour-btn')!;
+tourBtn.prepend(icon('compass', 16));
+tourBtn.onclick = () => panels.startTour();
 
 // top bar
 document.querySelector('.brand-mark')!.append(icon('loco', 20));

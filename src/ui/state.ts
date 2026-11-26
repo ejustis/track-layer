@@ -51,6 +51,8 @@ export class App {
   /** Tiles picked for a test fit (highlighted in the 2D view). */
   testPair: [string, string] | null = null;
   status = '';
+  /** Bumped when a different project is loaded or started (not on undo/redo). */
+  projectSerial = 0;
   private listeners: Listener[] = [];
   private undoStack: string[] = [];
   private redoStack: string[] = [];
@@ -196,15 +198,22 @@ export class App {
   undo() {
     const s = this.undoStack.pop(); if (!s) return;
     this.redoStack.push(JSON.stringify(this.project));
+    const guide = this.project.guide;
     this.project = JSON.parse(s);
+    this.project.guide = guide; // guide progress isn't part of undo history
     this.changed(['layout', 'models', 'board', 'terrain', 'settings', 'project']);
   }
   redo() {
     const s = this.redoStack.pop(); if (!s) return;
     this.undoStack.push(JSON.stringify(this.project));
+    const guide = this.project.guide;
     this.project = JSON.parse(s);
+    this.project.guide = guide;
     this.changed(['layout', 'models', 'board', 'terrain', 'settings', 'project']);
   }
+
+  /** Save guide progress (tab, seen guides) without an undo step or a re-render. */
+  guideChanged() { this.scheduleSave(); }
 
   setStatus(s: string) { this.status = s; const el = document.getElementById('status'); if (el) el.textContent = s; }
 
@@ -222,7 +231,7 @@ export class App {
   }
 
   replaceProject(p: Project, assets: Assets) {
-    this.project = p; this.assets = assets; this.selection = null;
+    this.project = p; this.assets = assets; this.selection = null; this.projectSerial++;
     this.undoStack = []; this.redoStack = [];
     this.changed(['project', 'layout', 'models', 'board', 'terrain', 'settings', 'build', 'preview']);
   }

@@ -19,6 +19,8 @@ import { levelsFor, defaultFit, defaultBankBlend, TunnelObject } from '../terrai
 import { localBounds, worldCorners } from './modelutil';
 import { sampleSeg } from '../track/geometry';
 import { icon, IconName } from './icons';
+import { Tour, STAGE_INFO } from './guide';
+import type { GuideState } from '../project/types';
 import { exportZip, exportTestZip, partsList, drawAssemblyMap } from '../export/exporter';
 import type { FitMode } from '../terrain/heightgrid';
 
@@ -29,7 +31,10 @@ export type TabId = 'project' | 'board' | 'terrain' | 'track' | 'fit' | 'models'
 const TABS: [TabId, string][] = [['project', 'Project'], ['board', 'Board'], ['terrain', 'Terrain'], ['track', 'Track'], ['fit', 'Fit'], ['models', 'Models'], ['print', 'Print'], ['export', 'Export']];
 
 export class Panels {
-  tab: TabId = 'track';
+  tab: TabId = 'project';
+  readonly tour = new Tour();
+  private footerEl = document.getElementById('guide-footer');
+  private serial = -1;
   private candidates: Candidate[] = [];
   private template: Template = 'oval';
   private pendingBoard: import('../board/board').Board & { name: string } | null = null;
@@ -37,7 +42,7 @@ export class Panels {
   private paper: 'a4' | 'letter' = 'a4';
   private mapURL = '';
 
-  /** Called when a tab is picked (main uses it to expand a collapsed sidebar). */
+  /** Called when a tab is picked or a guide starts (main uses it to expand a collapsed sidebar). */
   onTabPicked: () => void = () => {};
 
   constructor(private app: App, private ed: Editor2D, public v3: View3D, private tabsEl: HTMLElement, private panelEl: HTMLElement) {
@@ -48,19 +53,73 @@ export class Panels {
         track: ['layout', 'selection', 'project', 'settings'], fit: ['settings', 'preview', 'build', 'project', 'selection'],
         models: ['models', 'selection', 'project'], print: ['build', 'settings', 'project', 'selection'], export: ['build', 'project'],
       };
+      if (this.app.projectSerial !== this.serial) { this.resume(); return; }
       if (relevant[this.tab].some((r) => k.has(r as any))) this.render();
     });
     this.render();
   }
 
   show(t: TabId) {
+    const prevTab = this.tab;
     this.tab = t;
     if (t !== 'print' && this.app.testPair) { this.app.testPair = null; this.app.changed(['selection']); }
+    const g = this.guide;
+    const first = !g.seen.includes(t);
+    if (first) g.seen.push(t);
+    if (g.tab !== t || first) { g.tab = t; this.app.guideChanged(); }
     this.renderTabs(); this.render();
+    this.panelEl.scrollTop = 0;
+    if (first && g.auto) this.startTour(); else if (prevTab !== t) this.tour.close();
+  }
+
+  /** Guided-setup progress, kept in the project. Older projects get one with automatic guides off. */
+  get guide(): GuideState {
+    return (this.app.project.guide ??= { tab: 'project', seen: [], auto: false });
+  }
+
+  /** Open the current project where the user left it: a new project starts on Project with its guide. */
+  resume() {
+    this.serial = this.app.projectSerial;
+    const t = this.guide.tab as TabId;
+    this.show(TABS.some(([id]) => id === t) ? t : 'project');
+  }
+
+  startTour() {
+    this.onTabPicked();
+    const i = TABS.findIndex(([id]) => id === this.tab), label = TABS[i][1], next = TABS[i + 1];
+    this.tour.start(label, [
+      { target: '#tabs', title: `Step ${i + 1} of ${TABS.length}: ${label}`, body: i === 0
+        ? 'Building a layout goes left to right through these tabs, from Project to Export. A tick marks each stage you have visited, and you can jump back to any of them.'
+        : `You’re on the ${label} stage. Ticks show the stages you’ve already visited; click any tab to go back to it.` },
+      { target: '#panel', title: 'What happens here', body: STAGE_INFO[this.tab] },
+      { target: '#guide-footer', title: next ? 'When you’re ready' : 'That’s everything', body: next
+        ? `Press Next to move on to ${next[1]}. The Tour button at the top replays this guide on any tab.`
+        : 'This is the last stage. The Tour button at the top replays this guide on any tab.' },
+    ]);
   }
 
   private renderTabs() {
-    this.tabsEl.replaceChildren(...TABS.map(([id, label]) => el('button', { role: 'tab', 'aria-selected': String(id === this.tab), title: label, onclick: () => { this.show(id); this.onTabPicked(); } }, icon(id as IconName, 18), el('span', { class: 'tab-label' }, label))));
+    const seen = this.guide.seen;
+    this.tabsEl.replaceChildren(...TABS.map(([id, label], i) => {
+      const cur = id === this.tab, done = !cur && seen.includes(id);
+      return el('button', { role: 'tab', 'aria-selected': String(cur), title: `${i + 1}. ${label}${done ? ' (visited)' : ''}`, onclick: () => { this.show(id); this.onTabPicked(); } },
+        icon(id as IconName, 18), el('span', { class: 'tab-label' }, label),
+        el('span', { class: `step-badge${done ? ' done' : cur ? ' current' : ''}`, 'aria-hidden': 'true' }, done ? '✓' : String(i + 1)));
+    }));
+    this.renderFooter();
+  }
+
+  private renderFooter() {
+    if (!this.footerEl) return;
+    const i = TABS.findIndex(([id]) => id === this.tab), prev = TABS[i - 1], next = TABS[i + 1];
+    this.footerEl.replaceChildren(
+      el('div', { class: 'guide-meta' }, el('span', {}, `Step ${i + 1} of ${TABS.length} · ${TABS[i][1]}`),
+        el('span', { class: 'guide-dots', 'aria-hidden': 'true' }, ...TABS.map((_, k) => el('span', { class: k === i ? 'cur' : k < i ? 'past' : '' })))),
+      el('div', { class: 'guide-nav' },
+        el('button', { class: 'guide-back', onclick: () => prev && this.show(prev[0]), style: prev ? '' : 'visibility:hidden' }, 'Back'),
+        next ? el('button', { class: 'primary guide-next', onclick: () => this.show(next[0]) }, `Next: ${next[1]}`, icon('chevronRight', 16))
+          : el('button', { class: 'guide-next', disabled: true }, 'Last step')),
+    );
   }
 
   render() {

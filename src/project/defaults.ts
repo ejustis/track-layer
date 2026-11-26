@@ -48,5 +48,6 @@ export function defaultProject(scale: Scale = 'N'): Project {
     models: { library: [], placed: [] },
     measurements: [],
     exportFormat: '3mf',
+    guide: { tab: 'project', seen: [], auto: true },
   };
 }
