@@ -15,7 +15,7 @@ import { packFloats, packMesh } from '../project/store';
 import { uid, Vec3, dist, distToSegment, Vec2 } from '../core';
 import type { PlacedModel, ModelShape, JointStyle, FixingStyle } from '../project/types';
 import { sample } from '../terrain/heightgrid';
-import { levelsFor, defaultFit, TunnelObject } from '../terrain/fit';
+import { levelsFor, defaultFit, defaultBankBlend, TunnelObject } from '../terrain/fit';
 import { localBounds, worldCorners } from './modelutil';
 import { sampleSeg } from '../track/geometry';
 import { exportZip, exportTestZip, partsList, drawAssemblyMap } from '../export/exporter';
@@ -299,6 +299,7 @@ export class Panels {
       numRow('Seat fit tolerance (each side)', f.seatTolerance, (v) => set((q) => { q.seatTolerance = v; }), { unit: 'mm' }),
       numRow('Shoulder', f.shoulder, (v) => set((q) => { q.shoulder = v; }), { unit: 'mm' }),
       numRow('Bank angle', f.bankAngle, (v) => set((q) => { q.bankAngle = Math.min(80, Math.max(10, v)); }), { unit: '°' }),
+      numRow('Bank smoothing', f.bankBlend ?? defaultBankBlend(app.cat), (v) => set((q) => { q.bankBlend = Math.min(200, Math.max(0, v)); }), { unit: 'mm', hint: 'Rounds the foot of each bank into the shoulder and its top into the natural ground, so track beside a hill or mountain sits in a soft valley instead of a sharp notch. 0 gives hard edges.' }),
       el('div', { class: 'muted' }, `Rail top ${lv.railTop.toFixed(1)} mm · bore ${(2 * lv.boreHalfWidth).toFixed(0)} mm wide, apex ${lv.boreTop.toFixed(1)} mm above the board`),
       h3('Tunnels'),
       el('div', { class: 'btns' }, btn('Add tunnel…', () => this.ed.setTool('tunnel'), this.ed.tool === 'tunnel' ? 'active primary' : 'primary')),

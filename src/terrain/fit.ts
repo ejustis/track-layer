@@ -17,7 +17,11 @@ export interface FitParams {
   minTunnel: number;       // tunnels shorter than this become cuts
   minCut: number;          // cuts shorter than this between tunnels become tunnel
   mountainSlope: number;   // degrees: how steeply raised tunnel mountains fall away
+  /** Rounds the foot and the top of cut banks and embankments (mm; 0 = sharp edges). */
+  bankBlend?: number;
 }
+
+export function defaultBankBlend(cat: Catalog): number { return cat.scale === 'HO' ? 45 : 30; }
 
 /**
  * A placed tunnel: every bit of track inside its ellipse becomes tunnel, and the terrain is
@@ -44,6 +48,7 @@ export function defaultFit(cat: Catalog): FitParams {
   return {
     formationHeight: ho ? 18 : 12, seatDepth: ho ? 2.5 : 2, seatTolerance: 0.3, shoulder: ho ? 10 : 6,
     bankAngle: 40, mountainSlope: 45, roofMin: ho ? 8 : 6, clearanceMargin: ho ? 3 : 2, minTunnel: ho ? 150 : 80, minCut: ho ? 100 : 60,
+    bankBlend: defaultBankBlend(cat),
   };
 }
 
@@ -320,12 +325,18 @@ export function fitTerrain(cat: Catalog, srcIn: HeightGrid, wps: WorldPiece[], p
   const tanA = Math.tan((p.bankAngle * Math.PI) / 180);
   const portalWing = lv.boreHalfWidth + p.roofMin + 4; // portal face half-width
   const flatHalf = halfRoad + p.shoulder;
+  // Bank blending: the bank's foot curves up out of the shoulder (a parabolic fillet of width r,
+  // so the slope eases from 0 to the bank angle), and its top rounds into the natural ground
+  // (a smooth min/max of width r instead of a hard clamp). Both only ever lower a cut bank, so the
+  // train's clearance is never reduced.
+  const r = Math.max(0, p.bankBlend ?? defaultBankBlend(cat));
+  const bankRise = (x: number) => (x <= 0 ? 0 : x < r ? (x * x) / (2 * r) : x - r / 2);
   // Distances to open-cut track and to tunnel track: exact distance transforms, O(cells).
   // Each is capped where it stops mattering (beyond it the banks can't reach any terrain, or the
   // portal protection has fallen below the formation), which matches the old stamped version.
   let maxH = -Infinity;
   for (const v of src.h) if (v > maxH) maxH = v;
-  const bankReach = flatHalf + Math.max(maxH - lv.formation, lv.formation) / Math.max(tanA, 0.05) + out.cell * 2;
+  const bankReach = flatHalf + 1.5 * r + Math.max(maxH - lv.formation, lv.formation) / Math.max(tanA, 0.05) + out.cell * 2;
   const tunnelReach = portalWing + Math.max(0, needForTunnel - lv.formation) / Math.max(tanA, 0.05) + 2 * out.cell;
   const best = distanceField(out, runsOf((i) => !tunnel[i]), [], bankReach);
   const bestTunnel = distanceField(out, runsOf((i) => tunnel[i]), [], tunnelReach);
@@ -336,7 +347,7 @@ export function fitTerrain(cat: Catalog, srcIn: HeightGrid, wps: WorldPiece[], p
     const g = src.h[idx];
     const onTunnelSide = dT < d;
     if (d <= flatHalf && !onTunnelSide) { out.h[idx] = lv.formation; continue; }
-    const rise = Math.max(0, d - flatHalf) * tanA;
+    const rise = bankRise(d - flatHalf) * tanA;
     // Upper limit: the cut's banks climb away from open track at the bank angle. Near a tunnel the
     // base of that climb is raised to the height the tunnel needs (falling away from the tunnel's
     // sides at the same angle), so the surface is continuous: a portal face only as tall as needed,
@@ -345,7 +356,12 @@ export function fitTerrain(cat: Catalog, srcIn: HeightGrid, wps: WorldPiece[], p
     const protect = Number.isFinite(dT) ? needForTunnel - Math.max(0, dT - portalWing) * tanA : -Infinity;
     const upper = Math.max(lv.formation, protect) + rise; // both climb away from the open track
     const lower = onTunnelSide ? -Infinity : lv.formation - rise;
-    out.h[idx] = Math.min(Math.max(g, lower), upper);
+    if (r <= 0) { out.h[idx] = Math.min(Math.max(g, lower), upper); continue; }
+    // Blend width shrinks near the foot, where the cut and fill limits meet, so the shoulder
+    // edge stays exactly at the formation instead of picking up a dimple.
+    const k = Math.min(r * tanA, (upper - lower) / 2);
+    const v = k > 1e-6 ? smoothMax(g, lower, k) : Math.max(g, lower);
+    out.h[idx] = k > 1e-6 ? smoothMin(v, upper, k) : Math.min(v, upper);
   }
   return { grid: out, samples, runs, levels: lv, centrelines, tunnelLines };
 }
@@ -353,6 +369,11 @@ export function fitTerrain(cat: Catalog, srcIn: HeightGrid, wps: WorldPiece[], p
 function smooth01(t: number): number {
   const c = t < 0 ? 0 : t > 1 ? 1 : t;
   return c * c * (3 - 2 * c);
+}
+
+/** Polynomial smooth minimum: never above min(a, b); equals it once they differ by more than k. */
+export function smoothMin(a: number, b: number, k: number): number {
+  return -smoothMax(-a, -b, k);
 }
 
 /** Polynomial smooth maximum: equals max(a, b) once they differ by more than k. */

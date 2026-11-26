@@ -57,6 +57,27 @@ describe('terrain', () => {
   });
 });
 
+describe('bank smoothing', () => {
+  it('rounds the bank foot and top without raising the cut bank', () => {
+    const N = getCatalog('N');
+    const { pieces } = buildChain(N, { x: 100, y: 100, h: 0 }, Array.from({ length: 4 }, () => ({ piece: 'S248', mirror: false })));
+    // a hillside rising at about 20° right beside the line, flattening to a plateau at 70 mm: the
+    // bank cuts into it, leaving a crease at its foot and top unless smoothed
+    const g = makeGrid(1200, 400, 1, 0, 0, 12);
+    for (let j = 0; j < g.ny; j++) for (let i = 0; i < g.nx; i++) g.h[j * g.nx + i] = Math.min(70, 12 + Math.max(0, j - 100) * 0.36);
+    const wps = worldPieces(N, { pieces });
+    const sharp = fitTerrain(N, g, wps, { ...defaultFit(N), bankBlend: 0 }).grid;
+    const soft = fitTerrain(N, g, wps, defaultFit(N)).grid;
+    const col = (gr: typeof g) => Array.from({ length: 200 }, (_, j) => gr.h[(100 + j) * gr.nx + 600]);
+    const a = col(sharp), b = col(soft);
+    for (let j = 0; j < 200; j++) expect(b[j]).toBeLessThanOrEqual(a[j] + 1e-4); // never less clearance
+    // largest change in slope between neighbouring cells: a sharp crease vs a gentle curve
+    const crease = (v: number[]) => { let m = 0; for (let j = 1; j < v.length - 1; j++) m = Math.max(m, Math.abs(v[j + 1] - 2 * v[j] + v[j - 1])); return m; };
+    expect(crease(b.slice(0, 120))).toBeLessThan(crease(a.slice(0, 120)) * 0.3); // bank region only (the hill has its own edge)
+    expect(b[0]).toBeCloseTo(defaultFit(N).formationHeight); // track bed still flat
+  });
+});
+
 describe('bore', () => {
   it('contains the whole clearance box', () => {
     for (const scale of ['N', 'HO'] as const) {
