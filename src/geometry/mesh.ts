@@ -161,3 +161,100 @@ export function boundsOf(tm: TriMesh) {
   }
   return { min, max, size: [max[0] - min[0], max[1] - min[1], max[2] - min[2]] };
 }
+
+/**
+ * Watertight solid under a height-grid block, with an adaptive top surface: a right-triangulated
+ * irregular network (RTIN, as in Mapbox's Martini) keeps only the vertices needed to stay within
+ * `tol` mm vertically of the grid. Flat track beds and planar banks collapse to a few triangles.
+ * The block is padded to a (2^k + 1)-square by repeating edge values; the caller clips to the tile.
+ * `lowerBy` drops every height first (used for cavities so simplification never thins the roof).
+ */
+export function heightfieldSolidAdaptive(
+  wasm: ManifoldToplevel, g: HeightGrid, i0: number, i1: number, j0: number, j1: number,
+  zBottom = 0, heights: Float32Array = g.h, tol = 0.1, lowerBy = 0,
+): Manifold {
+  const span = Math.max(i1 - i0, j1 - j0, 2);
+  let tile = 2; while (tile < span) tile *= 2;
+  const size = tile + 1;
+  const minTop = zBottom + 0.2;
+  const hgt = new Float32Array(size * size);
+  for (let y = 0; y < size; y++) {
+    const gj = Math.min(g.ny - 1, Math.max(0, j0 + y));
+    for (let x = 0; x < size; x++) {
+      const gi = Math.min(g.nx - 1, Math.max(0, i0 + x));
+      hgt[y * size + x] = Math.max(minTop, heights[gj * g.nx + gi] - lowerBy);
+    }
+  }
+  // errors, bottom-up over the implicit binary triangle tree
+  const errors = new Float32Array(size * size);
+  const numTriangles = tile * tile * 2 - 2;
+  const numParents = numTriangles - tile * tile;
+  for (let i = numTriangles - 1; i >= 0; i--) {
+    let id = i + 2;
+    let ax = 0, ay = 0, bx = 0, by = 0, cx = 0, cy = 0;
+    if (id & 1) { bx = by = cx = tile; } else { ax = ay = cy = tile; }
+    while ((id >>= 1) > 1) {
+      const mx = (ax + bx) >> 1, my = (ay + by) >> 1;
+      if (id & 1) { bx = ax; by = ay; ax = cx; ay = cy; } else { ax = bx; ay = by; bx = cx; by = cy; }
+      cx = mx; cy = my;
+    }
+    const mid = ((ay + by) >> 1) * size + ((ax + bx) >> 1);
+    const err = Math.abs((hgt[ay * size + ax] + hgt[by * size + bx]) / 2 - hgt[mid]);
+    if (i >= numParents) errors[mid] = Math.max(errors[mid], err);
+    else {
+      const l = ((ay + cy) >> 1) * size + ((ax + cx) >> 1), r = ((by + cy) >> 1) * size + ((bx + cx) >> 1);
+      errors[mid] = Math.max(errors[mid], err, errors[l], errors[r]);
+    }
+  }
+  // extract
+  const index = new Int32Array(size * size).fill(-1);
+  const pos: number[] = [];
+  const tris: number[] = [];
+  const vert = (x: number, y: number) => {
+    const k = y * size + x;
+    if (index[k] < 0) { index[k] = pos.length / 3; pos.push(g.x0 + (i0 + x) * g.cell, g.y0 + (j0 + y) * g.cell, hgt[k]); }
+    return index[k];
+  };
+  const emit = (ax: number, ay: number, bx: number, by: number, cx: number, cy: number) => {
+    const a = vert(ax, ay), b = vert(bx, by), c = vert(cx, cy);
+    // keep the top surface facing up
+    if ((bx - ax) * (cy - ay) - (by - ay) * (cx - ax) > 0) tris.push(a, b, c); else tris.push(a, c, b);
+  };
+  const walk = (ax: number, ay: number, bx: number, by: number, cx: number, cy: number) => {
+    const mx = (ax + bx) >> 1, my = (ay + by) >> 1;
+    if (Math.abs(ax - cx) + Math.abs(ay - cy) > 1 && errors[my * size + mx] > tol) {
+      walk(cx, cy, ax, ay, mx, my);
+      walk(bx, by, cx, cy, mx, my);
+    } else emit(ax, ay, bx, by, cx, cy);
+  };
+  walk(0, 0, tile, tile, tile, 0);
+  walk(tile, tile, 0, 0, 0, tile);
+  const nTop = pos.length / 3;
+  // walls under every border edge, and a bottom fanned from a centre vertex
+  const bottomOf = new Map<number, number>();
+  const bot = (v: number) => {
+    let b = bottomOf.get(v);
+    if (b === undefined) { b = pos.length / 3; pos.push(pos[v * 3], pos[v * 3 + 1], zBottom); bottomOf.set(v, b); }
+    return b;
+  };
+  const centre = pos.length / 3;
+  pos.push(g.x0 + (i0 + tile / 2) * g.cell, g.y0 + (j0 + tile / 2) * g.cell, zBottom);
+  const onBorder = (v: number) => {
+    const x = Math.round((pos[v * 3] - g.x0) / g.cell) - i0, y = Math.round((pos[v * 3 + 1] - g.y0) / g.cell) - j0;
+    return { x, y };
+  };
+  const nTopTris = tris.length;
+  for (let t = 0; t < nTopTris; t += 3) {
+    for (let e = 0; e < 3; e++) {
+      const p = tris[t + e], q = tris[t + ((e + 1) % 3)];
+      if (p >= nTop || q >= nTop) continue;
+      const P = onBorder(p), Q = onBorder(q);
+      const border = (P.x === 0 && Q.x === 0) || (P.x === tile && Q.x === tile) || (P.y === 0 && Q.y === 0) || (P.y === tile && Q.y === tile);
+      if (!border) continue;
+      const pb = bot(p), qb = bot(q);
+      tris.push(pb, qb, q, pb, q, p, centre, qb, pb);
+    }
+  }
+  const mesh = new wasm.Mesh({ numProp: 3, vertProperties: new Float32Array(pos), triVerts: new Uint32Array(tris) });
+  return new wasm.Manifold(mesh);
+}

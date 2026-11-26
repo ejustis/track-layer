@@ -119,4 +119,18 @@ Measured on the default 1000 × 650 mm N board (oval, tunnel object, terrain max
 | P.9 | **Cached redraw work:** layout checks are cached by a layout version, the terrain image by a terrain version, and the 3D view's inside-the-board mask is computed by scanline once per board. | These ran on every redraw before. |
 | P.10 | **Autosave writes the project JSON and each changed asset as separate IndexedDB records** at idle time. The old single-zip autosave is still read once for migration. | Saving no longer re-zips heightmaps and models after every change. |
 
-**Still slow: full tile builds.** These are dominated by manifold booleans on dense 1 mm terrain meshes; the editing paths no longer are. The next step there is an adaptive (simplified) terrain mesh before the booleans, not a native rewrite.
+
+## Faster tile builds and test-fit strips
+| Step | Before | After |
+|---|---|---|
+| 4 mountain tiles, 1 mm, one thread (`npm run bench`) | 34–37 s | 9.8 s |
+| Full board, 40 parts, in the browser (4 workers) | 44.6 s | 24.1 s |
+| Test-fit strips for two tiles | (no such feature) | ~4 s |
+
+| # | Decision | Why |
+|---|---|---|
+| B.1 | **Adaptive terrain mesh:** a right-triangulated irregular network (RTIN, Martini-style) keeps only the vertices needed to stay within the **terrain mesh tolerance** (Print tab, default 0.1 mm, below a 0.2 mm layer). Flat track beds and planar banks collapse to a few triangles. The tile block is padded to a 2^k + 1 square and clipped by the tile prism as before. The walls follow the border edges and the bottom is fanned from a centre vertex, so it is always watertight. | Every boolean on a tile was working against ~100k-triangle terrain. 0 turns it off. |
+| B.2 | **The cavity is simplified too**, at twice the tolerance, after lowering it by the same amount. | Simplifying can then only thicken the roof, never thin it. |
+| B.3 | **Each pipeline stage is evaluated immediately** instead of leaving manifold's lazy CSG tree to evaluate at the end. | Measured ~40 % faster on its own, and `?perf` can then time each stage. |
+| B.4 | **The tunnel bore is built per tile from convex hulls** of the bore profile along ~8 mm pieces of centreline (stretched 1 mm past each end to close bends), instead of one board-wide union of 20 stacked layers. The roof is now a smooth 45° slope rather than 0.8 mm steps. | The board-wide bore took ~2.5 s to evaluate on the first tunnel tile. The clearance check still comes back clear. |
+| B.5 | **Test-fit build:** pick two neighbouring tiles (Print → Test fit); it builds a strip of each along their shared edge (default 30 mm each side, widened if puzzle tabs need it). The strips are solid (no hollowing, lids or labels), cut off at a height (default rail top + 5 mm, optional), and carry the real track seat, wire holes, fixings and that seam's joints, at full resolution. The default pair is the first seam the track crosses. Exported as its own zip with a checklist; the two tiles are highlighted in the 2D view and the strips shown in two colours in 3D. | Lets you check the seat fit, seam gap and joint clearances with a short print before committing to the full set. |

@@ -65,7 +65,7 @@ export class BuildClient {
   async run(input: BuildInput, onProgress: (msg: string, frac: number) => void): Promise<BuildOutput> {
     this.cancel();
     const n = Math.max(1, Math.min(4, (navigator.hardwareConcurrency || 2) - 1));
-    if (input.onlyTiles || n === 1) {
+    if (input.onlyTiles || input.testFit || n === 1) {
       this.pool[0] ??= new PersistentWorker();
       return this.pool[0].request(input, false, onProgress);
     }

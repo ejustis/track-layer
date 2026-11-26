@@ -29,7 +29,7 @@ export function defaultProject(scale: Scale = 'N'): Project {
     printer: { bedX: 256, bedY: 256, maxZ: 250, margin: 5 },
     print: {
       minFloor: 2, wall: 1.6, tolerance: 0.3, hollow: true, ribSpacing: 25, ribThickness: 1.2,
-      wireHole: 6, labels: true, portals: true, cell: ho ? 1.5 : 1,
+      wireHole: 6, labels: true, portals: true, cell: ho ? 1.5 : 1, meshTolerance: 0.1,
     },
     joints: {
       style: 'none',

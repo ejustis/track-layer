@@ -108,3 +108,30 @@ describe('pipeline options', () => {
     }
   });
 });
+
+describe('test-fit build', () => {
+  it('builds a capped strip of each of two neighbouring tiles along their seam', async () => {
+    const wasm = await getManifold();
+    const p = defaultProject('N');
+    p.print.cell = 2;
+    p.joints.style = 'magnets';
+    const base = {
+      scale: 'N' as const, layout: circleLayout(), board: parametricBoard({ width: 700, length: 560, corners: [] }).rings, boardHoles: [],
+      terrain: ridgeTerrain(), fit: p.fit, printer: p.printer, print: p.print, joints: p.joints, fixing: p.fixing, lids: p.lids, models: [], meshes: {},
+    };
+    const out = await buildParts(wasm, { ...base, testFit: { a: 'A2', b: 'B2', depth: 30, capHeight: 25 } });
+    expect(out.testFit?.seamLength).toBeGreaterThan(100);
+    const tests = out.parts.filter((x) => x.kind === 'test');
+    expect(tests.map((x) => x.name).sort()).toEqual(['test-A2', 'test-B2']);
+    const seamX = out.tiling.xs[1];
+    for (const part of tests) {
+      const m = manifoldFromTriMesh(wasm, part.mesh).manifold;
+      expect(m.status()).toBe('NoError');
+      expect(part.world.max[2]).toBeLessThanOrEqual(25.001);
+      expect(Math.min(Math.abs(part.world.min[0] - seamX), Math.abs(part.world.max[0] - seamX))).toBeLessThan(0.5); // touches the seam
+      expect(part.size[0]).toBeLessThanOrEqual(30.5);
+    }
+    expect(out.joints.every((j) => [j.a, j.b].sort().join() === 'A2,B2')).toBe(true);
+    await expect(buildParts(wasm, { ...base, testFit: { a: 'A1', b: 'C3', depth: 30, capHeight: null } })).rejects.toThrow(/don't share an edge/);
+  });
+});

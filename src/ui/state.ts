@@ -48,6 +48,8 @@ export class App {
   /** Cells changed by the latest brush step, or null for a full change. */
   dirtyRect: CellRect | null = null;
   autoPreview = true;
+  /** Tiles picked for a test fit (highlighted in the 2D view). */
+  testPair: [string, string] | null = null;
   status = '';
   private listeners: Listener[] = [];
   private undoStack: string[] = [];
@@ -280,6 +282,21 @@ export class App {
       this.buildState = { running: false, msg: '', frac: 0, error: (e as Error).message };
     }
     this.changed(['build', 'preview']);
+  }
+
+  /** Build just the strips either side of the seam between two tiles, for a quick fit print. */
+  async runTestFit(a: string, b: string, depth: number, capHeight: number | null) {
+    this.buildState = { running: true, msg: `Building test strips for ${a} and ${b}…`, frac: 0 };
+    this.changed(['build']);
+    const t0 = performance.now();
+    try {
+      const input = { ...this.buildInput(false), testFit: { a, b, depth, capHeight } };
+      this.build = await this.client.run(input, (msg, frac) => { this.buildState = { running: true, msg, frac }; this.changed(['build']); });
+      this.buildState = { running: false, msg: `Built test strips in ${((performance.now() - t0) / 1000).toFixed(1)} s`, frac: 1 };
+    } catch (e) {
+      this.buildState = { running: false, msg: '', frac: 0, error: (e as Error).message };
+    }
+    this.changed(['build']);
   }
 
   cancelBuild() { this.client.cancel(); this.buildState = { running: false, msg: 'Cancelled', frac: 0 }; this.changed(['build']); }

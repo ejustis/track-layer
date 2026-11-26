@@ -268,8 +268,8 @@ export class View3D {
     if (!b || !this.showTiles) return;
     const { w, l } = this.app.boardSize();
     for (const p of b.parts) {
-      if (!['tile', 'lid', 'layer', 'model'].includes(p.kind)) continue;
-      const mesh = this.meshFromTri(p.mesh, p.kind === 'lid' ? MAT.lid : p.kind === 'model' ? MAT.part : MAT.tile);
+      if (!['tile', 'lid', 'layer', 'model', 'test'].includes(p.kind)) continue;
+      const mesh = this.meshFromTri(p.mesh, p.kind === 'lid' ? MAT.lid : p.kind === 'model' || (p.kind === 'test' && p.tile === b.testFit?.b) ? MAT.part : MAT.tile);
       mesh.position.set(-p.offset[0], -p.offset[1], -p.offset[2]);
       if (this.explode) {
         const cx = (p.world.min[0] + p.world.max[0]) / 2 - w / 2, cy = (p.world.min[1] + p.world.max[1]) / 2 - l / 2;

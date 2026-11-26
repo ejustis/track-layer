@@ -44,6 +44,7 @@ export interface PrintSettings {
   labels: boolean;
   portals: boolean;        // export separate portal faces
   cell: number;            // mesh resolution (mm)
+  meshTolerance: number;   // max vertical error when simplifying the terrain mesh (0 = no simplification)
 }
 
 export interface TerrainSettings {

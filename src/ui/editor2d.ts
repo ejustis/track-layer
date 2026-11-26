@@ -447,6 +447,10 @@ export class Editor2D {
       ctx.strokeStyle = 'rgba(30,60,140,0.8)'; ctx.lineWidth = 1.5 * dpr; ctx.setLineDash([8 * dpr, 6 * dpr]);
       for (const t of tiling.tiles) for (const r of t.rings) { path(r); ctx.stroke(); }
       ctx.setLineDash([]);
+      if (app.testPair) {
+        ctx.fillStyle = 'rgba(36,99,235,0.18)';
+        for (const t of tiling.tiles) if (app.testPair.includes(t.id)) for (const r of t.rings) { path(r); ctx.fill(); }
+      }
       ctx.fillStyle = 'rgba(20,40,100,0.85)'; ctx.font = `${12 * dpr}px sans-serif`; ctx.textAlign = 'center';
       for (const t of tiling.tiles) { const s = this.toScreen([(t.bounds.minX + t.bounds.maxX) / 2, (t.bounds.minY + t.bounds.maxY) / 2]); ctx.fillText(t.id, s[0], s[1]); }
     }

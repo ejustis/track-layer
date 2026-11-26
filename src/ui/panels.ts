@@ -18,7 +18,7 @@ import { sample } from '../terrain/heightgrid';
 import { levelsFor, defaultFit, TunnelObject } from '../terrain/fit';
 import { localBounds, worldCorners } from './modelutil';
 import { sampleSeg } from '../track/geometry';
-import { exportZip, partsList, drawAssemblyMap } from '../export/exporter';
+import { exportZip, exportTestZip, partsList, drawAssemblyMap } from '../export/exporter';
 import type { FitMode } from '../terrain/heightgrid';
 
 type Nodes = (Node | null)[];
@@ -49,7 +49,11 @@ export class Panels {
     this.render();
   }
 
-  show(t: TabId) { this.tab = t; this.renderTabs(); this.render(); }
+  show(t: TabId) {
+    this.tab = t;
+    if (t !== 'print' && this.app.testPair) { this.app.testPair = null; this.app.changed(['selection']); }
+    this.renderTabs(); this.render();
+  }
 
   private renderTabs() {
     this.tabsEl.replaceChildren(...TABS.map(([id, label]) => el('button', { role: 'tab', 'aria-selected': String(id === this.tab), onclick: () => this.show(id) }, label)));
@@ -501,6 +505,7 @@ export class Panels {
       numRow('Max height', pr.maxZ, (v) => S((q) => { q.printer.maxZ = v; }), { unit: 'mm' }),
       numRow('Bed margin (brim)', pr.margin, (v) => S((q) => { q.printer.margin = v; }), { unit: 'mm' }),
       h3('Print settings'),
+      numRow('Terrain mesh tolerance', ps.meshTolerance ?? 0.1, (v) => S((q) => { q.print.meshTolerance = Math.max(0, v); }), { unit: 'mm', hint: 'Flat and gently sloping ground is meshed with fewer, larger triangles as long as it stays within this height of the full-detail surface. Keep it under your layer height; 0 turns it off.' }),
       numRow('Minimum floor', ps.minFloor, (v) => S((q) => { q.print.minFloor = v; }), { unit: 'mm' }),
       numRow('Wall / roof thickness', ps.wall, (v) => S((q) => { q.print.wall = v; }), { unit: 'mm' }),
       numRow('Fit tolerance', ps.tolerance, (v) => S((q) => { q.print.tolerance = v; }), { unit: 'mm' }),
@@ -545,6 +550,7 @@ export class Panels {
       numRow('Spacing', fx.pins.spacing, (v) => S((q) => { q.fixing.pins.spacing = v; }), { unit: 'mm' }),
       chkRow("Use the board's pins", fx.pins.useBoardHoles, (v) => S((q) => { q.fixing.pins.useBoardHoles = v; })));
     if (fx.style !== 'glue') out.push(chkRow('Printed drilling-template pieces', fx.templatePieces, (v) => S((q) => { q.fixing.templatePieces = v; }), 'A 1:1 PDF template is always included.'));
+    out.push(...this.testFitSection());
     out.push(h3('Build'), el('div', { class: 'btns' },
       btn(app.buildState.running ? 'Building…' : 'Build all tiles', () => app.runBuild(), 'primary'),
       app.preview ? btn('Build one tile…', () => { const id = prompt(`Tile id (${app.preview!.tiling.tiles.map((t) => t.id).join(', ')})`); if (id) app.runBuild([id.trim().toUpperCase()]); }) : null),
@@ -563,6 +569,44 @@ export class Panels {
     return out;
   }
 
+  private tf = { a: '', b: '', depth: 30, cap: true, capZ: 0 };
+
+  /** Pick two neighbouring tiles and build a strip of each along their shared edge. */
+  private testFitSection(): Nodes {
+    const app = this.app;
+    const tiling = app.preview?.tiling ?? app.lastTiling;
+    const out: Nodes = [h3('Test fit'), hint('Before printing everything, print a strip of two neighbouring tiles along the edge they share: solid, cut off just above the track, with the real seat, wire holes and joints. Use it to check the track and joints fit.')];
+    if (!tiling) { out.push(el('div', { class: 'muted' }, 'Waiting for the fit preview to lay out the tiles…')); return out; }
+    const ids = tiling.tiles.map((t) => t.id);
+    const tf = this.tf;
+    if (!ids.includes(tf.a)) {
+      // default: the first seam the track crosses, else the first seam
+      const lines = (app.preview ?? app.build)?.fit.centrelines ?? [];
+      const crosses = (s: typeof tiling.seams[number]) => lines.some((l) => l.some(([x, y], k) => k > 0 && (s.axis === 'x' ? (l[k - 1][0] - s.at) * (x - s.at) <= 0 && y >= s.from && y <= s.to : (l[k - 1][1] - s.at) * (y - s.at) <= 0 && x >= s.from && x <= s.to)));
+      const s0 = tiling.seams.find(crosses) ?? tiling.seams[0];
+      tf.a = s0?.a ?? ids[0]; tf.b = s0?.b ?? '';
+    }
+    const neighbours = [...new Set(tiling.seams.filter((s) => s.a === tf.a || s.b === tf.a).map((s) => (s.a === tf.a ? s.b : s.a)))].sort();
+    if (!neighbours.includes(tf.b)) tf.b = neighbours[0] ?? '';
+    if (!tf.capZ) tf.capZ = Math.round(levelsFor(app.cat, app.project.fit).railTop + 5);
+    app.testPair = tf.b ? [tf.a, tf.b] : null;
+    out.push(
+      selRow('First tile', tf.a, ids.map((i) => [i, i] as [string, string]), (v) => { tf.a = v; this.render(); app.changed(['selection']); }),
+      selRow('Neighbour', tf.b, neighbours.map((i) => [i, i] as [string, string]), (v) => { tf.b = v; this.render(); app.changed(['selection']); }),
+      numRow('Strip width (each side of the edge)', tf.depth, (v) => { tf.depth = Math.max(10, v); }, { unit: 'mm' }),
+      chkRow('Cut off the strips at a height', tf.cap, (v) => { tf.cap = v; this.render(); }, 'Keeps the track seat, seam and joints; skips mountains so it prints fast.'),
+      tf.cap ? numRow('Cut-off height', tf.capZ, (v) => { tf.capZ = Math.max(1, v); }, { unit: 'mm', hint: `Rail top is ${levelsFor(app.cat, app.project.fit).railTop.toFixed(1)} mm above the board.` }) : null,
+      el('div', { class: 'btns' }, btn(app.buildState.running ? 'Building…' : `Build test strips for ${tf.a} + ${tf.b}`, () => { if (tf.b) void app.runTestFit(tf.a, tf.b, tf.depth, tf.cap ? tf.capZ : null); }, 'primary')),
+    );
+    if (app.build?.testFit) {
+      out.push(el('div', { class: 'btns' }, btn('Download test strips (.zip)', async () => {
+        const z = await exportTestZip(app.project, app.build!);
+        download(`test-fit-${app.build!.testFit!.a}-${app.build!.testFit!.b}.zip`, z, 'application/zip');
+      }, 'primary')));
+    }
+    return out;
+  }
+
   // ---------------- Export ----------------
   private exportTab(): Nodes {
     const app = this.app, p = app.project;
@@ -576,6 +620,12 @@ export class Panels {
       return out;
     }
     const b = app.build;
+    if (b.testFit) {
+      out.push(el('div', { class: 'warn' }, `The current build is a test fit of ${b.testFit.a} and ${b.testFit.b}. Build all tiles (Print tab) to export the full set.`),
+        el('div', { class: 'btns' }, btn('Download test strips (.zip)', async () => download(`test-fit-${b.testFit!.a}-${b.testFit!.b}.zip`, await exportTestZip(p, b), 'application/zip'), 'primary'),
+          btn('Build all tiles', () => { app.runBuild(); this.show('print'); })));
+      return out;
+    }
     out.push(el('div', { class: 'btns' },
       btn('Download everything (.zip)', async () => {
         app.setStatus('Packing zip…');

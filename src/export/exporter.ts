@@ -236,3 +236,33 @@ export async function exportZip(p: Project, board: Board, out: BuildOutput, asse
   files[`${safe(p.name)}.landscape`] = saveLandscape(p, assets);
   return new Promise((res, rej) => zip(files, { level: 6 }, (err, data) => (err ? rej(err) : res(data))));
 }
+
+/** Zip of the two test-fit strips (plus printed pins if any) and a checklist. */
+export async function exportTestZip(p: Project, out: BuildOutput): Promise<Uint8Array> {
+  const t = out.testFit!;
+  const files: Record<string, Uint8Array> = {};
+  for (const part of out.parts) {
+    const name = `${part.name}${part.qty > 1 ? `_x${part.qty}` : ''}`;
+    if (p.exportFormat === 'stl') files[`${name}.stl`] = writeSTL(part.mesh, part.name);
+    else files[`${name}.3mf`] = write3MF([{ name: part.name, mesh: part.mesh }]);
+  }
+  const joint = p.joints.style === 'none' ? 'no joints' : `${out.joints.length} ${p.joints.style} joint(s)`;
+  const lines = [
+    `Test fit: tiles ${t.a} and ${t.b}`,
+    '',
+    `Two strips, each up to ${t.depth.toFixed(0)} mm wide, along the ${t.seamLength.toFixed(0)} mm edge the tiles share.`,
+    t.capZ !== null ? `Cut off at ${t.capZ.toFixed(1)} mm above the board, so they print quickly.` : 'Full height.',
+    `Printed solid, with the same tolerances, track seat, wire holes and ${joint} as the real tiles.`,
+    '',
+    'Check:',
+    '- The strips butt together flat, with the seam gap you expect.',
+    '- The joints go together: pins slide in, magnets attract (see the assembly map for poles), puzzle tabs fit.',
+    '- Kato roadbed drops into the seat snugly and sits level across the seam, and rail joiners line up.',
+    '- If the seat is too tight or too loose, adjust "Seat fit tolerance" (Fit tab); for joints, adjust their clearance (Print tab).',
+    '',
+    ...out.hardware.map((h) => `Hardware: ${h.qty} × ${h.item}`),
+    ...out.warnings.map((w) => `Warning: ${w}`),
+  ];
+  files['README.txt'] = strToU8(lines.join('\n') + '\n');
+  return new Promise((res, rej) => zip(files, { level: 6 }, (err, data) => (err ? rej(err) : res(data))));
+}

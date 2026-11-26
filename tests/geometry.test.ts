@@ -39,3 +39,22 @@ describe('geometry', () => {
     expect(polygonArea(inset.rings[0])).toBeLessThan(area);
   });
 });
+
+describe('adaptive height field', () => {
+  it('is watertight, matches the dense volume and collapses flat ground', async () => {
+    const { heightfieldSolidAdaptive } = await import('../src/geometry/mesh');
+    const { generateTerrain, defaultNoise } = await import('../src/terrain/noise');
+    const wasm = await getManifold();
+    const flat = makeGrid(250, 200, 1, 0, 0, 12);
+    const f = heightfieldSolidAdaptive(wasm, flat, 0, flat.nx - 1, 0, flat.ny - 1);
+    expect(f.status()).toBe('NoError');
+    expect(f.numTri()).toBeLessThan(200);
+    const g = generateTerrain(250, 200, 1, defaultNoise);
+    const dense = heightfieldSolid(wasm, g, 0, g.nx - 1, 0, g.ny - 1);
+    const clip = wasm.Manifold.cube([250, 200, 500]);
+    const ad = heightfieldSolidAdaptive(wasm, g, 0, g.nx - 1, 0, g.ny - 1, 0, g.h, 0.1).intersect(clip);
+    expect(ad.status()).toBe('NoError');
+    expect(Math.abs(ad.volume() - dense.volume()) / dense.volume()).toBeLessThan(0.002);
+    expect(ad.numTri()).toBeLessThan(dense.numTri());
+  });
+});
