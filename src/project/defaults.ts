@@ -12,7 +12,7 @@ export function defaultProject(scale: Scale = 'N'): Project {
   const cat = getCatalog(scale);
   const ho = scale === 'HO';
   return {
-    version: 1,
+    version: 2,
     name: 'Untitled landscape',
     scale,
     inventory: ho ? { '2-150': 2, '2-210': 4 } : { '20-000': 2, '20-020': 1, '20-100': 2, '20-021': 1 },

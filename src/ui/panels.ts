@@ -22,6 +22,10 @@ import { icon, IconName } from './icons';
 import { Tour, STAGE_INFO } from './guide';
 import type { GuideState } from '../project/types';
 import { exportZip, exportTestZip, partsList, drawAssemblyMap } from '../export/exporter';
+import { compareProjects } from '../project/snapshots';
+import { migrate } from '../project/store';
+import { openChangelog } from './changelog';
+import { APP_VERSION } from '../version';
 import type { FitMode } from '../terrain/heightgrid';
 
 type Nodes = (Node | null)[];
@@ -37,6 +41,7 @@ export class Panels {
   private serial = -1;
   private candidates: Candidate[] = [];
   private template: Template = 'oval';
+  private compareId: string | null = null;
   private pendingBoard: import('../board/board').Board & { name: string } | null = null;
   private trackOffset = 20;
   private paper: 'a4' | 'letter' = 'a4';
@@ -49,7 +54,7 @@ export class Panels {
     this.renderTabs();
     app.on((k) => {
       const relevant: Record<TabId, string[]> = {
-        project: ['project'], board: ['board', 'project'], terrain: ['terrain', 'project'],
+        project: ['project', 'snapshots'], board: ['board', 'project'], terrain: ['terrain', 'project'],
         track: ['layout', 'selection', 'project', 'settings'], fit: ['settings', 'preview', 'build', 'project', 'selection'],
         models: ['models', 'selection', 'project'], print: ['build', 'settings', 'project', 'selection'], export: ['build', 'project'],
       };
@@ -149,9 +154,42 @@ export class Panels {
         }),
         btn('Save .landscape', () => download(`${p.name.replace(/[^\w.-]+/g, '_')}.landscape`, app.saveFile()), 'primary'),
       ),
-      hint('A .landscape file is a zip holding the settings, layout, imported models and heightmap. Your work is also autosaved in this browser.'),
+      hint('A .landscape file is a zip holding the settings, layout, imported models, heightmap and saved versions. Your work is also autosaved in this browser.'),
+      ...this.versionsCard(),
       h3('Keyboard'),
       el('div', { class: 'muted' }, 'R rotate · Shift+R rotate back · F flip / swap hand · Delete remove · Ctrl+Z undo · Ctrl+Y redo · Esc stop placing. Middle- or right-drag pans, scroll zooms.'),
+    ];
+  }
+
+  /** Saved versions: save, compare with the current work, restore (undoable) or delete. */
+  private versionsCard(): Nodes {
+    const app = this.app;
+    const name = el('input', { type: 'text', placeholder: `Version ${app.snapshots.length + 1}`, 'aria-label': 'Version name' }) as HTMLInputElement;
+    const save = () => { const s = app.saveSnapshot(name.value); app.setStatus(`Saved version "${s.name}"`); };
+    name.addEventListener('keydown', (e) => { if (e.key === 'Enter') save(); });
+    const fmt = (iso: string) => new Date(iso).toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'short' });
+    const list = [...app.snapshots].reverse().map((s) => {
+      let diff: Node | null = null;
+      if (this.compareId === s.id) {
+        const lines = compareProjects(migrate(JSON.parse(s.project)), app.project);
+        diff = lines.length ? el('ul', { class: 'diff' }, ...lines.map((l) => el('li', {}, l))) : el('div', { class: 'muted' }, 'Same as your current work.');
+      }
+      return el('div', { class: 'item' },
+        el('div', {}, el('strong', {}, s.name), s.auto ? el('span', { class: 'tag' }, 'auto') : null),
+        el('div', { class: 'muted' }, `${fmt(s.createdAt)} · app v${s.appVersion}`),
+        diff ? el('div', { class: 'muted' }, 'Changes since this version:') : null, diff,
+        el('div', { class: 'btns' },
+          btn('Restore', () => { if (confirm(`Restore "${s.name}"? Your current work is saved as a version first, and Undo brings it back.`)) { app.restoreSnapshot(s.id); app.setStatus(`Restored "${s.name}"`); } }),
+          btn(this.compareId === s.id ? 'Hide changes' : 'Compare', () => { this.compareId = this.compareId === s.id ? null : s.id; this.render(); }),
+          btn('Rename', () => { const n = prompt('Version name', s.name); if (n?.trim()) app.renameSnapshot(s.id, n.trim()); }),
+          btn('Delete', () => { if (confirm(`Delete the saved version "${s.name}"? This can't be undone.`)) app.deleteSnapshot(s.id); })));
+    });
+    return [
+      h3('Versions'),
+      el('div', { class: 'row' }, el('label', {}, 'Name'), name),
+      el('div', { class: 'btns' }, btn('Save version', save, 'primary'), btn(`What's new in v${APP_VERSION}`, () => openChangelog())),
+      hint('Save a version before a big change. Versions are stored in the project file and in autosave.'),
+      app.snapshots.length ? el('div', { class: 'list versions' }, ...list) : el('div', { class: 'muted' }, 'No saved versions yet.'),
     ];
   }
 

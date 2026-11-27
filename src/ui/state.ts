@@ -1,6 +1,7 @@
 import type { ManifoldToplevel } from 'manifold-3d';
 import type { Project } from '../project/types';
-import { Assets, autosave, saveLandscape, loadLandscape, packFloats } from '../project/store';
+import { Assets, autosave, saveLandscape, loadLandscape, packFloats, migrate } from '../project/store';
+import { Snapshot, makeSnapshot } from '../project/snapshots';
 import { defaultProject } from '../project/defaults';
 import { projectBoard, projectTerrain, baseTerrain, editsGrid, addEdits, previewCell } from '../project/derive';
 import type { Board } from '../board/board';
@@ -16,7 +17,7 @@ import { uid } from '../core';
 import { time, timeAsync } from '../perf';
 
 /** 'terrain-edit' = a brush stroke: the cached base terrain stays, only the edited cells change. */
-export type ChangeKind = 'layout' | 'board' | 'terrain' | 'terrain-edit' | 'models' | 'settings' | 'build' | 'selection' | 'preview' | 'project' | 'measure';
+export type ChangeKind = 'layout' | 'board' | 'terrain' | 'terrain-edit' | 'models' | 'settings' | 'build' | 'selection' | 'preview' | 'project' | 'measure' | 'snapshots';
 
 export type Selection =
   | { kind: 'piece'; id: string }
@@ -33,6 +34,8 @@ export interface CellRect { i0: number; i1: number; j0: number; j1: number }
 export class App {
   project: Project;
   assets: Assets = new Map();
+  /** Saved versions of this project, oldest first. */
+  snapshots: Snapshot[] = [];
   wasm: ManifoldToplevel | null = null;
   selection: Selection = null;
   preview: BuildOutput | null = null;
@@ -222,7 +225,7 @@ export class App {
     clearTimeout(this.saveTimer);
     this.saveTimer = window.setTimeout(() => {
       const run = async () => {
-        await timeAsync('autosave', () => autosave(this.project, this.assets));
+        await timeAsync('autosave', () => autosave(this.project, this.assets, this.snapshots));
         this.setStatus(`Autosaved ${new Date().toLocaleTimeString()}`);
       };
       const ric = (window as any).requestIdleCallback as ((cb: () => void, o?: { timeout: number }) => void) | undefined;
@@ -230,14 +233,46 @@ export class App {
     }, 1000);
   }
 
-  replaceProject(p: Project, assets: Assets) {
-    this.project = p; this.assets = assets; this.selection = null; this.projectSerial++;
+  replaceProject(p: Project, assets: Assets, snapshots: Snapshot[] = []) {
+    this.project = p; this.assets = assets; this.snapshots = snapshots; this.selection = null; this.projectSerial++;
     this.undoStack = []; this.redoStack = [];
-    this.changed(['project', 'layout', 'models', 'board', 'terrain', 'settings', 'build', 'preview']);
+    this.changed(['project', 'layout', 'models', 'board', 'terrain', 'settings', 'build', 'preview', 'snapshots']);
   }
 
-  saveFile(): Uint8Array { return saveLandscape(this.project, this.assets); }
-  openFile(buf: Uint8Array) { const r = loadLandscape(buf); this.replaceProject(r.project, r.assets); }
+  saveFile(): Uint8Array { return saveLandscape(this.project, this.assets, this.snapshots); }
+  openFile(buf: Uint8Array) { const r = loadLandscape(buf); this.replaceProject(r.project, r.assets, r.snapshots); }
+
+  // ---------- saved versions ----------
+
+  saveSnapshot(name: string, auto = false): Snapshot {
+    const s = makeSnapshot(this.project, name.trim() || `Version ${this.snapshots.length + 1}`, auto);
+    this.snapshots = [...this.snapshots, s];
+    this.changed(['snapshots']);
+    return s;
+  }
+
+  /** Replace the current work with a saved version. Saves the current state first, and Undo brings it back. */
+  restoreSnapshot(id: string) {
+    const s = this.snapshots.find((x) => x.id === id); if (!s) return;
+    const restored = migrate(JSON.parse(s.project));
+    this.saveSnapshot(`Before restoring "${s.name}"`, true);
+    this.edit(['layout', 'models', 'board', 'terrain', 'settings', 'project'], (q) => {
+      const guide = q.guide;
+      for (const k of Object.keys(q) as (keyof Project)[]) delete (q as any)[k];
+      Object.assign(q, restored, { guide });
+    });
+    this.selection = null;
+  }
+
+  renameSnapshot(id: string, name: string) {
+    this.snapshots = this.snapshots.map((x) => (x.id === id ? { ...x, name } : x));
+    this.changed(['snapshots']);
+  }
+
+  deleteSnapshot(id: string) {
+    this.snapshots = this.snapshots.filter((x) => x.id !== id);
+    this.changed(['snapshots']);
+  }
 
   meshes(): Record<string, TriMesh> {
     const out: Record<string, TriMesh> = {};

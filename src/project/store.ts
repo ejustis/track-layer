@@ -2,6 +2,10 @@ import { zipSync, unzipSync, strToU8, strFromU8 } from 'fflate';
 import type { Project } from './types';
 import type { TriMesh } from '../geometry/mesh';
 import { defaultProject } from './defaults';
+import type { Snapshot } from './snapshots';
+
+/** Current project schema version; `migrate` upgrades anything older. */
+export const SCHEMA_VERSION = 2;
 
 /** Binary assets referenced from the project JSON by id (heightmaps, model meshes, brush edits). */
 export type Assets = Map<string, Uint8Array>;
@@ -31,17 +35,24 @@ export function unpackFloats(b: Uint8Array): Float32Array {
   return new Float32Array(b.slice().buffer);
 }
 
-/** `.landscape` = zip of project.json plus assets/<id>.bin */
-export function saveLandscape(p: Project, assets: Assets): Uint8Array {
+/**
+ * `.landscape` = zip of project.json plus assets/<id>.bin, and any saved versions as
+ * snapshots/index.json (metadata, newest last) plus snapshots/<id>.json (the project).
+ */
+export function saveLandscape(p: Project, assets: Assets, snapshots: Snapshot[] = []): Uint8Array {
   const files: Record<string, Uint8Array> = { 'project.json': strToU8(JSON.stringify(p, null, 1)) };
-  for (const id of referencedAssets(p)) {
+  for (const id of referencedAssets(p, snapshots)) {
     const a = assets.get(id);
     if (a) files[`assets/${id}.bin`] = a;
+  }
+  if (snapshots.length) {
+    files['snapshots/index.json'] = strToU8(JSON.stringify(snapshots.map(({ project: _p, ...meta }) => meta), null, 1));
+    for (const s of snapshots) files[`snapshots/${s.id}.json`] = strToU8(s.project);
   }
   return zipSync(files, { level: 6 });
 }
 
-export function loadLandscape(buf: Uint8Array): { project: Project; assets: Assets } {
+export function loadLandscape(buf: Uint8Array): { project: Project; assets: Assets; snapshots: Snapshot[] } {
   const files = unzipSync(buf);
   if (!files['project.json']) throw new Error('Not a .landscape project (project.json missing)');
   const project = migrate(JSON.parse(strFromU8(files['project.json'])));
@@ -50,19 +61,38 @@ export function loadLandscape(buf: Uint8Array): { project: Project; assets: Asse
     const m = /^assets\/(.+)\.bin$/.exec(k);
     if (m) assets.set(m[1], v);
   }
-  return { project, assets };
+  const snapshots: Snapshot[] = [];
+  if (files['snapshots/index.json']) {
+    for (const meta of JSON.parse(strFromU8(files['snapshots/index.json'])) as Omit<Snapshot, 'project'>[]) {
+      const body = files[`snapshots/${meta.id}.json`];
+      if (body) snapshots.push({ ...meta, project: strFromU8(body) });
+    }
+  }
+  return { project, assets, snapshots };
 }
 
-export function referencedAssets(p: Project): string[] {
+/** Asset ids used by the project and by any saved versions (so restoring one never loses a heightmap or model). */
+export function referencedAssets(p: Project, snapshots: Snapshot[] = []): string[] {
   const ids = new Set<string>();
-  if (p.terrain.heightmap?.asset) ids.add(p.terrain.heightmap.asset);
-  if (p.terrain.editsAsset) ids.add(p.terrain.editsAsset);
-  for (const m of p.models.library) ids.add(m.asset);
+  const add = (q: Pick<Project, 'terrain' | 'models'>) => {
+    if (q.terrain?.heightmap?.asset) ids.add(q.terrain.heightmap.asset);
+    if (q.terrain?.editsAsset) ids.add(q.terrain.editsAsset);
+    for (const m of q.models?.library ?? []) ids.add(m.asset);
+  };
+  add(p);
+  for (const s of snapshots) { try { add(JSON.parse(s.project)); } catch { /* unreadable snapshot: nothing to keep */ } }
   return [...ids];
 }
 
-/** Fill in any settings added since the file was saved. */
+/**
+ * Upgrade a saved project: run the step for each schema version it is behind, then fill in any
+ * settings added since it was saved from the defaults.
+ */
 export function migrate(raw: any): Project {
+  raw = raw && typeof raw === 'object' ? raw : {};
+  const from = typeof raw.version === 'number' ? raw.version : 1;
+  // v1 → v2: version becomes a plain number; new fields (scenery areas, preview settings) come from
+  // the defaults below. Add later steps as `if (from < 3) { ... }`.
   const d = defaultProject(raw?.scale ?? 'N');
   const merge = (a: any, b: any): any => {
     if (b === undefined) return a;
@@ -73,7 +103,10 @@ export function migrate(raw: any): Project {
     }
     return b;
   };
-  return merge(d, raw) as Project;
+  const out = merge(d, raw) as Project;
+  if (from > SCHEMA_VERSION) console.warn(`Project schema v${from} is newer than this app (v${SCHEMA_VERSION}); some settings may be ignored.`);
+  out.version = Math.max(from, SCHEMA_VERSION);
+  return out;
 }
 
 // ---------- autosave (IndexedDB) ----------
@@ -100,14 +133,15 @@ function req<T>(r: IDBRequest<T>): Promise<T> {
   return new Promise((res, rej) => { r.onsuccess = () => res(r.result); r.onerror = () => rej(r.error); });
 }
 
-export async function autosave(p: Project, assets: Assets): Promise<void> {
+export async function autosave(p: Project, assets: Assets, snapshots: Snapshot[] = []): Promise<void> {
   try {
     const db = await openDB();
-    const ids = referencedAssets(p).filter((id) => assets.has(id));
+    const ids = referencedAssets(p, snapshots).filter((id) => assets.has(id));
     await new Promise<void>((res, rej) => {
       const tx = db.transaction(KV, 'readwrite');
       const st = tx.objectStore(KV);
       st.put(JSON.stringify(p), 'project');
+      st.put(JSON.stringify(snapshots), 'snapshots');
       for (const id of ids) {
         const a = assets.get(id)!;
         if (written.get(id) !== a) { st.put(a, `asset:${id}`); written.set(id, a); }
@@ -123,7 +157,7 @@ export async function autosave(p: Project, assets: Assets): Promise<void> {
   }
 }
 
-export async function loadAutosave(): Promise<{ project: Project; assets: Assets } | null> {
+export async function loadAutosave(): Promise<{ project: Project; assets: Assets; snapshots: Snapshot[] } | null> {
   try {
     const db = await openDB();
     const tx = db.transaction([KV, LEGACY], 'readonly');
@@ -135,8 +169,9 @@ export async function loadAutosave(): Promise<{ project: Project; assets: Assets
         const a = await req(tx.objectStore(KV).get(`asset:${id}`)) as Uint8Array | undefined;
         if (a) { assets.set(id, a); written.set(id, a); }
       }
+      const snaps = await req(tx.objectStore(KV).get('snapshots')) as string | undefined;
       db.close();
-      return { project: migrate(JSON.parse(json)), assets };
+      return { project: migrate(JSON.parse(json)), assets, snapshots: snaps ? JSON.parse(snaps) : [] };
     }
     const legacy = await req(tx.objectStore(LEGACY).get('current')) as Uint8Array | undefined;
     db.close();

@@ -9,6 +9,8 @@ import { loadAutosave } from './project/store';
 import { themePicker } from './ui/theme';
 import { SidebarLayout } from './ui/layout';
 import { icon } from './ui/icons';
+import { openChangelog } from './ui/changelog';
+import { APP_VERSION } from './version';
 
 const app = new App();
 (window as any).app = app; // handy for debugging in the console
@@ -110,6 +112,7 @@ tourBtn.onclick = () => panels.startTour();
 
 // top bar
 document.querySelector('.brand-mark')!.append(icon('loco', 20));
+document.querySelector('.brand-name')!.append(el('button', { class: 'version-chip', type: 'button', title: "What's new", onclick: () => openChangelog() }, `v${APP_VERSION}`));
 const iconBtn = (ic: 'undo' | 'redo', label: string, key: string, fn: () => void) =>
   el('button', { class: 'icon-only', onclick: fn, title: `${label} (${key})`, 'aria-label': label }, icon(ic, 18));
 document.getElementById('project-actions')!.append(
@@ -139,7 +142,7 @@ window.addEventListener('keydown', (e) => {
   app.setStatus('Loading geometry engine…');
   try { app.wasm = await getManifold(); } catch (e) { app.setStatus(`Geometry engine failed to load: ${(e as Error).message}`); }
   const saved = await loadAutosave();
-  if (saved) { app.replaceProject(saved.project, saved.assets); app.setStatus('Restored your autosaved project'); }
+  if (saved) { app.replaceProject(saved.project, saved.assets, saved.snapshots); app.setStatus('Restored your autosaved project'); }
   else { app.changed(['board', 'project']); app.setStatus('Ready'); }
   panels.render();
 })();

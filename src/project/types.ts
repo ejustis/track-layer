@@ -88,7 +88,8 @@ export interface LibraryModel { id: string; name: string; asset: string; tris: n
 export interface SavedMeasure { id: string; a: Vec3; b: Vec3; label?: string; inMap: boolean }
 
 export interface Project {
-  version: 1;
+  /** Schema version (see SCHEMA_VERSION and migrate() in store.ts). */
+  version: number;
   name: string;
   scale: Scale;
   inventory: Inventory;

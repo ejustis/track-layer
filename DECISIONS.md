@@ -151,3 +151,12 @@ Measured on the default 1000 × 650 mm N board (oval, tunnel object, terrain max
 | U.3 | **Panels are grouped into cards automatically**: each `h3` in a tab starts a card. | Easier to scan, without changing every tab function. |
 | U.4 | **Guided setup kept in the project (`guide: { tab, seen, auto }`).** A new project starts on Project; tabs show step numbers (a tick once visited), and a footer's Back / Next moves through Project → Export. Each tab's 3-step guide opens on its first visit, and the Tour button replays it. Guide progress is left out of undo. Older projects without `guide` keep working, with automatic guides off. | Each new project walks through the stages again, a reopened one resumes where it left off, and people already using the app aren't interrupted. |
 | U.5 | **The tour's spotlight is a fixed element at body level** whose large box-shadow dims the page, repositioned every frame while open. | The sidebar has `overflow: hidden`, which would clip a shadow on the target itself, and the target moves while the sidebar animates or resizes. |
+
+## Versions and changelog
+
+| # | Decision | Why |
+|---|---|---|
+| V.1 | **App version comes from `package.json`**, injected by Vite as `__APP_VERSION__` (`src/version.ts`). It is shown in the header; clicking it opens `CHANGELOG.md` (Keep a Changelog style), bundled with `?raw` and rendered by a small heading/bullet renderer. | One source of truth for the version, and no markdown dependency. |
+| V.2 | **Project files carry a schema version (now 2).** `migrate()` runs ordered steps for older versions, then fills new settings from the defaults. A file from a newer app still opens, with a console warning. | Lets later changes rename or reshape settings safely, not only add them. |
+| V.3 | **Saved versions (snapshots) live outside `Project`**, in `App.snapshots`. They are written as `snapshots/index.json` + `snapshots/<id>.json` in the `.landscape` zip and under a `snapshots` key in autosave. Assets used by any snapshot are kept. | Undo stores the whole project as JSON up to 100 times; snapshots inside it would be copied into every undo step. |
+| V.4 | **Restoring a version is one undoable edit**, and the current work is first saved as an automatic "Before restoring …" version. Guide progress is never part of a version. | Restoring can't lose work two different ways. |
