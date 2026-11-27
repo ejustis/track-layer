@@ -1,6 +1,6 @@
 import type { App } from './state';
 import { Vec2, Pose, dist, uid, normAngle, distToSegment } from '../core';
-import { worldPieces, connectivity, placeAt, WorldPiece, PlacedPiece, checkLayout } from '../track/layout';
+import { worldPieces, connectivity, placeAt, WorldPiece, PlacedPiece, checkLayout, inventoryReport } from '../track/layout';
 import { sampleSeg, pieceGeom, snapTransform, applyPose } from '../track/geometry';
 import { gridRange, BrushKind, sample, HeightGrid } from '../terrain/heightgrid';
 import { time } from '../perf';
@@ -176,7 +176,13 @@ export class Editor2D {
     if (e.button === 1 || e.button === 2 || (e.button === 0 && e.altKey)) { this.drag = { mode: 'pan', start: s, last: s }; return; }
     if (this.tool === 'place' && this.armed) {
       const g = this.ghost();
-      if (g) { this.app.edit(['layout'], (pr) => pr.layout.pieces.push({ ...g.pp, pinned: true })); this.app.setStatus(g.snapped ? 'Placed and joined' : 'Placed (not joined)'); }
+      if (g) {
+        this.app.edit(['layout'], (pr) => pr.layout.pieces.push({ ...g.pp, pinned: true }));
+        const msg = g.snapped ? 'Placed and joined' : 'Placed (not joined)';
+        const row = inventoryReport(this.app.cat, this.app.project.layout, this.app.project.inventory).rows.find((r) => r.piece === g.pp.piece);
+        const short = row && row.short > 0 ? (row.owned ? ` — you own only ${row.owned} ${g.pp.piece}` : ` — ${g.pp.piece} isn't in your inventory`) : '';
+        this.app.setStatus(msg + short);
+      }
       return;
     }
     if (this.tool === 'tunnel') { this.placeTunnel(p); return; }

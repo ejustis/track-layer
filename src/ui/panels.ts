@@ -277,6 +277,26 @@ export class Panels {
   }
 
   // ---------------- Track ----------------
+  /** Piece buttons, with the parts you own first. Unowned parts are easy to pick by mistake (e.g. R216 next to R249). */
+  private palette(): Nodes {
+    const cat = this.app.cat, inv = this.app.project.inventory;
+    const button = (pn: string, owned: boolean) => {
+      const part = cat.parts[pn], piece = part.contents[0].piece;
+      const cls = [this.ed.armed === piece ? 'active' : '', owned ? '' : 'unowned'].filter(Boolean).join(' ');
+      return el('button', { class: cls, onclick: () => { this.ed.arm(piece); this.render(); }, title: part.name },
+        `${pn} ${piece}`, el('small', {}, `${part.name}${part.verified ? '' : ' · unverified'}${owned ? '' : ' · not owned'}`));
+    };
+    const all = Object.keys(cat.parts);
+    const owned = all.filter((pn) => (inv[pn] ?? 0) > 0), other = all.filter((pn) => !((inv[pn] ?? 0) > 0));
+    return [
+      owned.length ? el('div', { class: 'palette-label' }, 'In your inventory') : null,
+      owned.length ? el('div', { class: 'palette' }, ...owned.map((pn) => button(pn, true))) : null,
+      el('details', { class: 'palette-other', open: owned.length === 0 },
+        el('summary', {}, `Other parts (${other.length})`),
+        el('div', { class: 'palette' }, ...other.map((pn) => button(pn, false)))),
+    ];
+  }
+
   private trackTab(): Nodes {
     const app = this.app, cat = app.cat, p = app.project;
     const chk = checkLayout(cat, p.layout, p.inventory, app.board.rings, p.board.trackMargin);
@@ -298,11 +318,7 @@ export class Panels {
         btn('Undo', () => app.undo(), '', 'Ctrl+Z'), btn('Redo', () => app.redo(), '', 'Ctrl+Y'),
       ),
       h3('Place a piece'),
-      el('div', { class: 'palette' }, ...Object.entries(cat.parts).map(([pn, part]) => {
-        const piece = part.contents[0].piece;
-        return el('button', { class: this.ed.armed === piece ? 'active' : '', onclick: () => { this.ed.arm(piece); this.render(); }, title: part.name },
-          `${pn} ${piece}`, el('small', {}, `${part.name}${part.verified ? '' : ' · unverified'}`));
-      })),
+      ...this.palette(),
       hint('Click near an open end (orange arrow) to join it. R cycles which end joins, F flips a curve or swaps a turnout\'s hand.'),
     ];
     // selection
