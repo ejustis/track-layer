@@ -7,6 +7,7 @@ import type { Printer } from '../pipeline/tiling';
 import type { ParametricBoardSpec, Board } from '../board/board';
 import type { Vec3 } from '../core';
 import type { Area } from '../scenery/areas';
+import type { PreviewSettings } from '../sim/train';
 
 export type JointStyle = 'none' | 'pins' | 'puzzle' | 'magnets';
 export type FixingStyle = 'glue' | 'screws' | 'pins';
@@ -109,6 +110,8 @@ export interface Project {
   models: { library: LibraryModel[]; placed: PlacedModel[] };
   measurements: SavedMeasure[];
   exportFormat: '3mf' | 'stl';
+  /** Preview tab: the train and how the turnouts are set. */
+  preview: PreviewSettings;
   /** Guided setup: the tab the user was on and the tabs whose guide has been shown. */
   guide?: GuideState;
 }

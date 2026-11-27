@@ -3,6 +3,7 @@ import type { Scale } from '../catalog/catalog';
 import { getCatalog } from '../catalog/catalog';
 import { defaultFit } from '../terrain/fit';
 import { defaultNoise } from '../terrain/noise';
+import { defaultPreview } from '../sim/train';
 
 /**
  * Starting values. These are educated guesses for a 0.4 mm nozzle; the plan says the real
@@ -49,6 +50,7 @@ export function defaultProject(scale: Scale = 'N'): Project {
     models: { library: [], placed: [] },
     measurements: [],
     exportFormat: '3mf',
+    preview: defaultPreview(cat.ratio),
     guide: { tab: 'project', seen: [], auto: true },
   };
 }

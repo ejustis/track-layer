@@ -263,3 +263,5 @@ dialog.modal::backdrop { background: rgba(20,16,10,0.45); }
 .coverage-bar { display: flex; height: 10px; border-radius: 5px; overflow: hidden; background: var(--line); margin: 4px 0; }
 .coverage-bar > span { display: block; height: 100%; }
 textarea.notes { width: 100%; min-height: 48px; resize: vertical; font: inherit; }
+.turnout-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; cursor: default; }
+.turnout-row .seg button { height: 28px; padding: 0 10px; font-size: 12px; }

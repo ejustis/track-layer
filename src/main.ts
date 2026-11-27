@@ -11,6 +11,8 @@ import { SidebarLayout } from './ui/layout';
 import { icon } from './ui/icons';
 import { openChangelog } from './ui/changelog';
 import { APP_VERSION } from './version';
+import { TrainSim } from './sim/sim';
+import { routeText } from './ui/preview-panel';
 
 const app = new App();
 (window as any).app = app; // handy for debugging in the console
@@ -20,6 +22,8 @@ const v3host = document.getElementById('view3d')!;
 const editor = new Editor2D(app, v2host);
 const view3d = new View3D(app, v3host);
 (window as any).view3d = view3d;
+const sim = new TrainSim(app);
+view3d.sim = sim;
 
 // readouts
 const read2 = el('div', { class: 'readout' }, 'Move over the board');
@@ -103,6 +107,20 @@ app.on((k) => { if (k.has('build') && app.build && mode === '2d' && !app.buildSt
 
 // panels
 const panels = new Panels(app, editor, view3d, document.getElementById('tabs')!, document.getElementById('panel')!);
+sim.onChange = () => { if (panels.tab === 'preview') panels.render(); };
+sim.onMove = () => {
+  const s = document.querySelector<HTMLElement>('#panel [role=status]');
+  if (!s || panels.tab !== 'preview') return;
+  const r = routeText(app, sim);
+  s.textContent = r.text; s.className = r.level;
+};
+panels.onTabShown = (t) => {
+  const on = t === 'preview';
+  if (on) setMode('3d');
+  view3d.setPreview(on);
+};
+view3d.setPreview(panels.tab === 'preview');
+if (panels.tab === 'preview') setMode('3d');
 
 // sidebar: drag to resize, [ to collapse to an icon rail; picking a tab on the rail opens it
 const layout = new SidebarLayout();

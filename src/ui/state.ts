@@ -17,7 +17,7 @@ import { uid } from '../core';
 import { time, timeAsync } from '../perf';
 
 /** 'terrain-edit' = a brush stroke: the cached base terrain stays, only the edited cells change. */
-export type ChangeKind = 'layout' | 'board' | 'terrain' | 'terrain-edit' | 'models' | 'settings' | 'build' | 'selection' | 'preview' | 'project' | 'measure' | 'snapshots' | 'areas';
+export type ChangeKind = 'layout' | 'board' | 'terrain' | 'terrain-edit' | 'models' | 'settings' | 'build' | 'selection' | 'preview' | 'project' | 'measure' | 'snapshots' | 'areas' | 'sim';
 
 export type Selection =
   | { kind: 'piece'; id: string }
@@ -205,17 +205,19 @@ export class App {
   undo() {
     const s = this.undoStack.pop(); if (!s) return;
     this.redoStack.push(JSON.stringify(this.project));
-    const guide = this.project.guide;
+    const guide = this.project.guide, preview = this.project.preview;
     this.project = JSON.parse(s);
-    this.project.guide = guide; // guide progress isn't part of undo history
+    this.project.guide = guide; // guide progress and preview settings aren't part of undo history
+    this.project.preview = preview;
     this.changed(['layout', 'models', 'board', 'terrain', 'settings', 'project', 'areas']);
   }
   redo() {
     const s = this.redoStack.pop(); if (!s) return;
     this.undoStack.push(JSON.stringify(this.project));
-    const guide = this.project.guide;
+    const guide = this.project.guide, preview = this.project.preview;
     this.project = JSON.parse(s);
     this.project.guide = guide;
+    this.project.preview = preview;
     this.changed(['layout', 'models', 'board', 'terrain', 'settings', 'project', 'areas']);
   }
 

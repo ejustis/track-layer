@@ -27,13 +27,14 @@ import { migrate } from '../project/store';
 import { openChangelog } from './changelog';
 import { APP_VERSION } from '../version';
 import { sceneryTab } from './scenery-panel';
+import { previewTab } from './preview-panel';
 import type { FitMode } from '../terrain/heightgrid';
 
 type Nodes = (Node | null)[];
 
-export type TabId = 'project' | 'board' | 'terrain' | 'track' | 'scenery' | 'fit' | 'models' | 'print' | 'export';
+export type TabId = 'project' | 'board' | 'terrain' | 'track' | 'scenery' | 'fit' | 'models' | 'preview' | 'print' | 'export';
 
-const TABS: [TabId, string][] = [['project', 'Project'], ['board', 'Board'], ['terrain', 'Terrain'], ['track', 'Track'], ['scenery', 'Scenery'], ['fit', 'Fit'], ['models', 'Models'], ['print', 'Print'], ['export', 'Export']];
+const TABS: [TabId, string][] = [['project', 'Project'], ['board', 'Board'], ['terrain', 'Terrain'], ['track', 'Track'], ['scenery', 'Scenery'], ['fit', 'Fit'], ['models', 'Models'], ['preview', 'Preview'], ['print', 'Print'], ['export', 'Export']];
 
 export class Panels {
   tab: TabId = 'project';
@@ -50,6 +51,8 @@ export class Panels {
 
   /** Called when a tab is picked or a guide starts (main uses it to expand a collapsed sidebar). */
   onTabPicked: () => void = () => {};
+  /** Called whenever the shown tab changes (main switches to 3D for the Preview tab). */
+  onTabShown: (t: TabId) => void = () => {};
 
   constructor(private app: App, private ed: Editor2D, public v3: View3D, private tabsEl: HTMLElement, private panelEl: HTMLElement) {
     this.renderTabs();
@@ -57,7 +60,7 @@ export class Panels {
       const relevant: Record<TabId, string[]> = {
         project: ['project', 'snapshots'], board: ['board', 'project'], terrain: ['terrain', 'project'],
         track: ['layout', 'selection', 'project', 'settings'], scenery: ['areas', 'selection', 'project', 'layout', 'board'], fit: ['settings', 'preview', 'build', 'project', 'selection'],
-        models: ['models', 'selection', 'project'], print: ['build', 'settings', 'project', 'selection'], export: ['build', 'project'],
+        models: ['models', 'selection', 'project'], preview: ['sim', 'layout', 'project', 'selection', 'preview', 'settings'], print: ['build', 'settings', 'project', 'selection'], export: ['build', 'project'],
       };
       if (this.app.projectSerial !== this.serial) { this.resume(); return; }
       if (relevant[this.tab].some((r) => k.has(r as any))) this.render();
@@ -75,6 +78,7 @@ export class Panels {
     if (g.tab !== t || first) { g.tab = t; this.app.guideChanged(); }
     this.renderTabs(); this.render();
     this.panelEl.scrollTop = 0;
+    if (prevTab !== t || first) this.onTabShown(t);
     if (first && g.auto) this.startTour(); else if (prevTab !== t) this.tour.close();
   }
 
@@ -130,7 +134,7 @@ export class Panels {
 
   render() {
     const scroll = this.panelEl.scrollTop;
-    const fn = { project: this.projectTab, board: this.boardTab, terrain: this.terrainTab, track: this.trackTab, scenery: this.sceneryTab, fit: this.fitTab, models: this.modelsTab, print: this.printTab, export: this.exportTab }[this.tab];
+    const fn = { project: this.projectTab, board: this.boardTab, terrain: this.terrainTab, track: this.trackTab, scenery: this.sceneryTab, fit: this.fitTab, models: this.modelsTab, preview: this.previewTab, print: this.printTab, export: this.exportTab }[this.tab];
     this.panelEl.replaceChildren(...cards(fn.call(this).filter(Boolean) as Node[]));
     this.panelEl.scrollTop = scroll;
   }
@@ -411,6 +415,13 @@ export class Panels {
       app: this.app, ed: this.ed, render: () => this.render(),
       placeBox: (name, size, pos, rot) => { this.addModel({ shape: 'box', name, size, pos, rot }); this.show('models'); },
     });
+  }
+
+  // ---------------- Preview ----------------
+  private previewTab(): Nodes {
+    const sim = this.v3.sim;
+    if (!sim) return [el('div', { class: 'muted' }, 'Preview is not available.')];
+    return previewTab({ app: this.app, sim, render: () => this.render() });
   }
 
   // ---------------- Fit ----------------

@@ -14,6 +14,9 @@ import type { Part } from '../pipeline/build';
 import { sample, HeightGrid } from '../terrain/heightgrid';
 import { AREA_KINDS, AreaKind, corridor as roadCorridor, offsetPolyline, centroid } from '../scenery/areas';
 import type { Vec2 } from '../core';
+import type { TrainSim } from '../sim/sim';
+import type { VehiclePose } from '../sim/train';
+import { segPoseAt, segLength } from '../track/geometry';
 
 export type Tool3D = 'orbit' | 'distance' | 'angle' | 'bbox' | 'gap';
 
@@ -40,7 +43,7 @@ export class View3D {
   section: { on: boolean; axis: 'x' | 'y'; at: number } = { on: false, axis: 'x', at: 0 };
   scaleUnits = false;
   onReadout: (s: string) => void = () => {};
-  private groups = { terrain: new THREE.Group(), track: new THREE.Group(), models: new THREE.Group(), parts: new THREE.Group(), overlay: new THREE.Group(), board: new THREE.Group(), areas: new THREE.Group() };
+  private groups = { terrain: new THREE.Group(), track: new THREE.Group(), models: new THREE.Group(), parts: new THREE.Group(), overlay: new THREE.Group(), board: new THREE.Group(), areas: new THREE.Group(), routes: new THREE.Group(), train: new THREE.Group() };
   private plane = new THREE.Plane(new THREE.Vector3(-1, 0, 0), 0);
   private ray = new THREE.Raycaster();
   private picks: { p: THREE.Vector3; normal?: THREE.Vector3; obj?: THREE.Object3D }[] = [];
@@ -49,6 +52,16 @@ export class View3D {
   private dirty = true;
   private visible = false;
   lastMeasure: { a: Vec3; b: Vec3 } | null = null;
+  /** Preview tab: the train simulation, and whether the tab is open. */
+  sim: TrainSim | null = null;
+  previewMode = false;
+  /** Vehicles that don't fit the tunnel bore where they are (set by the clearance check). */
+  vehicleTight: (v: VehiclePose) => boolean = () => false;
+  private trainKey = '';
+  private aheadShown: unknown = null;
+  private lastFrame = performance.now();
+  private downAt: [number, number] = [0, 0];
+  private chaseTarget = new THREE.Vector3();
 
   constructor(private app: App, private host: HTMLElement) {
     this.renderer.setPixelRatio(window.devicePixelRatio);
@@ -67,11 +80,13 @@ export class View3D {
     for (const g of Object.values(this.groups)) this.scene.add(g);
     new ResizeObserver(() => this.resize()).observe(host);
     this.renderer.domElement.addEventListener('pointermove', (e) => this.onHover(e));
+    this.renderer.domElement.addEventListener('pointerdown', (e) => { this.downAt = [e.clientX, e.clientY]; });
     this.renderer.domElement.addEventListener('click', (e) => this.onClick(e));
     app.on((k) => {
       if (k.has('terrain') || k.has('terrain-edit') || k.has('board') || k.has('preview') || k.has('project')) this.rebuildTerrain();
       if (k.has('layout') || k.has('project') || k.has('settings')) this.rebuildTrack();
       if (k.has('models') || k.has('project')) this.rebuildModels();
+      if (this.previewMode && (k.has('sim') || k.has('layout') || k.has('project') || k.has('settings'))) { this.applyXray(); this.rebuildRoutes(); this.rebuildTrain(); }
       if (k.has('areas') || k.has('project') || k.has('preview') || k.has('terrain') || k.has('terrain-edit') || k.has('board')) this.rebuildAreas();
       if (k.has('build') || k.has('project')) this.rebuildParts();
       if (k.has('measure') || k.has('project')) this.rebuildOverlay();
@@ -79,7 +94,10 @@ export class View3D {
     });
     const loop = () => {
       requestAnimationFrame(loop);
+      const now = performance.now(), dt = (now - this.lastFrame) / 1000;
+      this.lastFrame = now;
       if (!this.visible) return;
+      if (this.previewMode && this.sim) this.animateTrain(dt);
       this.controls.update();
       this.renderer.render(this.scene, this.camera);
       this.updateLabels();
@@ -318,6 +336,140 @@ export class View3D {
     });
   }
 
+  // ---------- Preview tab: train, turnout routes ----------
+
+  /** Enter or leave the Preview tab: shows the train and turnout markers, and pauses the train when leaving. */
+  setPreview(on: boolean) {
+    this.previewMode = on;
+    if (!on && this.sim) this.sim.setPlaying(false);
+    this.groups.train.visible = on; this.groups.routes.visible = on;
+    this.applyXray();
+    if (on) { this.rebuildRoutes(); this.rebuildTrain(); }
+  }
+
+  /** See-through terrain so the train shows in tunnels. */
+  applyXray() {
+    const x = this.previewMode && !!this.app.project.preview?.xray;
+    for (const m of [MAT.terrain, MAT.tile]) { m.transparent = x; m.opacity = x ? 0.35 : 1; m.depthWrite = !x; m.needsUpdate = true; }
+  }
+
+  /** Thin ribbon along a polyline, a little above the rails. */
+  private ribbon(pts: Vec2[], width: number, z: number, mat: THREE.Material): THREE.Mesh {
+    const pos: number[] = [], idx: number[] = [];
+    pts.forEach((p, i) => {
+      const q = pts[Math.min(pts.length - 1, i + 1)], o = pts[Math.max(0, i - 1)];
+      const dx = q[0] - o[0], dy = q[1] - o[1], L = Math.hypot(dx, dy) || 1, nx = -dy / L * width / 2, ny = dx / L * width / 2;
+      pos.push(p[0] + nx, p[1] + ny, z, p[0] - nx, p[1] - ny, z);
+      if (i) { const b = (i - 1) * 2; idx.push(b, b + 1, b + 3, b, b + 3, b + 2); }
+    });
+    const geo = new THREE.BufferGeometry(); geo.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3)); geo.setIndex(idx); geo.computeVertexNormals();
+    return new THREE.Mesh(geo, mat);
+  }
+
+  /** Turnout markers and route colours, plus the route ahead of the train. */
+  rebuildRoutes() {
+    const g = this.groups.routes;
+    for (const c of [...g.children]) { g.remove(c); const m = c as THREE.Mesh; m.geometry?.dispose(); (m.material as THREE.Material)?.dispose?.(); }
+    const sim = this.sim, net = sim?.ensure();
+    if (!this.previewMode || !sim || !net) return;
+    const cat = this.app.cat, lv = levelsFor(cat, this.app.project.fit), k = 160 / cat.ratio;
+    const routes = sim.settings.routes;
+    const css = getComputedStyle(document.documentElement);
+    const accent = new THREE.Color(css.getPropertyValue('--accent').trim() || '#2463eb');
+    const on = new THREE.MeshBasicMaterial({ color: accent, depthTest: false, transparent: true, opacity: 0.9 });
+    const off = new THREE.MeshBasicMaterial({ color: 0x8a8f98, depthTest: false, transparent: true, opacity: 0.55 });
+    const ahead = sim.ahead();
+    net.turnouts.forEach((pi, n) => {
+      const wp = net.wps[pi], id = wp.placed.id, r = routes[id] ?? 0;
+      wp.paths.forEach((seg, k2) => {
+        const L = segLength(seg), pts: Vec2[] = [];
+        for (let s = 0; s <= L; s += 4) { const p = segPoseAt(seg, s); pts.push([p.x, p.y]); }
+        const m = this.ribbon(pts, 3 * k, lv.railTop + 0.8, k2 === r ? on : off); m.renderOrder = 6; g.add(m);
+      });
+      const motor = wp.wirePoints.find((w) => w.kind === 'motor')?.p ?? [wp.ends[0].x, wp.ends[0].y];
+      const against = ahead?.outcome === 'against' && ahead.turnout === pi;
+      const marker = new THREE.Mesh(new THREE.CylinderGeometry(5 * k, 5 * k, 8 * k, 20), new THREE.MeshStandardMaterial({ color: against ? 0xd62828 : r ? 0xe9a23b : 0x3d9a50, roughness: 0.5 }));
+      marker.rotation.x = Math.PI / 2; marker.position.set(motor[0], motor[1], lv.railTop + 4 * k);
+      marker.userData = { kind: 'turnout', id, name: `Turnout ${n + 1}` };
+      g.add(marker);
+    });
+    if (ahead && ahead.points.length > 1) {
+      const col = ahead.outcome === 'loop' || ahead.outcome === 'far' ? accent : new THREE.Color(0xd62828);
+      const m = this.ribbon(ahead.points, 6 * k, lv.railTop + 0.6, new THREE.MeshBasicMaterial({ color: col, transparent: true, opacity: 0.45, depthTest: false }));
+      m.renderOrder = 5; g.add(m);
+      if (ahead.outcome !== 'loop' && ahead.outcome !== 'far') {
+        const end = ahead.points[ahead.points.length - 1];
+        const stop = new THREE.Mesh(new THREE.SphereGeometry(6 * k, 16, 12), new THREE.MeshBasicMaterial({ color: 0xd62828 }));
+        stop.position.set(end[0], end[1], lv.railTop + 6 * k); g.add(stop);
+      }
+    }
+    this.aheadShown = ahead;
+    g.visible = this.previewMode;
+  }
+
+  /** Vehicle meshes (rebuilt only when the train's make-up changes). */
+  rebuildTrain() {
+    const g = this.groups.train, sim = this.sim;
+    if (!sim || !this.previewMode) { g.visible = false; return; }
+    const t = sim.settings.train, key = JSON.stringify(t);
+    if (key !== this.trainKey) {
+      for (const c of [...g.children]) { g.remove(c); c.traverse((o) => { (o as THREE.Mesh).geometry?.dispose(); }); }
+      const k = 160 / this.app.cat.ratio, floor = 3 * k;
+      const mk = (len: number, loco: boolean) => {
+        const grp = new THREE.Group();
+        const h = Math.max(4, t.height - floor);
+        const body = new THREE.Mesh(new THREE.BoxGeometry(len - 1, t.width, h), new THREE.MeshStandardMaterial({ color: loco ? 0xc8452c : 0x2f6fb0, roughness: 0.55 }));
+        body.position.z = floor + h / 2; body.userData = { part: 'body' };
+        const roof = new THREE.Mesh(new THREE.BoxGeometry(len - 6 * k, t.width * 0.7, 1.5 * k), new THREE.MeshStandardMaterial({ color: 0x3a3d44, roughness: 0.7 }));
+        roof.position.z = floor + h + 0.7 * k;
+        const under = new THREE.Mesh(new THREE.BoxGeometry(len - 8 * k, t.width * 0.6, floor), new THREE.MeshStandardMaterial({ color: 0x222222 }));
+        under.position.z = floor / 2;
+        grp.add(body, roof, under);
+        if (loco) {
+          const glass = new THREE.Mesh(new THREE.BoxGeometry(2 * k, t.width * 0.8, h * 0.3), new THREE.MeshStandardMaterial({ color: 0x1b2836, roughness: 0.2 }));
+          glass.position.set(len / 2 - 1.5 * k, 0, floor + h * 0.7); grp.add(glass);
+        }
+        return grp;
+      };
+      sim.poses().forEach((p) => g.add(mk(p.vehicle.length, p.vehicle.loco)));
+      this.trainKey = key;
+    }
+    this.placeTrain();
+    g.visible = true;
+  }
+
+  /** Move the vehicle meshes to the train's current position; tint any that don't fit the bore. */
+  private placeTrain() {
+    const sim = this.sim; if (!sim) return;
+    const lv = levelsFor(this.app.cat, this.app.project.fit);
+    const poses = sim.poses();
+    this.groups.train.children.forEach((grp, i) => {
+      const p = poses[i]; if (!p) { grp.visible = false; return; }
+      grp.visible = true;
+      grp.position.set(p.x, p.y, lv.railTop);
+      grp.rotation.set(0, 0, (p.h * Math.PI) / 180);
+      const body = grp.children.find((c) => c.userData.part === 'body') as THREE.Mesh | undefined;
+      if (body) (body.material as THREE.MeshStandardMaterial).emissive.setHex(this.vehicleTight(p) ? 0xaa0000 : 0x000000);
+    });
+  }
+
+  private animateTrain(dt: number) {
+    const sim = this.sim!;
+    if (sim.tick(dt)) this.placeTrain();
+    if (sim.ahead() !== this.aheadShown) this.rebuildRoutes();
+    if (sim.settings.chase) {
+      const p = sim.poses()[0];
+      if (p) {
+        const k = 160 / this.app.cat.ratio, lv = levelsFor(this.app.cat, this.app.project.fit);
+        const hx = Math.cos((p.h * Math.PI) / 180), hy = Math.sin((p.h * Math.PI) / 180);
+        this.chaseTarget.set(p.x + hx * 60 * k, p.y + hy * 60 * k, lv.railTop + 10 * k);
+        const want = new THREE.Vector3(p.x - hx * 220 * k, p.y - hy * 220 * k, lv.railTop + 110 * k);
+        this.camera.position.lerp(want, Math.min(1, dt * 3));
+        this.controls.target.lerp(this.chaseTarget, Math.min(1, dt * 4));
+      }
+    }
+  }
+
   private meshFromTri(tm: TriMesh, mat: THREE.Material): THREE.Mesh {
     const geo = new THREE.BufferGeometry();
     geo.setAttribute('position', new THREE.BufferAttribute(tm.positions, 3));
@@ -492,6 +644,13 @@ export class View3D {
   }
 
   private onClick(e: MouseEvent) {
+    if (Math.hypot(e.clientX - this.downAt[0], e.clientY - this.downAt[1]) > 5) return; // that was an orbit drag
+    if (this.previewMode && this.sim && this.groups.routes.visible) {
+      const r = this.renderer.domElement.getBoundingClientRect();
+      this.ray.setFromCamera(new THREE.Vector2(((e.clientX - r.left) / r.width) * 2 - 1, -((e.clientY - r.top) / r.height) * 2 + 1), this.camera);
+      const hit = this.ray.intersectObjects(this.groups.routes.children.filter((c) => c.userData.kind === 'turnout'), false)[0];
+      if (hit) { this.sim.toggleTurnout(hit.object.userData.id); return; }
+    }
     if (this.tool === 'orbit') return;
     const h = this.raycast(e); if (!h) return;
     const n = h.face ? h.face.normal.clone().transformDirection(h.object.matrixWorld) : undefined;

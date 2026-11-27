@@ -13,6 +13,10 @@ All notable changes to Track Landscape Generator. Versions follow [Semantic Vers
   - Areas appear in 3D (roads with sidewalks, building blocks, trees), on the assembly map with a colour key, and in a scenery plan in the PDF.
   - Checks warn about buildings or water on the track, overlapping buildings and areas past the board edge; a coverage bar shows how much of the board is planned.
   - "Place a model here" turns a plot into a box model sized to fit.
+- **Preview** tab: a train (locomotive plus any number of cars, with adjustable lengths, width, height and speed) runs round the layout in 3D.
+  - Throw turnouts from the panel or by clicking their markers in 3D. The route the train will take is highlighted, and the panel says whether it loops back, ends at an open end, or runs into a turnout set against it.
+  - The train stops at open ends and at turnouts set against it; Reverse sends it back. Cars follow the track they have actually run over, so throwing a turnout under the train never makes it jump.
+  - "See through the terrain" shows the train inside tunnels, and "Follow the train" gives a chase camera.
 
 ### Changed
 - The Track tab's piece palette lists the parts in your inventory first. Other parts are grouped below and dimmed.

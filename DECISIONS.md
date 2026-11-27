@@ -169,3 +169,12 @@ Measured on the default 1000 × 650 mm N board (oval, tunnel object, terrain max
 | A.2 | **Flattening runs on the source terrain before the track fit** (`applyAreas` in `fitTerrain`). Plots take a fixed level or the median ground inside them (water 2 mm lower), roads a moving-average profile clamped to 6% grade. Edges ease out over the bank-smoothing distance with a smoothstep. | The track bed always wins where a road or plot meets it, and areas reuse the same blend users already tuned. |
 | A.3 | **A road crossing the track is a level crossing (info), not an error.** Buildings or water on the track are errors; foliage over it is a warning. | Level crossings are normal; scenery on the rails isn't. |
 | A.4 | **The 3D view drapes areas on the fitted terrain** (triangles subdivided to ≤3 cells), with translucent 20 mm blocks on building plots and seeded instanced trees (≤4000) in foliage. | Shows the plan in context without changing the printed tiles beyond the flattening. |
+
+## Preview tab and train
+
+| # | Decision | Why |
+|---|---|---|
+| P.1 | **Track network = one edge per piece path**, tied to the piece ends it joins by position, with neighbours from the existing `connectivity()` links (`src/track/network.ts`). A turnout entered at its points follows its route (0 straight, 1 diverging); entered from a branch that isn't set, it reports "set against". | Works for straights, curves, turnouts and the crossing with no per-kind special cases beyond the route choice. |
+| P.2 | **The train is a trail of edges the head has run over plus the head's distance into the last one.** Each vehicle sits on two bogie points found by walking back along the trail; the body is the line between them, so overhang on curves is real. Reverse rebuilds the trail from the tail. | Throwing a turnout under a train must not move the cars already past it. |
+| P.3 | **Turnout routes and train settings live in `Project.preview`**, saved with the project but kept out of undo (like guide progress) under a new `sim` change kind that invalidates nothing. | Throwing a turnout while watching isn't an edit to the layout. |
+| P.4 | **Defaults are N-scale typical** (120 mm loco, 4 × 105 mm cars, bogies at 70 %, 18.5 mm wide, 25 mm tall, 60 scale km/h), scaled by 160/ratio for HO. | A sensible starting point that users can match to their own stock. |
