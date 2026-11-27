@@ -17,6 +17,7 @@ All notable changes to Track Landscape Generator. Versions follow [Semantic Vers
   - Throw turnouts from the panel or by clicking their markers in 3D. The route the train will take is highlighted, and the panel says whether it loops back, ends at an open end, or runs into a turnout set against it.
   - The train stops at open ends and at turnouts set against it; Reverse sends it back. Cars follow the track they have actually run over, so throwing a turnout under the train never makes it jump.
   - "See through the terrain" shows the train inside tunnels, and "Follow the train" gives a chase camera.
+- **Tunnel clearance check** (Preview tab): works out how far each locomotive and car swings in and out on the curves inside every tunnel and compares it with the bore. Tight sections show red on the 2D plan and in 3D, cars turn red while they're in one, and a button widens the bores just enough. Thin tunnel roofs and trains too tall for the bore are reported as well.
 
 ### Changed
 - The Track tab's piece palette lists the parts in your inventory first. Other parts are grouped below and dimmed.

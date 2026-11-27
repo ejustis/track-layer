@@ -24,6 +24,8 @@ const view3d = new View3D(app, v3host);
 (window as any).view3d = view3d;
 const sim = new TrainSim(app);
 view3d.sim = sim;
+view3d.vehicleTight = (p) => sim.vehicleTight(p);
+editor.tightPoints = () => { const c = app.preview ? sim.clearance() : null; return c ? [...c.tight.loco, ...c.tight.car] : []; };
 
 // readouts
 const read2 = el('div', { class: 'readout' }, 'Move over the board');

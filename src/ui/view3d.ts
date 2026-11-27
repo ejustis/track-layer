@@ -86,7 +86,7 @@ export class View3D {
       if (k.has('terrain') || k.has('terrain-edit') || k.has('board') || k.has('preview') || k.has('project')) this.rebuildTerrain();
       if (k.has('layout') || k.has('project') || k.has('settings')) this.rebuildTrack();
       if (k.has('models') || k.has('project')) this.rebuildModels();
-      if (this.previewMode && (k.has('sim') || k.has('layout') || k.has('project') || k.has('settings'))) { this.applyXray(); this.rebuildRoutes(); this.rebuildTrain(); }
+      if (this.previewMode && (k.has('sim') || k.has('layout') || k.has('project') || k.has('settings') || k.has('preview'))) { this.applyXray(); this.rebuildRoutes(); this.rebuildTrain(); }
       if (k.has('areas') || k.has('project') || k.has('preview') || k.has('terrain') || k.has('terrain-edit') || k.has('board')) this.rebuildAreas();
       if (k.has('build') || k.has('project')) this.rebuildParts();
       if (k.has('measure') || k.has('project')) this.rebuildOverlay();
@@ -393,6 +393,20 @@ export class View3D {
       marker.userData = { kind: 'turnout', id, name: `Turnout ${n + 1}` };
       g.add(marker);
     });
+    // tunnel clearance: bore centre lines green where the train fits, red discs where it doesn't
+    const rep = sim.clearance(), fit = this.app.preview?.fit;
+    if (rep && fit) {
+      const okMat = new THREE.MeshBasicMaterial({ color: 0x2f9e44, transparent: true, opacity: 0.7, depthTest: false });
+      for (const line of fit.tunnelLines) if (line.length > 1) { const m = this.ribbon(line, 2 * k, lv.boreTop + 1, okMat); m.renderOrder = 4; g.add(m); }
+      const bad = [...rep.tight.loco, ...rep.tight.car];
+      if (bad.length) {
+        const disc = new THREE.CylinderGeometry(lv.boreHalfWidth, lv.boreHalfWidth, 1, 24); disc.rotateX(Math.PI / 2);
+        const inst = new THREE.InstancedMesh(disc, new THREE.MeshBasicMaterial({ color: 0xd62828, transparent: true, opacity: 0.35, depthTest: false }), bad.length);
+        const m4 = new THREE.Matrix4();
+        bad.forEach((p, i) => { m4.makeTranslation(p[0], p[1], lv.boreTop + 1.2); inst.setMatrixAt(i, m4); });
+        inst.renderOrder = 5; g.add(inst);
+      }
+    }
     if (ahead && ahead.points.length > 1) {
       const col = ahead.outcome === 'loop' || ahead.outcome === 'far' ? accent : new THREE.Color(0xd62828);
       const m = this.ribbon(ahead.points, 6 * k, lv.railTop + 0.6, new THREE.MeshBasicMaterial({ color: col, transparent: true, opacity: 0.45, depthTest: false }));

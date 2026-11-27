@@ -421,7 +421,7 @@ export class Panels {
   private previewTab(): Nodes {
     const sim = this.v3.sim;
     if (!sim) return [el('div', { class: 'muted' }, 'Preview is not available.')];
-    return previewTab({ app: this.app, sim, render: () => this.render() });
+    return previewTab({ app: this.app, sim, render: () => this.render(), goTo: (t) => this.show(t) });
   }
 
   // ---------------- Fit ----------------

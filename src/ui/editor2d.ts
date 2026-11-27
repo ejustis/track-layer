@@ -25,6 +25,8 @@ export class Editor2D {
   areaKind: AreaKind = 'building';
   areaLanes: 1 | 2 = 2;
   draft: Vec2[] | null = null;
+  /** Tunnel points where the preview train doesn't fit the bore (from the Preview tab's check). */
+  tightPoints: () => Vec2[] = () => [];
   private issues: { key: string; list: AreaIssue[] } | null = null;
   private cx = 0; private cy = 0; private scale = 0.5;
   private mouse: Vec2 = [0, 0];
@@ -659,6 +661,12 @@ export class Editor2D {
       for (const line of app.preview.fit.tunnelLines) { ctx.beginPath(); line.forEach((p, i) => { const s = this.toScreen(p); if (i) ctx.lineTo(s[0], s[1]); else ctx.moveTo(s[0], s[1]); }); ctx.stroke(); }
       ctx.globalAlpha = 1;
       for (const run of app.preview.fit.runs) for (const pt of run.portals) { const s = this.toScreen([pt.x, pt.y]); ctx.fillStyle = tunnelC; ctx.fillRect(s[0] - 5, s[1] - 5, 10, 10); }
+      const tight = this.tightPoints();
+      if (tight.length) {
+        ctx.fillStyle = alpha(trackBad, 0.35);
+        const r = Math.max(3 * dpr, levelsFor(cat, app.project.fit).boreHalfWidth * this.scale);
+        for (const p of tight) { const s = this.toScreen(p); ctx.beginPath(); ctx.arc(s[0], s[1], r, 0, Math.PI * 2); ctx.fill(); }
+      }
     }
     // open ends
     for (const o of chk.openEnds) {

@@ -5,7 +5,7 @@ import { defaultPreview, trainLength, PreviewSettings, TrainSettings } from '../
 
 type Nodes = (Node | null)[];
 
-export interface PreviewHost { app: App; sim: TrainSim; render: () => void; extra?: () => Nodes }
+export interface PreviewHost { app: App; sim: TrainSim; render: () => void; extra?: () => Nodes; goTo?: (tab: 'fit') => void }
 
 /** Status line for the route ahead of the train, and why it stopped if it did. */
 export function routeText(app: App, sim: TrainSim): { text: string; level: 'good' | 'warn' | 'bad' | 'muted' } {
@@ -67,6 +67,37 @@ export function previewTab(h: PreviewHost): Nodes {
         el('div', { class: 'seg' }, seg('Straight', 0), seg('Diverging', 1)));
     })), hint('Or click a turnout’s marker in the 3D view to throw it: green is straight, amber is diverging. The highlighted line shows where the train will go.'));
   }
+  out.push(...clearanceSection(h));
   if (h.extra) out.push(...h.extra());
+  return out;
+}
+
+/** Does the train fit through every tunnel? Per tunnel, with a one-click fix for the bore width. */
+function clearanceSection(h: PreviewHost): Nodes {
+  const { app, sim } = h;
+  const out: Nodes = [h3('Tunnel clearance')];
+  const rep = sim.clearance();
+  if (!app.preview) { out.push(el('div', { class: 'muted' }, app.previewState.running ? 'Waiting for the fit preview…' : 'Turn on the fit preview (Fit tab) to check the tunnels.')); return out; }
+  if (!rep || !rep.tunnels.length) { out.push(el('div', { class: 'muted' }, 'No tunnels on this layout.')); return out; }
+  const f = app.project.fit, t = sim.settings.train;
+  const r = (R: number) => (Number.isFinite(R) ? `R${R.toFixed(0)}` : 'straight');
+  out.push(el('div', { class: rep.ok ? 'good' : 'bad' }, rep.ok ? 'The train fits through every tunnel.' : 'Some tunnels need attention (shown red on the plan and in 3D).'));
+  out.push(el('ul', { class: 'clearance-list' }, ...rep.tunnels.map((x) => {
+    const lines: string[] = [];
+    lines.push(x.fits
+      ? `fits: the ${x.needBy} needs ${x.need.toFixed(1)} mm each side of the centre on ${r(x.radius)}, the bore gives ${x.bore.toFixed(1)} mm`
+      : `too tight: the ${x.needBy} needs ${x.need.toFixed(1)} mm each side of the centre on ${r(x.radius)}, but the bore gives only ${x.bore.toFixed(1)} mm`);
+    if (x.tooTall) lines.push(`the train (${t.height} mm) is taller than the bore allows (${app.cat.constants.clearance.height} mm)`);
+    if (x.thinRoof) lines.push(`roof only ${Math.max(0, x.roof).toFixed(1)} mm thick (minimum ${f.roofMin} mm)`);
+    const bad = !x.fits || x.tooTall || x.thinRoof;
+    return el('li', { class: bad ? 'bad' : '' }, el('strong', {}, `Tunnel ${x.index + 1}`), ` (${x.length.toFixed(0)} mm): `, lines.join('; '), '.');
+  })));
+  const btns: Node[] = [];
+  if (rep.fixMargin !== null) {
+    btns.push(btn(`Widen the bores (clearance margin ${f.clearanceMargin} → ${rep.fixMargin} mm)`, () => app.edit(['settings'], (q) => { q.fit.clearanceMargin = rep.fixMargin!; }), 'primary'));
+  }
+  if (rep.tunnels.some((x) => x.thinRoof)) btns.push(btn('Go to tunnel settings', () => h.goTo?.('fit')));
+  if (btns.length) out.push(el('div', { class: 'btns' }, ...btns));
+  out.push(hint('On a curve the middle of a long car swings inwards and its ends swing outwards, so it needs more room than on a straight. The bore is the clearance width plus the clearance margin on each side.'));
   return out;
 }

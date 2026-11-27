@@ -1,5 +1,7 @@
 import type { App } from '../ui/state';
 import { Network, buildNetwork, lookAhead, LookAhead, Heading } from '../track/network';
+import { checkClearance, ClearanceReport, near } from './clearance';
+import { levelsFor } from '../terrain/fit';
 import { TrainState, StopReason, placeTrain, advance, reverseTrain, vehiclePoses, VehiclePose, trainLength, mmPerSecond, defaultPreview, PreviewSettings } from './train';
 
 /** Runs the Preview tab's train: keeps the track network in step with the layout and moves the train. */
@@ -14,6 +16,7 @@ export class TrainSim {
   onMove: () => void = () => {};
   private netVersion = -1;
   private aheadCache: { key: string; value: LookAhead | null } | null = null;
+  private clearCache: { preview: unknown; key: string; value: ClearanceReport } | null = null;
 
   constructor(private app: App) {}
 
@@ -110,6 +113,25 @@ export class TrainSim {
     const key = `${this.netVersion}:${h.edge}:${h.dir}:${JSON.stringify(this.settings.routes)}`;
     if (this.aheadCache?.key !== key) this.aheadCache = { key, value: lookAhead(net, h, this.state.s, this.settings.routes) };
     return this.aheadCache.value;
+  }
+
+  /** Tunnel clearance for the current train against the latest fit preview (null until there is one). */
+  clearance(): ClearanceReport | null {
+    const app = this.app, fit = app.preview?.fit, net = this.ensure();
+    if (!fit || !net) return null;
+    const key = `${this.netVersion}:${JSON.stringify(this.settings.train)}:${JSON.stringify(app.project.fit)}`;
+    if (this.clearCache?.preview !== app.preview || this.clearCache.key !== key) {
+      const f = app.project.fit;
+      this.clearCache = { preview: app.preview, key, value: checkClearance(net, fit, app.preview!.fittedGrid, levelsFor(app.cat, f), app.cat.constants.clearance.height, f.roofMin, f.clearanceMargin, this.settings.train) };
+    }
+    return this.clearCache.value;
+  }
+
+  /** Is this vehicle in a tunnel section that's too tight for it? */
+  vehicleTight(p: VehiclePose): boolean {
+    const c = this.clearance(); if (!c) return false;
+    const pts = p.vehicle.loco ? c.tight.loco : c.tight.car;
+    return pts.length > 0 && near(pts, p.x, p.y, p.vehicle.length / 2);
   }
 
   /** Throw a turnout (by placed-piece id). Saved with the project but not an undo step. */
