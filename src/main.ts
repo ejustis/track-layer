@@ -68,6 +68,7 @@ const renderTb2 = () => tb2.replaceChildren(
     btn('Select', () => { editor.setTool('select'); renderTb2(); }, editor.tool === 'select' ? 'active' : ''),
     btn('Measure', () => { editor.setTool('measure'); renderTb2(); }, editor.tool === 'measure' ? 'active' : ''),
     btn('Add tunnel', () => { editor.setTool('tunnel'); renderTb2(); }, editor.tool === 'tunnel' ? 'active' : '', 'Click on the track to drop a tunnel'),
+    btn('Draw area', () => { editor.armArea(editor.areaKind); renderTb2(); }, editor.tool === 'area' ? 'active' : '', 'Mark out buildings, roads, foliage and more (pick the kind on the Scenery tab)'),
   ),
   seg(
     btn('Pin measurement', () => editor.pinMeasure()),

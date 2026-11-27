@@ -25,6 +25,7 @@ export function defaultProject(scale: Scale = 'N'): Project {
     terrain: { source: 'generated', flatHeight: 10, noise: { ...defaultNoise, maxHeight: ho ? 110 : 60, baseHeight: ho ? 18 : 12 } },
     layout: { pieces: [] },
     tunnels: [],
+    areas: [],
     fit: defaultFit(cat),
     printer: { bedX: 256, bedY: 256, maxZ: 250, margin: 5 },
     print: {

@@ -11,6 +11,9 @@ import { levelsFor } from '../terrain/fit';
 import { unpackMesh } from '../project/store';
 import { transformPoint } from './modelutil';
 import type { Part } from '../pipeline/build';
+import { sample, HeightGrid } from '../terrain/heightgrid';
+import { AREA_KINDS, AreaKind, corridor as roadCorridor, offsetPolyline, centroid } from '../scenery/areas';
+import type { Vec2 } from '../core';
 
 export type Tool3D = 'orbit' | 'distance' | 'angle' | 'bbox' | 'gap';
 
@@ -37,7 +40,7 @@ export class View3D {
   section: { on: boolean; axis: 'x' | 'y'; at: number } = { on: false, axis: 'x', at: 0 };
   scaleUnits = false;
   onReadout: (s: string) => void = () => {};
-  private groups = { terrain: new THREE.Group(), track: new THREE.Group(), models: new THREE.Group(), parts: new THREE.Group(), overlay: new THREE.Group(), board: new THREE.Group() };
+  private groups = { terrain: new THREE.Group(), track: new THREE.Group(), models: new THREE.Group(), parts: new THREE.Group(), overlay: new THREE.Group(), board: new THREE.Group(), areas: new THREE.Group() };
   private plane = new THREE.Plane(new THREE.Vector3(-1, 0, 0), 0);
   private ray = new THREE.Raycaster();
   private picks: { p: THREE.Vector3; normal?: THREE.Vector3; obj?: THREE.Object3D }[] = [];
@@ -69,6 +72,7 @@ export class View3D {
       if (k.has('terrain') || k.has('terrain-edit') || k.has('board') || k.has('preview') || k.has('project')) this.rebuildTerrain();
       if (k.has('layout') || k.has('project') || k.has('settings')) this.rebuildTrack();
       if (k.has('models') || k.has('project')) this.rebuildModels();
+      if (k.has('areas') || k.has('project') || k.has('preview') || k.has('terrain') || k.has('terrain-edit') || k.has('board')) this.rebuildAreas();
       if (k.has('build') || k.has('project')) this.rebuildParts();
       if (k.has('measure') || k.has('project')) this.rebuildOverlay();
       this.dirty = true;
@@ -89,13 +93,14 @@ export class View3D {
     this.scene.background = new THREE.Color(css.getPropertyValue('--canvas').trim() || '#eef1f5');
     this.measureColor = new THREE.Color(css.getPropertyValue('--measure').trim() || '#0a9396').getHex();
     this.rebuildOverlay();
+    this.rebuildAreas();
   }
   private measureColor = 0x0a9396;
 
   setVisible(v: boolean) {
     this.visible = v;
     if (v && this.dirty) {
-      this.rebuildTerrain(); this.rebuildTrack(); this.rebuildModels(); this.rebuildParts(); this.rebuildOverlay();
+      this.rebuildTerrain(); this.rebuildTrack(); this.rebuildModels(); this.rebuildParts(); this.rebuildOverlay(); this.rebuildAreas();
       this.dirty = false;
       if (!this.framed) this.frame();
     }
@@ -241,6 +246,78 @@ export class View3D {
     }
   }
 
+  /**
+   * Scenery areas draped on the (fitted) terrain: coloured ground for every kind, road ribbons with
+   * sidewalks, translucent blocks on building plots and scattered low-poly trees in foliage.
+   */
+  rebuildAreas() {
+    if (!this.visible) { this.dirty = true; return; }
+    const g = this.groups.areas;
+    for (const c of [...g.children]) { g.remove(c); const m = c as THREE.Mesh; m.geometry?.dispose(); (m.material as THREE.Material)?.dispose?.(); }
+    const app = this.app, areas = app.project.areas;
+    if (!areas.length) return;
+    time('3D areas', () => {
+      const grid = app.preview?.fittedGrid ?? app.terrain;
+      const css = getComputedStyle(document.documentElement);
+      const colorOf = (k: AreaKind | 'sidewalk') => new THREE.Color(k === 'sidewalk' ? (css.getPropertyValue('--area-sidewalk').trim() || '#c8c2b6') : (css.getPropertyValue(AREA_KINDS[k].token).trim() || AREA_KINDS[k].color));
+      const mat = (c: THREE.Color, opacity = 1) => new THREE.MeshStandardMaterial({ color: c, roughness: 0.9, transparent: opacity < 1, opacity, polygonOffset: true, polygonOffsetFactor: -2, polygonOffsetUnits: -2, side: THREE.DoubleSide });
+      const ratio = app.cat.ratio, k160 = 160 / ratio;
+      const trees: { x: number; y: number; z: number; h: number }[] = [];
+      for (const a of areas) {
+        if (a.pts.length < (a.shape === 'path' ? 2 : 3)) continue;
+        if (a.shape === 'path') {
+          const c = roadCorridor(a, ratio);
+          const center = densify(a.pts, 4);
+          const strip = (o0: number, o1: number, lift: number, color: THREE.Color) => {
+            const L = offsetPolyline(center, o0), R = offsetPolyline(center, o1);
+            const pos: number[] = [], idx: number[] = [];
+            center.forEach((_, i) => {
+              pos.push(L[i][0], L[i][1], sample(grid, L[i][0], L[i][1]) + lift, R[i][0], R[i][1], sample(grid, R[i][0], R[i][1]) + lift);
+              if (i) { const b = (i - 1) * 2; idx.push(b, b + 1, b + 3, b, b + 3, b + 2); }
+            });
+            const geo = new THREE.BufferGeometry(); geo.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3)); geo.setIndex(idx); geo.computeVertexNormals();
+            const m = new THREE.Mesh(geo, mat(color)); m.userData = { kind: 'area', id: a.id, name: a.name }; g.add(m);
+          };
+          strip(c.road / 2, -c.road / 2, 0.3, colorOf('road'));
+          const s = a.sidewalks ?? 'none', sw = colorOf('sidewalk'), curb = 0.6 * k160;
+          if (s === 'left' || s === 'both') strip(c.road / 2 + c.sidewalk, c.road / 2, curb, sw);
+          if (s === 'right' || s === 'both') strip(-c.road / 2, -c.road / 2 - c.sidewalk, curb, sw);
+          continue;
+        }
+        // polygon: triangulate, subdivide and drape
+        const contour = a.pts.map(([x, y]) => new THREE.Vector2(x, y));
+        const tris = THREE.ShapeUtils.triangulateShape(contour, []);
+        const pos: number[] = [];
+        const maxEdge = Math.max(4, grid.cell * 3);
+        for (const t of tris) subdivide(a.pts[t[0]], a.pts[t[1]], a.pts[t[2]], maxEdge, (p, q, r) => {
+          for (const v of [p, q, r]) pos.push(v[0], v[1], sample(grid, v[0], v[1]) + (a.kind === 'water' ? 0.2 : 0.35));
+        });
+        const geo = new THREE.BufferGeometry(); geo.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3)); geo.computeVertexNormals();
+        const surf = new THREE.Mesh(geo, mat(colorOf(a.kind), a.kind === 'water' ? 0.8 : a.kind === 'foliage' ? 0.9 : 0.85));
+        surf.userData = { kind: 'area', id: a.id, name: a.name }; g.add(surf);
+        if (a.kind === 'building') {
+          const c = centroid(a.pts);
+          const shape = new THREE.Shape(contour);
+          const h = 20 * k160;
+          const block = new THREE.Mesh(new THREE.ExtrudeGeometry(shape, { depth: h, bevelEnabled: false }), new THREE.MeshStandardMaterial({ color: colorOf('building'), transparent: true, opacity: 0.35, roughness: 0.8, depthWrite: false }));
+          block.position.z = sample(grid, c[0], c[1]);
+          block.userData = { kind: 'area', id: a.id, name: a.name }; g.add(block);
+        }
+        if (a.kind === 'foliage') scatterTrees(a.pts, 18 * k160, grid, k160, trees, (a.id.charCodeAt(a.id.length - 1) * 7919) % 100000);
+      }
+      if (trees.length) {
+        const n = Math.min(trees.length, 4000);
+        const cone = new THREE.ConeGeometry(0.32, 1, 7); cone.rotateX(Math.PI / 2); cone.translate(0, 0, 0.5);
+        const inst = new THREE.InstancedMesh(cone, new THREE.MeshStandardMaterial({ color: colorOf('foliage').multiplyScalar(0.8), roughness: 0.95, flatShading: true }), n);
+        const m4 = new THREE.Matrix4();
+        for (let i = 0; i < n; i++) { const t = trees[i]; m4.makeScale(t.h, t.h, t.h).setPosition(t.x, t.y, t.z); inst.setMatrixAt(i, m4); }
+        inst.instanceMatrix.needsUpdate = true;
+        g.add(inst);
+      }
+      g.visible = !(this.showTiles && app.build);
+    });
+  }
+
   private meshFromTri(tm: TriMesh, mat: THREE.Material): THREE.Mesh {
     const geo = new THREE.BufferGeometry();
     geo.setAttribute('position', new THREE.BufferAttribute(tm.positions, 3));
@@ -273,6 +350,7 @@ export class View3D {
     const b = this.app.build;
     this.groups.terrain.visible = !(this.showTiles && b);
     this.groups.models.visible = !(this.showTiles && b);
+    this.groups.areas.visible = !(this.showTiles && b);
     this.groups.track.visible = true;
     if (!b || !this.showTiles) return;
     const { w, l } = this.app.boardSize();
@@ -541,4 +619,39 @@ export function shapeMesh(shape: string, s: Vec3): TriMesh {
   const pos = geo.getAttribute('position').array as Float32Array;
   const idx = geo.index ? new Uint32Array(geo.index.array) : new Uint32Array(pos.length / 3).map((_, i) => i);
   return { positions: new Float32Array(pos), indices: idx };
+}
+
+/** Points along a polyline no more than `step` apart (keeps the original corners). */
+function densify(pts: Vec2[], step: number): Vec2[] {
+  const out: Vec2[] = [pts[0]];
+  for (let i = 1; i < pts.length; i++) {
+    const a = pts[i - 1], b = pts[i], n = Math.max(1, Math.ceil(Math.hypot(b[0] - a[0], b[1] - a[1]) / step));
+    for (let k = 1; k <= n; k++) out.push([a[0] + ((b[0] - a[0]) * k) / n, a[1] + ((b[1] - a[1]) * k) / n]);
+  }
+  return out;
+}
+
+/** Split a triangle until no edge is longer than `max`, so a draped surface follows the ground. */
+function subdivide(a: Vec2, b: Vec2, c: Vec2, max: number, emit: (a: Vec2, b: Vec2, c: Vec2) => void, depth = 0) {
+  const ab = Math.hypot(b[0] - a[0], b[1] - a[1]), bc = Math.hypot(c[0] - b[0], c[1] - b[1]), ca = Math.hypot(a[0] - c[0], a[1] - c[1]);
+  const m = Math.max(ab, bc, ca);
+  if (m <= max || depth > 12) { emit(a, b, c); return; }
+  const mid = (p: Vec2, q: Vec2): Vec2 => [(p[0] + q[0]) / 2, (p[1] + q[1]) / 2];
+  if (m === ab) { const d = mid(a, b); subdivide(a, d, c, max, emit, depth + 1); subdivide(d, b, c, max, emit, depth + 1); }
+  else if (m === bc) { const d = mid(b, c); subdivide(a, b, d, max, emit, depth + 1); subdivide(a, d, c, max, emit, depth + 1); }
+  else { const d = mid(c, a); subdivide(a, b, d, max, emit, depth + 1); subdivide(d, b, c, max, emit, depth + 1); }
+}
+
+/** Scatter trees inside a polygon on a jittered grid (seeded, so they stay put between redraws). */
+function scatterTrees(poly: Vec2[], spacing: number, grid: HeightGrid, k: number, out: { x: number; y: number; z: number; h: number }[], seed: number) {
+  let s = seed || 1;
+  const rnd = () => { s = (s * 16807) % 2147483647; return s / 2147483647; };
+  const xs = poly.map((p) => p[0]), ys = poly.map((p) => p[1]);
+  const inPoly = (x: number, y: number) => { let c = false; for (let i = 0, j = poly.length - 1; i < poly.length; j = i++) { const a = poly[i], b = poly[j]; if ((a[1] > y) !== (b[1] > y) && x < ((b[0] - a[0]) * (y - a[1])) / (b[1] - a[1]) + a[0]) c = !c; } return c; };
+  for (let y = Math.min(...ys); y <= Math.max(...ys); y += spacing) for (let x = Math.min(...xs); x <= Math.max(...xs); x += spacing) {
+    if (out.length >= 4000) return;
+    const px = x + (rnd() - 0.5) * spacing * 0.8, py = y + (rnd() - 0.5) * spacing * 0.8;
+    if (!inPoly(px, py)) continue;
+    out.push({ x: px, y: py, z: sample(grid, px, py), h: (14 + rnd() * 14) * k });
+  }
 }

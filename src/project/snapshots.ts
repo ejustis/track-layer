@@ -34,6 +34,7 @@ export function compareProjects(from: Project, to: Project): string[] {
     }
   };
   diffCounts('×', count(from.layout.pieces.map((x) => x.piece)), count(to.layout.pieces.map((x) => x.piece)));
+  diffCounts('area:', count((from.areas ?? []).map((a) => a.kind)), count((to.areas ?? []).map((a) => a.kind)));
   const moved = to.layout.pieces.filter((q) => { const o = from.layout.pieces.find((x) => x.id === q.id); return o && (Math.hypot(o.x - q.x, o.y - q.y) > 0.5 || o.rot !== q.rot); }).length;
   if (moved) out.push(`${moved} track piece(s) moved`);
   const nd = (label: string, a: number, b: number) => { if (a !== b) out.push(`${label}: ${a} → ${b}`); };

@@ -26,13 +26,14 @@ import { compareProjects } from '../project/snapshots';
 import { migrate } from '../project/store';
 import { openChangelog } from './changelog';
 import { APP_VERSION } from '../version';
+import { sceneryTab } from './scenery-panel';
 import type { FitMode } from '../terrain/heightgrid';
 
 type Nodes = (Node | null)[];
 
-export type TabId = 'project' | 'board' | 'terrain' | 'track' | 'fit' | 'models' | 'print' | 'export';
+export type TabId = 'project' | 'board' | 'terrain' | 'track' | 'scenery' | 'fit' | 'models' | 'print' | 'export';
 
-const TABS: [TabId, string][] = [['project', 'Project'], ['board', 'Board'], ['terrain', 'Terrain'], ['track', 'Track'], ['fit', 'Fit'], ['models', 'Models'], ['print', 'Print'], ['export', 'Export']];
+const TABS: [TabId, string][] = [['project', 'Project'], ['board', 'Board'], ['terrain', 'Terrain'], ['track', 'Track'], ['scenery', 'Scenery'], ['fit', 'Fit'], ['models', 'Models'], ['print', 'Print'], ['export', 'Export']];
 
 export class Panels {
   tab: TabId = 'project';
@@ -55,7 +56,7 @@ export class Panels {
     app.on((k) => {
       const relevant: Record<TabId, string[]> = {
         project: ['project', 'snapshots'], board: ['board', 'project'], terrain: ['terrain', 'project'],
-        track: ['layout', 'selection', 'project', 'settings'], fit: ['settings', 'preview', 'build', 'project', 'selection'],
+        track: ['layout', 'selection', 'project', 'settings'], scenery: ['areas', 'selection', 'project', 'layout', 'board'], fit: ['settings', 'preview', 'build', 'project', 'selection'],
         models: ['models', 'selection', 'project'], print: ['build', 'settings', 'project', 'selection'], export: ['build', 'project'],
       };
       if (this.app.projectSerial !== this.serial) { this.resume(); return; }
@@ -129,7 +130,7 @@ export class Panels {
 
   render() {
     const scroll = this.panelEl.scrollTop;
-    const fn = { project: this.projectTab, board: this.boardTab, terrain: this.terrainTab, track: this.trackTab, fit: this.fitTab, models: this.modelsTab, print: this.printTab, export: this.exportTab }[this.tab];
+    const fn = { project: this.projectTab, board: this.boardTab, terrain: this.terrainTab, track: this.trackTab, scenery: this.sceneryTab, fit: this.fitTab, models: this.modelsTab, print: this.printTab, export: this.exportTab }[this.tab];
     this.panelEl.replaceChildren(...cards(fn.call(this).filter(Boolean) as Node[]));
     this.panelEl.scrollTop = scroll;
   }
@@ -404,6 +405,14 @@ export class Panels {
     return out;
   }
 
+  // ---------------- Scenery ----------------
+  private sceneryTab(): Nodes {
+    return sceneryTab({
+      app: this.app, ed: this.ed, render: () => this.render(),
+      placeBox: (name, size, pos, rot) => { this.addModel({ shape: 'box', name, size, pos, rot }); this.show('models'); },
+    });
+  }
+
   // ---------------- Fit ----------------
   private fitTab(): Nodes {
     const app = this.app, f = app.project.fit, lids = app.project.lids;
@@ -489,11 +498,11 @@ export class Panels {
     return out;
   }
 
-  private addModel(o: { shape?: ModelShape; asset?: string; name: string }) {
+  private addModel(o: { shape?: ModelShape; asset?: string; name: string; size?: Vec3; pos?: Vec2; rot?: number }) {
     const app = this.app;
     const { w, l } = app.boardSize();
     const m: PlacedModel = {
-      id: uid('mdl'), name: o.name, asset: o.asset, shape: o.shape, size: [40, 30, 20], pos: [w / 2, l / 2, 0], rot: [0, 0, 0], scale: [1, 1, 1],
+      id: uid('mdl'), name: o.name, asset: o.asset, shape: o.shape, size: o.size ?? [40, 30, 20], pos: [o.pos?.[0] ?? w / 2, o.pos?.[1] ?? l / 2, 0], rot: [0, 0, o.rot ?? 0], scale: [1, 1, 1],
       mode: 'add', extendBase: true, sink: 0, separate: false, clearance: null, depthLimit: app.project.print.minFloor, protectTrack: true, hullFallback: false,
     };
     m.pos[2] = this.groundUnder(m);

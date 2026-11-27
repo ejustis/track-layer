@@ -6,6 +6,7 @@ import type { FitParams, TunnelObject } from '../terrain/fit';
 import type { Printer } from '../pipeline/tiling';
 import type { ParametricBoardSpec, Board } from '../board/board';
 import type { Vec3 } from '../core';
+import type { Area } from '../scenery/areas';
 
 export type JointStyle = 'none' | 'pins' | 'puzzle' | 'magnets';
 export type FixingStyle = 'glue' | 'screws' | 'pins';
@@ -97,6 +98,8 @@ export interface Project {
   terrain: TerrainSettings;
   layout: Layout;
   tunnels: TunnelObject[];
+  /** Planned scenery areas: buildings, roads, foliage, water… */
+  areas: Area[];
   fit: FitParams;
   printer: Printer;
   print: PrintSettings;

@@ -160,3 +160,12 @@ Measured on the default 1000 × 650 mm N board (oval, tunnel object, terrain max
 | V.2 | **Project files carry a schema version (now 2).** `migrate()` runs ordered steps for older versions, then fills new settings from the defaults. A file from a newer app still opens, with a console warning. | Lets later changes rename or reshape settings safely, not only add them. |
 | V.3 | **Saved versions (snapshots) live outside `Project`**, in `App.snapshots`. They are written as `snapshots/index.json` + `snapshots/<id>.json` in the `.landscape` zip and under a `snapshots` key in autosave. Assets used by any snapshot are kept. | Undo stores the whole project as JSON up to 100 times; snapshots inside it would be copied into every undo step. |
 | V.4 | **Restoring a version is one undoable edit**, and the current work is first saved as an automatic "Before restoring …" version. Guide progress is never part of a version. | Restoring can't lose work two different ways. |
+
+## Scenery areas
+
+| # | Decision | Why |
+|---|---|---|
+| A.1 | **Areas are polygons (buildings, foliage, water, fields, other) or centre-line paths (roads)**, stored in `Project.areas` with mm coordinates. Road width comes from the lane count (N: 1 lane 25 mm, 2 lanes 45 mm, shoulders included; HO scaled by 160/87) and can be overridden. Sidewalks (default 10 mm) sit left, right or both sides relative to the drawing direction; "Reverse direction" swaps them. | Two shapes cover everything people plan on a layout, and roads are far easier to draw as a line than as an outline. |
+| A.2 | **Flattening runs on the source terrain before the track fit** (`applyAreas` in `fitTerrain`). Plots take a fixed level or the median ground inside them (water 2 mm lower), roads a moving-average profile clamped to 6% grade. Edges ease out over the bank-smoothing distance with a smoothstep. | The track bed always wins where a road or plot meets it, and areas reuse the same blend users already tuned. |
+| A.3 | **A road crossing the track is a level crossing (info), not an error.** Buildings or water on the track are errors; foliage over it is a warning. | Level crossings are normal; scenery on the rails isn't. |
+| A.4 | **The 3D view drapes areas on the fitted terrain** (triangles subdivided to ≤3 cells), with translucent 20 mm blocks on building plots and seeded instanced trees (≤4000) in foliage. | Shows the plan in context without changing the printed tiles beyond the flattening. |

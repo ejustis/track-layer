@@ -247,3 +247,19 @@ dialog.modal::backdrop { background: rgba(20,16,10,0.45); }
 .versions .item .btns { margin-top: 2px; }
 .versions .diff { margin: 2px 0 0; padding-left: 18px; font-size: 12px; color: var(--muted); }
 .tag { display: inline-block; font-size: 10px; font-weight: 600; text-transform: uppercase; letter-spacing: .06em; padding: 1px 6px; border-radius: 8px; background: var(--accent-soft); color: var(--muted); margin-left: 6px; vertical-align: 1px; }
+
+/* ---------- Scenery areas ---------- */
+:root {
+  --area-building: #b5654a; --area-road: #5b5f66; --area-sidewalk: #c8c2b6; --area-foliage: #3f8a3a;
+  --area-water: #3b7fc4; --area-field: #c9a640; --area-other: #8a6fb3;
+}
+:root[data-theme="dark"] { --area-building: #d98466; --area-road: #8a8f98; --area-sidewalk: #6e6a62; --area-foliage: #5fb35a; --area-water: #5d9de0; --area-field: #d8b850; --area-other: #a98bd3; }
+@media (prefers-color-scheme: dark) { :root:not([data-theme]) { --area-building: #d98466; --area-road: #8a8f98; --area-sidewalk: #6e6a62; --area-foliage: #5fb35a; --area-water: #5d9de0; --area-field: #d8b850; --area-other: #a98bd3; } }
+.kind-swatch { display: inline-block; width: 10px; height: 10px; border-radius: 3px; margin-right: 6px; vertical-align: -1px; }
+.area-palette { display: grid; grid-template-columns: 1fr 1fr; gap: 4px; }
+.area-palette button { justify-content: flex-start; text-align: left; font-size: 12px; padding: 5px 7px; }
+.area-group { font-size: 12px; color: var(--muted); margin: 6px 0 2px; text-transform: uppercase; letter-spacing: .06em; }
+.issue.bad { color: var(--bad, #c0392b); } .issue.warn { color: var(--warn, #b7791f); } .issue.info { color: var(--muted); }
+.coverage-bar { display: flex; height: 10px; border-radius: 5px; overflow: hidden; background: var(--line); margin: 4px 0; }
+.coverage-bar > span { display: block; height: 100%; }
+textarea.notes { width: 100%; min-height: 48px; resize: vertical; font: inherit; }

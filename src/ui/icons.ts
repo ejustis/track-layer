@@ -5,6 +5,7 @@ const PATHS: Record<string, string> = {
   board: '<rect x="3" y="5" width="18" height="14" rx="2"/><circle cx="7" cy="9" r="1"/><circle cx="17" cy="15" r="1"/>',
   terrain: '<path d="M2 19l7-11 4 6 3-4 6 9z"/>',
   track: '<path d="M8 3c-3 6-3 12 0 18M16 3c3 6 3 12 0 18M6 7h12M5 12h14M6 17h12"/>',
+  scenery: '<path d="M12 3l4 6h-2l3 5h-3l3 5H7l3-5H7l3-5H8z"/><path d="M12 19v2"/>',
   fit: '<path d="M3 20v-9a9 9 0 0 1 18 0v9"/><path d="M8 20v-6a4 4 0 0 1 8 0v6"/>',
   models: '<path d="M12 3l8 4.5v9L12 21l-8-4.5v-9z"/><path d="M12 12l8-4.5M12 12v9M12 12L4 7.5"/>',
   print: '<path d="M6 9V3h12v6"/><path d="M6 17H4v-8h16v8h-2"/><path d="M6 14h12v7H6z"/>',

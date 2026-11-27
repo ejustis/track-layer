@@ -7,6 +7,12 @@ All notable changes to Track Landscape Generator. Versions follow [Semantic Vers
 ### Added
 - App version in the header. Click it to see this changelog.
 - Saved versions of a project (Project tab → Versions). Save a named version, compare it with your current work, restore it (Undo brings your work back), or delete it. Saved versions go into the `.landscape` file and autosave.
+- **Scenery** tab for planning the whole map. Mark out buildings, roads, foliage, water, fields and other areas on the 2D plan: drag a rectangle, click corners, or click along a road.
+  - Roads come in 1-lane (25 mm) and 2-lane (45 mm) N-scale widths, with optional sidewalks on either or both sides.
+  - Buildings, roads and water level the printed terrain under them (roads follow a smooth grade of at most 6%); the track bed still wins where they meet.
+  - Areas appear in 3D (roads with sidewalks, building blocks, trees), on the assembly map with a colour key, and in a scenery plan in the PDF.
+  - Checks warn about buildings or water on the track, overlapping buildings and areas past the board edge; a coverage bar shows how much of the board is planned.
+  - "Place a model here" turns a plot into a box model sized to fit.
 
 ### Changed
 - The Track tab's piece palette lists the parts in your inventory first. Other parts are grouped below and dimmed.

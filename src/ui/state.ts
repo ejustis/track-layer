@@ -17,12 +17,13 @@ import { uid } from '../core';
 import { time, timeAsync } from '../perf';
 
 /** 'terrain-edit' = a brush stroke: the cached base terrain stays, only the edited cells change. */
-export type ChangeKind = 'layout' | 'board' | 'terrain' | 'terrain-edit' | 'models' | 'settings' | 'build' | 'selection' | 'preview' | 'project' | 'measure' | 'snapshots';
+export type ChangeKind = 'layout' | 'board' | 'terrain' | 'terrain-edit' | 'models' | 'settings' | 'build' | 'selection' | 'preview' | 'project' | 'measure' | 'snapshots' | 'areas';
 
 export type Selection =
   | { kind: 'piece'; id: string }
   | { kind: 'model'; id: string }
   | { kind: 'tunnel'; id: string }
+  | { kind: 'area'; id: string }
   | { kind: 'part'; name: string }
   | null;
 
@@ -46,6 +47,8 @@ export class App {
   previewState: { running: boolean; error?: string; ms?: number } = { running: false };
   /** Bumped whenever the displayed terrain changes (base, edits or a new fit preview). */
   terrainVersion = 0;
+  /** Bumped whenever the scenery areas change. */
+  areasVersion = 0;
   /** Bumped whenever track, board or check-relevant settings change. */
   layoutVersion = 0;
   /** Cells changed by the latest brush step, or null for a full change. */
@@ -111,12 +114,13 @@ export class App {
       if (k === 'terrain') { this.baseCache = null; this.terrainCache = null; }
       if (k === 'board' || k === 'terrain' || k === 'terrain-edit' || k === 'project') this.terrainVersion++;
       if (k === 'layout' || k === 'board' || k === 'settings' || k === 'project') this.layoutVersion++;
+      if (k === 'areas' || k === 'project') this.areasVersion++;
       if (k !== 'terrain-edit') this.dirtyRect = null;
-      if (['layout', 'board', 'terrain', 'terrain-edit', 'models', 'settings', 'project'].includes(k)) {
+      if (['layout', 'board', 'terrain', 'terrain-edit', 'models', 'settings', 'project', 'areas'].includes(k)) {
         // results are stale once inputs change
         if (this.build) { this.build = null; this.pending.add('build'); }
       }
-      if (['layout', 'board', 'terrain', 'terrain-edit', 'settings', 'project'].includes(k)) {
+      if (['layout', 'board', 'terrain', 'terrain-edit', 'settings', 'project', 'areas'].includes(k)) {
         if (this.preview) { this.lastTiling = this.preview.tiling; this.preview = null; this.terrainVersion++; }
         this.pending.add('preview');
         previewStale = true;
@@ -204,7 +208,7 @@ export class App {
     const guide = this.project.guide;
     this.project = JSON.parse(s);
     this.project.guide = guide; // guide progress isn't part of undo history
-    this.changed(['layout', 'models', 'board', 'terrain', 'settings', 'project']);
+    this.changed(['layout', 'models', 'board', 'terrain', 'settings', 'project', 'areas']);
   }
   redo() {
     const s = this.redoStack.pop(); if (!s) return;
@@ -212,7 +216,7 @@ export class App {
     const guide = this.project.guide;
     this.project = JSON.parse(s);
     this.project.guide = guide;
-    this.changed(['layout', 'models', 'board', 'terrain', 'settings', 'project']);
+    this.changed(['layout', 'models', 'board', 'terrain', 'settings', 'project', 'areas']);
   }
 
   /** Save guide progress (tab, seen guides) without an undo step or a re-render. */
@@ -236,7 +240,7 @@ export class App {
   replaceProject(p: Project, assets: Assets, snapshots: Snapshot[] = []) {
     this.project = p; this.assets = assets; this.snapshots = snapshots; this.selection = null; this.projectSerial++;
     this.undoStack = []; this.redoStack = [];
-    this.changed(['project', 'layout', 'models', 'board', 'terrain', 'settings', 'build', 'preview', 'snapshots']);
+    this.changed(['project', 'layout', 'models', 'board', 'terrain', 'settings', 'build', 'preview', 'snapshots', 'areas']);
   }
 
   saveFile(): Uint8Array { return saveLandscape(this.project, this.assets, this.snapshots); }
@@ -256,7 +260,7 @@ export class App {
     const s = this.snapshots.find((x) => x.id === id); if (!s) return;
     const restored = migrate(JSON.parse(s.project));
     this.saveSnapshot(`Before restoring "${s.name}"`, true);
-    this.edit(['layout', 'models', 'board', 'terrain', 'settings', 'project'], (q) => {
+    this.edit(['layout', 'models', 'board', 'terrain', 'settings', 'project', 'areas'], (q) => {
       const guide = q.guide;
       for (const k of Object.keys(q) as (keyof Project)[]) delete (q as any)[k];
       Object.assign(q, restored, { guide });
@@ -285,7 +289,7 @@ export class App {
     // previews use the editing resolution; builds use full resolution
     const t = previewOnly ? this.terrain : time('full-resolution terrain', () => projectTerrain(p, this.assets, this.board));
     return {
-      scale: p.scale, layout: p.layout, tunnels: p.tunnels, board: this.board.rings, boardHoles: this.board.holes,
+      scale: p.scale, layout: p.layout, tunnels: p.tunnels, areas: p.areas, board: this.board.rings, boardHoles: this.board.holes,
       terrain: { ...t, h: new Float32Array(t.h) }, fit: p.fit, printer: p.printer, print: p.print, joints: p.joints,
       fixing: p.fixing, lids: p.lids, models: previewOnly ? [] : p.models.placed, meshes: previewOnly ? {} : this.meshes(), previewOnly, onlyTiles,
     };

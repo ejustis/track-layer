@@ -1,4 +1,6 @@
 import { Vec2, Pose } from '../core';
+import { applyAreas } from '../scenery/flatten';
+import type { Area } from '../scenery/areas';
 import type { Catalog } from '../catalog/catalog';
 import type { WorldPiece } from '../track/layout';
 import { sampleSeg } from '../track/geometry';
@@ -185,8 +187,9 @@ function erodeSet(adj: { to: number; w: number }[][], set: boolean[], r: number)
  * Fit the terrain to a flat layout: classify tunnel vs cut, flatten the formation,
  * and blend banks (cuts) and embankments at the bank angle.
  */
-export function fitTerrain(cat: Catalog, srcIn: HeightGrid, wps: WorldPiece[], p: FitParams, tunnels: TunnelObject[] = []): FitResult {
-  let src = srcIn;
+export function fitTerrain(cat: Catalog, srcIn: HeightGrid, wps: WorldPiece[], p: FitParams, tunnels: TunnelObject[] = [], areas: Area[] = []): FitResult {
+  // scenery areas are levelled first, so the track bed wins where they meet
+  let src = areas.length ? applyAreas(srcIn, areas, p.bankBlend ?? defaultBankBlend(cat), cat.ratio) : srcIn;
   const lv = levelsFor(cat, p);
   const step = Math.max(1, src.cell);
   const { nodes, adj, centrelines, lineNodes } = buildGraph(wps, step * 2);

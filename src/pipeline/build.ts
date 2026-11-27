@@ -1,4 +1,5 @@
 import type { ManifoldToplevel, Manifold, CrossSection } from 'manifold-3d';
+import type { Area } from '../scenery/areas';
 import { Vec2, Vec3, Polygon, bbox, pointInRings } from '../core';
 import { getCatalog, Scale } from '../catalog/catalog';
 import { Layout, worldPieces, railJoints } from '../track/layout';
@@ -20,6 +21,7 @@ export interface BuildInput {
   scale: Scale;
   layout: Layout;
   tunnels?: TunnelObject[];
+  areas?: Area[];
   board: Polygon[];
   boardHoles: BoardHole[];
   terrain: HeightGrid;
@@ -197,7 +199,7 @@ export async function buildParts(wasm: ManifoldToplevel, input: BuildInput, prog
   const { print, printer, joints: J, fixing: FX, lids: LIDS } = input;
   progress('Fitting terrain to track', 0.02);
   const wps = worldPieces(cat, input.layout);
-  const fit = time('fitTerrain', () => fitTerrain(cat, input.terrain, wps, input.fit, input.tunnels ?? []));
+  const fit = time('fitTerrain', () => fitTerrain(cat, input.terrain, wps, input.fit, input.tunnels ?? [], input.areas ?? []));
   const lv = fit.levels;
   const grid = fit.grid;
   const roadHW = C.roadbedWidth / 2;
