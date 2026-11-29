@@ -9,10 +9,10 @@ import { worldPieces } from '../track/layout';
 import { sampleSeg } from '../track/geometry';
 import { levelsFor } from '../terrain/fit';
 import { unpackMesh } from '../project/store';
-import { transformPoint } from './modelutil';
+import { transformPoint, modelFootprint } from './modelutil';
 import type { Part } from '../pipeline/build';
 import { sample, HeightGrid } from '../terrain/heightgrid';
-import { AREA_KINDS, AreaKind, corridor as roadCorridor, offsetPolyline, centroid, roadLine, areaPath, projectOnPolyline } from '../scenery/areas';
+import { AREA_KINDS, AreaKind, corridor as roadCorridor, offsetPolyline, centroid, roadLine, areaPath, projectOnPolyline, areaOutline, labelPoint } from '../scenery/areas';
 import type { Vec2 } from '../core';
 import type { TrainSim } from '../sim/sim';
 import { roadJunctions } from '../scenery/junctions';
@@ -40,11 +40,14 @@ export class View3D {
   controls: OrbitControls;
   tool: Tool3D = 'orbit';
   showTiles = true;
+  /** Scenery outlines and names drawn on the built tiles. */
+  showMarkers = true;
+  private markerLabels: HTMLDivElement[] = [];
   explode = 0;
   section: { on: boolean; axis: 'x' | 'y'; at: number } = { on: false, axis: 'x', at: 0 };
   scaleUnits = false;
   onReadout: (s: string) => void = () => {};
-  private groups = { terrain: new THREE.Group(), track: new THREE.Group(), models: new THREE.Group(), parts: new THREE.Group(), overlay: new THREE.Group(), board: new THREE.Group(), areas: new THREE.Group(), routes: new THREE.Group(), train: new THREE.Group() };
+  private groups = { terrain: new THREE.Group(), track: new THREE.Group(), models: new THREE.Group(), parts: new THREE.Group(), overlay: new THREE.Group(), board: new THREE.Group(), areas: new THREE.Group(), routes: new THREE.Group(), train: new THREE.Group(), markers: new THREE.Group() };
   private plane = new THREE.Plane(new THREE.Vector3(-1, 0, 0), 0);
   private ray = new THREE.Raycaster();
   private picks: { p: THREE.Vector3; normal?: THREE.Vector3; obj?: THREE.Object3D }[] = [];
@@ -90,6 +93,7 @@ export class View3D {
       if (this.previewMode && (k.has('sim') || k.has('layout') || k.has('project') || k.has('settings') || k.has('preview'))) { this.applyXray(); this.rebuildRoutes(); this.rebuildTrain(); }
       if (k.has('areas') || k.has('project') || k.has('preview') || k.has('terrain') || k.has('terrain-edit') || k.has('board')) this.rebuildAreas();
       if (k.has('build') || k.has('project')) this.rebuildParts();
+      else if (k.has('areas') || k.has('models')) this.rebuildMarkers();
       if (k.has('measure') || k.has('project')) this.rebuildOverlay();
       this.dirty = true;
     });
@@ -569,6 +573,53 @@ export class View3D {
       mesh.userData = { kind: 'part', part: p };
       g.add(mesh);
     }
+    this.rebuildMarkers();
+  }
+
+  /**
+   * Scenery markers on the built tiles: each area's outline (a road's includes its sidewalks) and each
+   * model's footprint traced on the tile surface in its kind's colour, with its name. Hidden while the
+   * parts are exploded, since the outlines are drawn where the tiles sit when assembled.
+   */
+  rebuildMarkers() {
+    const g = this.groups.markers;
+    for (const c of [...g.children]) { g.remove(c); const m = c as THREE.Mesh; m.geometry?.dispose(); (m.material as THREE.Material)?.dispose?.(); }
+    for (const l of this.markerLabels) l.remove();
+    this.markerLabels = [];
+    const app = this.app, b = app.build;
+    const on = !!(this.visible && b && this.showTiles && this.showMarkers && !this.explode);
+    g.visible = on;
+    if (!on || !b) { if (!this.visible) this.dirty = true; return; }
+    const grid = b.fittedGrid, ratio = app.cat.ratio, k = 160 / ratio;
+    const css = getComputedStyle(document.documentElement);
+    const colour = (kind: AreaKind) => css.getPropertyValue(AREA_KINDS[kind].token).trim() || AREA_KINDS[kind].color;
+    const items: { name: string; kind: AreaKind; loop: Vec2[]; at: Vec2 }[] = [];
+    for (const a of app.project.areas) {
+      if (a.pts.length < (a.shape === 'path' ? 2 : 3)) continue;
+      items.push({ name: a.name, kind: a.kind, loop: areaOutline(a, ratio), at: labelPoint(a) });
+    }
+    for (const m of app.project.models.placed) {
+      const fp = modelFootprint(app, m); if (!fp || fp.length < 3) continue;
+      items.push({ name: m.name, kind: m.kind ?? 'other', loop: fp, at: centroid(fp) });
+    }
+    const w = 1.2 * k;
+    for (const it of items) {
+      const loop = densify([...it.loop, it.loop[0]], 3);
+      const L = offsetPolyline(loop, w / 2), R = offsetPolyline(loop, -w / 2);
+      const pos: number[] = [], idx: number[] = [];
+      loop.forEach((_, i) => {
+        pos.push(L[i][0], L[i][1], sample(grid, L[i][0], L[i][1]) + 0.4, R[i][0], R[i][1], sample(grid, R[i][0], R[i][1]) + 0.4);
+        if (i) { const q = (i - 1) * 2; idx.push(q, q + 1, q + 3, q, q + 3, q + 2); }
+      });
+      const geo = new THREE.BufferGeometry(); geo.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3)); geo.setIndex(idx);
+      const mesh = new THREE.Mesh(geo, new THREE.MeshBasicMaterial({ color: new THREE.Color(colour(it.kind)), side: THREE.DoubleSide, polygonOffset: true, polygonOffsetFactor: -4, polygonOffsetUnits: -4 }));
+      mesh.renderOrder = 3;
+      g.add(mesh);
+      const d = document.createElement('div');
+      d.className = 'label3d scenery'; d.textContent = it.name; d.style.borderColor = colour(it.kind);
+      (d as any).world = new THREE.Vector3(it.at[0], it.at[1], sample(grid, it.at[0], it.at[1]) + 4 * k);
+      this.labelHost.appendChild(d); this.markerLabels.push(d);
+    }
   }
 
   rebuildOverlay() {
@@ -595,7 +646,7 @@ export class View3D {
 
   private updateLabels() {
     const r = this.renderer.domElement.getBoundingClientRect();
-    for (const l of this.labels) {
+    for (const l of [...this.labels, ...(this.groups.markers.visible ? this.markerLabels : [])]) {
       const v = ((l as any).world as THREE.Vector3).clone().project(this.camera);
       l.style.display = v.z < 1 ? '' : 'none';
       l.style.left = `${((v.x + 1) / 2) * r.width}px`; l.style.top = `${((1 - v.y) / 2) * r.height}px`;

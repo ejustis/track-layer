@@ -1,6 +1,7 @@
 import { Vec2, Pose } from '../core';
 import { applyAreas } from '../scenery/flatten';
 import type { Area } from '../scenery/areas';
+import type { RoadGrade } from '../scenery/flatten';
 import type { Catalog } from '../catalog/catalog';
 import type { WorldPiece } from '../track/layout';
 import { sampleSeg } from '../track/geometry';
@@ -87,6 +88,8 @@ export interface FitResult {
   levels: Levels;
   centrelines: Vec2[][];  // one polyline per path segment
   tunnelLines: Vec2[][];  // centreline pieces that are in tunnel
+  /** Roads that had to be steeper than their grade to meet the roads or track they connect to. */
+  roadGrades: RoadGrade[];
 }
 
 export function levelsFor(cat: Catalog, p: FitParams): Levels {
@@ -376,8 +379,9 @@ export function fitTerrain(cat: Catalog, srcIn: HeightGrid, wps: WorldPiece[], p
   // Re-level the scenery areas over the fitted ground so the track's cut banks don't slice through a
   // road or plot further out. The track bed and shoulders always stay as fitted, and the ground over
   // a tunnel never drops below what the tunnel's roof needs.
+  const roadGrades: RoadGrade[] = [];
   if (areas.length) {
-    const re = applyAreas(out, areas, areaBlend, cat.ratio, p.bankAngle, srcIn, pinsFor((i) => !tunnel[i]));
+    const re = applyAreas(out, areas, areaBlend, cat.ratio, p.bankAngle, srcIn, pinsFor((i) => !tunnel[i]), roadGrades);
     for (let idx = 0; idx < out.h.length; idx++) {
       if (re.h[idx] === out.h[idx]) continue;
       const d = best[idx], dT = bestTunnel[idx];
@@ -386,7 +390,7 @@ export function fitTerrain(cat: Catalog, srcIn: HeightGrid, wps: WorldPiece[], p
       out.h[idx] = Math.max(re.h[idx], roof);
     }
   }
-  return { grid: out, samples, runs, levels: lv, centrelines, tunnelLines };
+  return { grid: out, samples, runs, levels: lv, centrelines, tunnelLines, roadGrades };
 }
 
 function smooth01(t: number): number {

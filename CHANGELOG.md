@@ -13,6 +13,7 @@ All notable changes to Track Landscape Generator. Versions follow [Semantic Vers
   - Roads balance cutting through rises against building up over dips, with a steepest grade you can set per road (8% by default); the Scenery tab warns when a road needs deep cuts or fills.
   - Roads are Bézier curves: click along the road, dragging as you click to bend it, then reshape it with the handles (Alt-drag moves one side; double-click a point to make it a sharp corner or smooth again). A road can never bend tighter than its own width allows.
   - Roads connect: while drawing or dragging, road points snap to other roads' ends (to join them) and onto their centre lines (for a T-junction); a road drawn across another makes a crossroads. Junctions are paved and level, lane markings stop at them, sidewalks stop where they meet another road, and the Scenery list shows what each road meets. The road that carries on (or was drawn first) keeps its levels; the road meeting it follows its surface.
+  - A road that has to be steeper than its grade to meet the roads or track it joins (two junctions too far apart in height) gets a warning, with how steep it has to be; it ramps straight between them rather than breaking.
   - Water and woods are organic shapes: sketch the outline freehand, or click points for a smooth curve through them. Any area can be switched between curved and straight-sided.
   - Road bends are rounded to a radius wider than the road and its sidewalks, so the road surface no longer creases or folds at sharp corners; the points you click become control points the road curves inside.
   - Roads that cross the track become level crossings, ramping down to the rails at their grade; the track bed and shoulders always stay as fitted, and the track's own cut banks no longer slice through nearby roads or plots.
@@ -26,6 +27,7 @@ All notable changes to Track Landscape Generator. Versions follow [Semantic Vers
 - **Tunnel clearance check** (Preview tab): works out how far each locomotive and car swings in and out on the curves inside every tunnel and compares it with the bore. Tight sections show red on the 2D plan and in 3D, cars turn red while they're in one, and a button widens the bores just enough. Thin tunnel roofs and trains too tall for the bore are reported as well.
 
 - **Warnings** in the top bar: a count of everything the app flags (track overlaps and open ends, pieces you don't own, scenery problems, deep road cuts, tunnels too tight for the train, failed previews, tiles that don't fit the printer). Click it for the list; each entry takes you to where to fix it.
+- **Scenery markers** on the built tiles in 3D: each area's outline and each model's footprint traced on the tile surface in its kind's colour, with its name (toggle in the 3D toolbar; hidden while exploded).
 - **Build tiles** in the top bar, from any tab, with a dot showing whether the tiles are up to date. **Auto** rebuilds after changes, at most once every 10 s to 5 min (remembered in this browser).
 
 ### Changed

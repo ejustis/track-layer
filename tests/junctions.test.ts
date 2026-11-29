@@ -1,7 +1,7 @@
 import { describe, it, expect } from 'vitest';
 import { newArea, Area } from '../src/scenery/areas';
 import { roadJunctions, nearestOnRoads } from '../src/scenery/junctions';
-import { applyAreas } from '../src/scenery/flatten';
+import { applyAreas, RoadGrade } from '../src/scenery/flatten';
 import { makeGrid, sample } from '../src/terrain/heightgrid';
 import type { Vec2 } from '../src/core';
 
@@ -66,5 +66,26 @@ describe('levels at junctions', () => {
     const out = applyAreas(g, [ew, ns], 30, 160, 40);
     const c = sample(out, 250, 200);
     for (const [x, y] of [[235, 200], [265, 200], [250, 185], [250, 215]] as Vec2[]) expect(sample(out, x, y)).toBeCloseTo(c, 1);
+  });
+});
+
+describe('roads that cannot meet their grade', () => {
+  it('reports a short road joining two roads far apart in height', () => {
+    // ground rising 0.5 mm per mm northwards: the two east-west roads sit 50 mm apart in height
+    const g = makeGrid(500, 300, 2); for (let j = 0; j < g.ny; j++) for (let i = 0; i < g.nx; i++) g.h[j * g.nx + i] = 10 + j * g.cell * 0.5;
+    const low = road('low', [[20, 100], [480, 100]]), high = road('high', [[20, 200], [480, 200]]), link = road('link', [[250, 100], [250, 200]]);
+    const grades: RoadGrade[] = [];
+    const out = applyAreas(g, [low, high, link], 30, 160, 40, g, undefined, grades);
+    expect(grades.map((r) => r.id)).toEqual(['link']);
+    expect(grades[0].steepest).toBeGreaterThan(0.3);
+    expect(grades[0].limit).toBeCloseTo(0.08);
+    // and it still meets both roads rather than breaking
+    expect(sample(out, 250, 130)).toBeGreaterThan(sample(out, 250, 100));
+  });
+  it('reports nothing when every road keeps to its grade', () => {
+    const g = makeGrid(500, 300, 2); for (let j = 0; j < g.ny; j++) for (let i = 0; i < g.nx; i++) g.h[j * g.nx + i] = 10 + j * g.cell * 0.05;
+    const grades: RoadGrade[] = [];
+    applyAreas(g, [road('a', [[20, 100], [480, 100]]), road('b', [[250, 100], [250, 280]])], 30, 160, 40, g, undefined, grades);
+    expect(grades).toEqual([]);
   });
 });

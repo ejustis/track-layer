@@ -79,6 +79,8 @@ const renderTb3 = () => {
     ),
     seg(
       btn(view3d.showTiles ? 'Show terrain' : 'Show tiles', () => { view3d.showTiles = !view3d.showTiles; view3d.rebuildParts(); view3d.rebuildTerrain(); renderTb3(); }),
+      btn('Scenery markers', () => { view3d.showMarkers = !view3d.showMarkers; view3d.rebuildMarkers(); renderTb3(); }, view3d.showMarkers ? 'active' : '',
+        'Outline and name the scenery on the built tiles (shown when the tiles are built and not exploded)'),
       btn(view3d.scaleUnits ? 'Units: scale' : 'Units: mm', () => { view3d.scaleUnits = !view3d.scaleUnits; view3d.rebuildOverlay(); renderTb3(); }),
     ),
     seg(el('label', { title: 'Cross-section' }, secOn, secAxis, secPos)),

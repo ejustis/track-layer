@@ -301,3 +301,4 @@ textarea.notes { width: 100%; min-height: 48px; resize: vertical; font: inherit;
   .auto-build { display: none; }
   .warn-btn { padding: 0 8px; }
 }
+.label3d.scenery { border-width: 2px; font-weight: 600; }

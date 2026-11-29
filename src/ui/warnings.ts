@@ -3,7 +3,7 @@ import type { Editor2D } from './editor2d';
 import type { TrainSim } from '../sim/sim';
 import type { TabId } from './panels';
 import { worldPieces } from '../track/layout';
-import { roadEarthworks } from '../scenery/flatten';
+import { roadEarthworks, RoadGrade } from '../scenery/flatten';
 
 export interface Warning {
   level: 'bad' | 'warn';
@@ -14,6 +14,15 @@ export interface Warning {
   tab: TabId;
   select?: Selection;
 }
+
+/** Roads that had to be steeper than their grade, from the latest fit preview or build. */
+export function gradeProblems(app: App): RoadGrade[] {
+  const ids = new Set(app.project.areas.map((a) => a.id));
+  return ((app.build ?? app.preview)?.fit.roadGrades ?? []).filter((r) => ids.has(r.id));
+}
+
+export const gradeText = (r: RoadGrade) =>
+  `${r.name} has to climb ${(r.steepest * 100).toFixed(0)}% in places to meet the roads or track it joins (its grade is ${(r.limit * 100).toFixed(0)}%)`;
 
 let earthCache: { key: string; list: Warning[] } | null = null;
 
@@ -55,6 +64,9 @@ export function collectWarnings(app: App, ed: Editor2D, sim: TrainSim): Warning[
     out.push({ level: x.level, group: 'Scenery', tab: 'scenery', select: { kind: 'area', id: x.area }, text: x.text });
   }
   out.push(...earthworkWarnings(app));
+  for (const r of gradeProblems(app)) {
+    out.push({ level: 'warn', group: 'Scenery', tab: 'scenery', select: { kind: 'area', id: r.id }, text: gradeText(r) });
+  }
   // fit preview
   if (app.previewState.error) out.push({ level: 'bad', group: 'Terrain fit', tab: 'fit', text: `The fit preview failed: ${app.previewState.error}` });
   // tunnels (needs the fit preview)

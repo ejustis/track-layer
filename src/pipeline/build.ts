@@ -65,7 +65,7 @@ export interface Part {
 export interface BuildOutput {
   parts: Part[];
   tiling: Tiling;
-  fit: Pick<FitResult, 'runs' | 'levels' | 'samples' | 'centrelines' | 'tunnelLines'>;
+  fit: Pick<FitResult, 'runs' | 'levels' | 'samples' | 'centrelines' | 'tunnelLines' | 'roadGrades'>;
   fittedGrid: HeightGrid;
   joints: JointFeature[];
   fixings: FixingFeature[];
@@ -251,7 +251,7 @@ export async function buildParts(wasm: ManifoldToplevel, input: BuildInput, prog
     const crosses = tiling.xs.slice(1, -1).some((x) => x > mi.b.min[0] && x < mi.b.max[0]) || tiling.ys.slice(1, -1).some((y) => y > mi.b.min[1] && y < mi.b.max[1]);
     if (crosses && !mi.m.separate) warnings.push(`Model "${mi.m.name}" crosses a tile seam (move it, or set it to print as a separate part)`);
   }
-  const fitOut = { runs: fit.runs, levels: lv, samples: fit.samples, centrelines: fit.centrelines, tunnelLines: fit.tunnelLines };
+  const fitOut = { runs: fit.runs, levels: lv, samples: fit.samples, centrelines: fit.centrelines, tunnelLines: fit.tunnelLines, roadGrades: fit.roadGrades };
   if (input.previewOnly) {
     return { parts: [], tiling, fit: fitOut, fittedGrid: grid, joints: [], fixings: [], hardware: [], lidTiles: [], separateModels: [], warnings };
   }

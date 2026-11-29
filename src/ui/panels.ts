@@ -60,7 +60,7 @@ export class Panels {
     app.on((k) => {
       const relevant: Record<TabId, string[]> = {
         project: ['project', 'snapshots'], board: ['board', 'project'], terrain: ['terrain', 'project'],
-        track: ['layout', 'selection', 'project', 'settings'], scenery: ['areas', 'models', 'selection', 'project', 'layout', 'board', 'terrain'], fit: ['settings', 'preview', 'build', 'project', 'selection'],
+        track: ['layout', 'selection', 'project', 'settings'], scenery: ['areas', 'models', 'selection', 'project', 'layout', 'board', 'terrain', 'preview'], fit: ['settings', 'preview', 'build', 'project', 'selection'],
         preview: ['sim', 'layout', 'project', 'selection', 'preview', 'settings'], print: ['build', 'settings', 'project', 'selection'], export: ['build', 'project'],
       };
       if (this.app.projectSerial !== this.serial) { this.resume(); return; }

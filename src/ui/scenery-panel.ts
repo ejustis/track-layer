@@ -5,6 +5,7 @@ import { roadLine, Area, AreaKind, AREA_KINDS, Sidewalks, areaSize, areaOutline,
 import { coverage, kindOrder } from '../scenery/checks';
 import { roadEarthworks, ROAD_MAX_GRADE } from '../scenery/flatten';
 import { roadJunctions, Junction } from '../scenery/junctions';
+import { gradeProblems, gradeText } from './warnings';
 import { uid, Vec2, Vec3 } from '../core';
 import type { PlacedModel } from '../project/types';
 import { modelFootprint } from './modelutil';
@@ -75,6 +76,7 @@ export function sceneryTab(h: SceneryHost): Nodes {
   const selModel = app.selection?.kind === 'model' ? models.find((x) => x.id === (app.selection as { id: string }).id) : undefined;
   const total = areas.length + models.length;
   const junctions = roadJunctions(areas, ratio);
+  const tooSteep = new Map(gradeProblems(app).map((r) => [r.id, r]));
   const nameOf = (id: string) => areas.find((a) => a.id === id)?.name ?? '?';
   const meets = (a: Area) => junctions.filter((j) => j.roads.includes(a.id)).map((j: Junction) => {
     const other = nameOf(j.roads.find((id) => id !== a.id)!);
@@ -98,6 +100,7 @@ export function sceneryTab(h: SceneryHost): Nodes {
             ? `${(polylineLength(roadLine(a, ratio)) / 10).toFixed(0)} cm long · ${(corridor(a, ratio).left + corridor(a, ratio).right).toFixed(0)} mm wide${a.flatten ? ' · graded' : ''}`
             : `${sizeText(areaSize(a, ratio), ratio)}${a.flatten ? ' · flattened' : ''}`),
           a.shape === 'path' && meets(a).length ? el('div', { class: 'muted' }, meets(a).join(' · ')) : null,
+          tooSteep.has(a.id) ? el('div', { class: 'issue warn' }, `Has to climb ${(tooSteep.get(a.id)!.steepest * 100).toFixed(0)}% in places (grade ${(tooSteep.get(a.id)!.limit * 100).toFixed(0)}%)`) : null,
           worst && worst.level !== 'info' ? el('div', { class: `issue ${worst.level}` }, worst.text) : null,
           a.shape === 'path' && earthworksBig(roadEarthworks(app.terrain, a), ratio) ? el('div', { class: 'issue warn' }, deepText(a, roadEarthworks(app.terrain, a))) : null);
       })));
@@ -107,7 +110,8 @@ export function sceneryTab(h: SceneryHost): Nodes {
 
   // checks
   const deep = areas.filter((a) => a.shape === 'path').map((a) => ({ a, ew: roadEarthworks(app.terrain, a) })).filter((x) => earthworksBig(x.ew, ratio));
-  const shown = [...issues.filter((x) => x.level !== 'info' || x.text.includes('level crossing')), ...deep.map((x) => ({ area: x.a.id, level: 'warn' as const, text: deepText(x.a, x.ew) }))];
+  const shown = [...issues.filter((x) => x.level !== 'info' || x.text.includes('level crossing')), ...deep.map((x) => ({ area: x.a.id, level: 'warn' as const, text: deepText(x.a, x.ew) })),
+    ...[...tooSteep.values()].map((r) => ({ area: r.id, level: 'warn' as const, text: `${gradeText(r)}. Raise its grade, or move where it meets them.` }))];
   if (areas.length) {
     out.push(h3('Checks'),
       shown.length ? el('ul', {}, ...shown.map((x) => el('li', { class: `issue ${x.level}` }, x.text))) : el('div', { class: 'good' }, 'No problems with the planned areas'));
