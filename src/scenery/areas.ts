@@ -266,15 +266,27 @@ export function dedupe(pts: Vec2[], tol = 1): Vec2[] {
  * and how far the point lies beyond the polyline's ends (0 alongside it).
  */
 export function projectOnPolyline(pts: Vec2[], x: number, y: number): { s: number; lateral: number; d2: number; beyond: number } {
-  let best = { s: 0, lateral: 0, d2: Infinity }, acc = 0;
+  let best = { s: 0, lateral: 0, d2: Infinity, beyond: 0 }, acc = 0;
+  const last = pts.length - 1;
   for (let i = 1; i < pts.length; i++) {
     const ax = pts[i - 1][0], ay = pts[i - 1][1], dx = pts[i][0] - ax, dy = pts[i][1] - ay;
     const L2 = dx * dx + dy * dy, L = Math.sqrt(L2) || 1;
-    const t = L2 ? Math.max(0, Math.min(1, ((x - ax) * dx + (y - ay) * dy) / L2)) : 0;
+    const raw = L2 ? ((x - ax) * dx + (y - ay) * dy) / L2 : 0;
+    const t = Math.max(0, Math.min(1, raw));
     const px = ax + dx * t, py = ay + dy * t;
     const d2 = (x - px) ** 2 + (y - py) ** 2;
-    if (d2 < best.d2) best = { s: acc + t * L, lateral: ((x - ax) * -dy + (y - ay) * dx) / L, d2 };
+    if (d2 < best.d2) {
+      const cross = ((x - ax) * -dy + (y - ay) * dx) / L; // signed distance from the segment's line
+      // Past either end of the whole line: lateral from the end segment's line, plus how far past.
+      // Alongside a segment: exactly its signed distance (no rounding, so `beyond` is exactly 0).
+      // Off an inside vertex (outside a bend): the true distance to the vertex, on the bend's side.
+      let lateral = cross, beyond = 0;
+      if (i === 1 && raw < 0) beyond = -raw * L;
+      else if (i === last && raw > 1) beyond = (raw - 1) * L;
+      else if (raw < 0 || raw > 1) lateral = (cross >= 0 ? 1 : -1) * Math.sqrt(d2);
+      best = { s: acc + t * L, lateral, d2, beyond };
+    }
     acc += L;
   }
-  return { ...best, beyond: Math.sqrt(Math.max(0, best.d2 - best.lateral * best.lateral)) };
+  return best;
 }

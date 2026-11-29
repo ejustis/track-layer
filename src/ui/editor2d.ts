@@ -9,6 +9,7 @@ import { modelFootprint, pruneLibrary } from './modelutil';
 import { insideTunnel, levelsFor } from '../terrain/fit';
 import { AreaKind, AREA_KINDS, newArea, dedupeIndices, corridor, offsetPolyline, labelPoint, areaOutline, roadLine, areaPath } from '../scenery/areas';
 import { Handle, handleAt, bezierPath, bezierSegments, simplifyClosed } from '../scenery/curves';
+import { nearestOnRoads, roadJunctions } from '../scenery/junctions';
 import { areaIssues, AreaIssue } from '../scenery/checks';
 
 export type Tool = 'select' | 'place' | 'measure' | 'brush' | 'tunnel' | 'area';
@@ -168,7 +169,23 @@ export class Editor2D {
   }
 
   /** Points the measure tool snaps to: track ends, board vertices, tile seam corners. */
-  private snapPoint(p: Vec2, excludeArea?: string): Vec2 {
+  /**
+   * Snap target for a point being placed. With `forRoad`, other roads come first: their ends (to
+   * join them), then anywhere along their centre lines (for a T-junction); a road drawn across
+   * another makes a crossroads by itself.
+   */
+  private snapPoint(p: Vec2, excludeArea?: string, forRoad = false): Vec2 {
+    if (forRoad) {
+      const r = 10 / this.scale * (window.devicePixelRatio || 1) / 1.25;
+      let best: Vec2 | null = null, bd = r;
+      for (const a of this.app.project.areas) {
+        if (a.shape !== 'path' || a.id === excludeArea || a.pts.length < 2) continue;
+        for (const e of [a.pts[0], a.pts[a.pts.length - 1]]) { const d = dist(p, e); if (d < bd) { bd = d; best = e; } }
+      }
+      if (best) return [best[0], best[1]];
+      const on = nearestOnRoads(this.app.project.areas, p, r, this.app.cat.ratio, excludeArea);
+      if (on) return on;
+    }
     const cands: Vec2[] = [];
     for (const wp of worldPieces(this.app.cat, this.app.project.layout)) {
       for (const e of wp.ends) cands.push([e.x, e.y]);
@@ -291,7 +308,8 @@ export class Editor2D {
     }
     else if (d?.mode === 'vertex' && d.area !== undefined && d.vi !== undefined) {
       if (Math.hypot(s[0] - d.start[0], s[1] - d.start[1]) > 2 || d.moved) {
-        const q = this.snapPoint(p, d.area);
+        const isRoad = this.app.project.areas.find((x) => x.id === d.area)?.shape === 'path';
+        const q = this.snapPoint(p, d.area, isRoad && (d.vi === 0 || d.vi === (this.app.project.areas.find((x) => x.id === d.area)?.pts.length ?? 0) - 1));
         this.app.edit(['areas'], (pr) => { const a = pr.areas.find((x) => x.id === d.area); if (a) a.pts[d.vi!] = q; }, !d.moved);
         d.moved = true;
       }
@@ -357,7 +375,7 @@ export class Editor2D {
    * point's Bézier handles (like a pen tool). Roads always add points.
    */
   private areaDown(s: Vec2, p: Vec2) {
-    const q = this.snapPoint(p);
+    const q = this.snapPoint(p, undefined, AREA_KINDS[this.areaKind].shape === 'path');
     const k = AREA_KINDS[this.areaKind];
     if (k.shape === 'polygon' && !this.draft) {
       this.drag = k.curve ? { mode: 'lasso', start: s, last: s, at: q, trail: [p] } : { mode: 'rect', start: s, last: s, at: q };
@@ -703,31 +721,59 @@ export class Editor2D {
     const badAreas = new Set(issues.filter((x) => x.level === 'bad').map((x) => x.area));
     const line = (pts: Vec2[]) => { ctx.beginPath(); pts.forEach((p, i) => { const q = this.toScreen(p); if (i) ctx.lineTo(q[0], q[1]); else ctx.moveTo(q[0], q[1]); }); };
     const sidewalkC = v('--area-sidewalk', '#c8c2b6'), marking = 'rgba(255,255,255,0.85)';
+    const roadsDrawn = app.project.areas.filter((a) => a.shape === 'path' && a.pts.length >= 2);
+    const junctions = roadJunctions(roadsDrawn, cat.ratio);
+    // straight-sided and curved plots
+    for (const ar of app.project.areas) {
+      if (ar.shape !== 'polygon' || ar.pts.length < 2) continue;
+      const sel = app.selection?.kind === 'area' && app.selection.id === ar.id, col = areaC(ar.kind);
+      ctx.lineJoin = 'round';
+      path(areaPath(ar));
+      ctx.fillStyle = alpha(col, ar.kind === 'building' ? 0.6 : ar.kind === 'water' ? 0.55 : 0.4); ctx.fill();
+      if (ar.kind === 'foliage' || ar.kind === 'field') { ctx.setLineDash([4 * dpr, 3 * dpr]); }
+      ctx.strokeStyle = sel ? accent : badAreas.has(ar.id) ? trackBad : col; ctx.lineWidth = (sel ? 2.5 : 1.5) * dpr; ctx.stroke(); ctx.setLineDash([]);
+    }
+    // roads in layers, so where they meet the surfaces merge: every sidewalk, then every carriageway
+    // (covering sidewalks that run across another road), then markings, which stop at junctions
+    ctx.lineJoin = 'round'; ctx.lineCap = 'butt';
+    for (const ar of roadsDrawn) {
+      const c = corridor(ar, cat.ratio), rl = roadLine(ar, cat.ratio), sideways = ar.sidewalks ?? 'none';
+      if (!c.sidewalk) continue;
+      ctx.strokeStyle = sidewalkC; ctx.lineWidth = Math.max(1, c.sidewalk * this.scale);
+      if (sideways === 'left' || sideways === 'both') { line(offsetPolyline(rl, c.road / 2 + c.sidewalk / 2)); ctx.stroke(); }
+      if (sideways === 'right' || sideways === 'both') { line(offsetPolyline(rl, -(c.road / 2 + c.sidewalk / 2))); ctx.stroke(); }
+    }
+    for (const ar of roadsDrawn) {
+      const c = corridor(ar, cat.ratio);
+      line(roadLine(ar, cat.ratio)); ctx.strokeStyle = areaC(ar.kind); ctx.lineWidth = Math.max(2, c.road * this.scale); ctx.stroke();
+    }
+    for (const j of junctions) {
+      // fill the wedge where two road ends meet at an angle, and pave the middle of a junction
+      const w = Math.min(...j.roads.map((id) => { const r = roadsDrawn.find((x) => x.id === id); return r ? corridor(r, cat.ratio).road / 2 : 0; }));
+      const sc = this.toScreen(j.at); ctx.fillStyle = areaC('road'); ctx.beginPath(); ctx.arc(sc[0], sc[1], Math.max(1, w * this.scale), 0, Math.PI * 2); ctx.fill();
+    }
+    ctx.save();
+    const clipJ = junctions.filter((j) => j.kind !== 'join');
+    if (clipJ.length) {
+      ctx.beginPath(); ctx.rect(0, 0, canvas.width, canvas.height);
+      for (const j of clipJ) { const sc = this.toScreen(j.at); ctx.moveTo(sc[0] + j.radius * this.scale, sc[1]); ctx.arc(sc[0], sc[1], j.radius * this.scale, 0, Math.PI * 2, true); }
+      ctx.clip('evenodd');
+    }
+    for (const ar of roadsDrawn) {
+      const c = corridor(ar, cat.ratio), rl = roadLine(ar, cat.ratio);
+      ctx.strokeStyle = marking; ctx.lineWidth = Math.max(1, 0.6 * this.scale);
+      if ((ar.lanes ?? 2) === 2) { ctx.setLineDash([3 * this.scale, 3 * this.scale]); line(rl); ctx.stroke(); ctx.setLineDash([]); }
+      else for (const o of [c.road / 2 - 1.5, -(c.road / 2 - 1.5)]) { line(offsetPolyline(rl, o)); ctx.stroke(); }
+    }
+    ctx.restore();
+    for (const ar of roadsDrawn) {
+      const sel = app.selection?.kind === 'area' && app.selection.id === ar.id;
+      if (sel || badAreas.has(ar.id)) { path(areaOutline(ar, cat.ratio)); ctx.strokeStyle = sel ? accent : trackBad; ctx.lineWidth = 2 * dpr; ctx.stroke(); }
+    }
+    // handles, points and labels on top
     for (const ar of app.project.areas) {
       if (ar.pts.length < 2) continue;
       const sel = app.selection?.kind === 'area' && app.selection.id === ar.id;
-      const col = areaC(ar.kind);
-      ctx.lineJoin = 'round'; ctx.lineCap = 'butt';
-      if (ar.shape === 'path') {
-        const c = corridor(ar, cat.ratio), rl = roadLine(ar, cat.ratio);
-        ctx.lineCap = 'butt';
-        if (c.sidewalk) {
-          const sideways = ar.sidewalks ?? 'none';
-          ctx.strokeStyle = sidewalkC; ctx.lineWidth = Math.max(1, c.sidewalk * this.scale);
-          if (sideways === 'left' || sideways === 'both') { line(offsetPolyline(rl, c.road / 2 + c.sidewalk / 2)); ctx.stroke(); }
-          if (sideways === 'right' || sideways === 'both') { line(offsetPolyline(rl, -(c.road / 2 + c.sidewalk / 2))); ctx.stroke(); }
-        }
-        line(rl); ctx.strokeStyle = col; ctx.lineWidth = Math.max(2, c.road * this.scale); ctx.stroke();
-        ctx.strokeStyle = marking; ctx.lineWidth = Math.max(1, 0.6 * this.scale);
-        if ((ar.lanes ?? 2) === 2) { ctx.setLineDash([3 * this.scale, 3 * this.scale]); line(rl); ctx.stroke(); ctx.setLineDash([]); }
-        else for (const o of [c.road / 2 - 1.5, -(c.road / 2 - 1.5)]) { line(offsetPolyline(rl, o)); ctx.stroke(); }
-        if (sel || badAreas.has(ar.id)) { path(areaOutline(ar, cat.ratio)); ctx.strokeStyle = sel ? accent : trackBad; ctx.lineWidth = 2 * dpr; ctx.stroke(); }
-      } else {
-        path(areaPath(ar));
-        ctx.fillStyle = alpha(col, ar.kind === 'building' ? 0.6 : ar.kind === 'water' ? 0.55 : 0.4); ctx.fill();
-        if (ar.kind === 'foliage' || ar.kind === 'field') { ctx.setLineDash([4 * dpr, 3 * dpr]); }
-        ctx.strokeStyle = sel ? accent : badAreas.has(ar.id) ? trackBad : col; ctx.lineWidth = (sel ? 2.5 : 1.5) * dpr; ctx.stroke(); ctx.setLineDash([]);
-      }
       if (sel) {
         // Bézier handles: a line from the point to each handle end, with a round knob
         ctx.strokeStyle = alpha(accent, 0.8); ctx.lineWidth = 1 * dpr;
@@ -840,6 +886,11 @@ export class Editor2D {
     // area being drawn
     if (this.tool === 'area') {
       const col = areaC(this.areaKind);
+      // where a road point would land when it snaps to another road
+      if (AREA_KINDS[this.areaKind].shape === 'path' && this.drag?.mode !== 'pen') {
+        const sp = this.snapPoint(this.mouse, undefined, true);
+        if (dist(sp, this.mouse) > 1e-6) { const sc = this.toScreen(sp); ctx.strokeStyle = accent; ctx.lineWidth = 2 * dpr; ctx.beginPath(); ctx.arc(sc[0], sc[1], 7 * dpr, 0, Math.PI * 2); ctx.stroke(); }
+      }
       ctx.strokeStyle = col; ctx.fillStyle = alpha(col, 0.25); ctx.lineWidth = 2 * dpr; ctx.setLineDash([6 * dpr, 4 * dpr]);
       const d = this.drag;
       if (d?.mode === 'rect' && d.at && d.moved) {
@@ -852,7 +903,7 @@ export class Editor2D {
       } else if (this.draft?.length) {
         const k = AREA_KINDS[this.areaKind], penning = d?.mode === 'pen';
         // while pulling a handle the curve ends at the point being placed; otherwise it follows the mouse
-        const pts = penning ? this.draft : [...this.draft, this.snapPoint(this.mouse)];
+        const pts = penning ? this.draft : [...this.draft, this.snapPoint(this.mouse, undefined, k.shape === 'path')];
         const hs = penning ? this.draftHandles : [...this.draftHandles, null];
         const shown = k.curve && pts.length >= 2 ? bezierPath(pts, hs, k.shape === 'polygon' && pts.length >= 3) : pts;
         if (k.shape === 'path') {

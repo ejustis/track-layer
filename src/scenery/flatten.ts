@@ -2,12 +2,15 @@ import type { Vec2 } from '../core';
 import { HeightGrid, cloneGrid, sample } from '../terrain/heightgrid';
 import { distanceField } from '../terrain/distance';
 import { Area, WATER_DROP, corridor, offsetPolyline, polylineLength, projectOnPolyline, roadLine, areaPath } from './areas';
+import { roadJunctions } from './junctions';
 
 /**
  * Where the track is, so roads can meet it at a level crossing: road stations within `halfWidth` of a
  * track centre line are pinned to `level` (the track formation) and the grade leads up to them.
  */
 export interface TrackPins { points: Vec2[]; halfWidth: number; level: number }
+/** Several groups of pins (track crossings, road junctions), each with its own level. */
+export type Pins = TrackPins | TrackPins[];
 
 /** Default steepest grade for a road (rise per run); each road can set its own. */
 export const ROAD_MAX_GRADE = 0.08;
@@ -63,7 +66,7 @@ function median(v: number[]): number {
 }
 
 /** Level the ground inside a polygon; outside it, banks at the bank angle lead back to the natural ground. */
-function flattenPolygon(g: HeightGrid, ref: HeightGrid, a: Area, blend: number, tanB: number, span: number) {
+function flattenPolygon(g: HeightGrid, ref: HeightGrid, a: Area, blend: number, tanB: number, span: number, bed: Uint8Array) {
   const poly = areaPath(a);
   if (poly.length < 3) return;
   const pad = bankReach(span, tanB, blend) + g.cell;
@@ -81,9 +84,9 @@ function flattenPolygon(g: HeightGrid, ref: HeightGrid, a: Area, blend: number, 
   const dist = distanceField({ nx, ny, cell: g.cell, x0: g.x0 + w.i0 * g.cell, y0: g.y0 + w.j0 * g.cell }, [[...poly, poly[0]]], [], pad);
   for (let j = 0; j < ny; j++) for (let i = 0; i < nx; i++) {
     const k = (w.j0 + j) * g.nx + w.i0 + i;
-    if (isIn[j * nx + i]) { g.h[k] = level; continue; }
+    if (isIn[j * nx + i]) { if (!bed[k]) { g.h[k] = level; bed[k] = 1; } continue; }
     const d = dist[j * nx + i];
-    if (Number.isFinite(d)) g.h[k] = bankHeight(g.h[k], level, d, tanB, blend);
+    if (Number.isFinite(d) && !bed[k]) g.h[k] = bankHeight(g.h[k], level, d, tanB, blend); // never bank over another area's bed
   }
 }
 
@@ -94,7 +97,7 @@ function flattenPolygon(g: HeightGrid, ref: HeightGrid, a: Area, blend: number, 
  * amount instead of the road lagging behind the ground. A short moving average smooths the result
  * (averaging keeps it within the grade).
  */
-export function roadProfile(g: HeightGrid, a: Area, step: number, pins?: TrackPins): { s: number[]; z: number[] } {
+export function roadProfile(g: HeightGrid, a: Area, step: number, pins?: Pins): { s: number[]; z: number[] } {
   const pts = roadLine(a), L = polylineLength(pts);
   const n = Math.max(2, Math.ceil(L / step) + 1);
   const s: number[] = [], raw: number[] = [];
@@ -117,7 +120,7 @@ export function roadProfile(g: HeightGrid, a: Area, step: number, pins?: TrackPi
   // a light smoothing (about one road width) just takes out grid noise; the grade limit does the rest
   const r = Math.max(1, Math.round((0.5 * corridor(a).road) / (L / (n - 1) || 1)));
   const z = mid.map((_, k) => { let sum = 0, c = 0; for (let m = Math.max(0, k - r); m <= Math.min(n - 1, k + r); m++) { sum += mid[m]; c++; } return sum / c; });
-  if (pins?.points.length) pinToTrack(a, s, z, gr, pins);
+  if (pins) pinToTrack(a, s, z, gr, Array.isArray(pins) ? pins : [pins]);
   return { s, z };
 }
 
@@ -133,21 +136,43 @@ function stationPoint(pts: Vec2[], at: number): Vec2 {
 }
 
 /**
- * Level crossings: stations on the track are held at the formation, and the rest of the profile is
- * clamped to within the grade of them (the tightest cone from any pin), so the road ramps to the rails.
+ * Pinned stations (level crossings with the track, junctions with other roads) are held at their
+ * pin's level, and the rest of the profile is clamped to within the grade of them (the tightest cone
+ * from any pin), so the road ramps to the rails or to the road it meets.
  */
-function pinToTrack(a: Area, s: number[], z: number[], gr: number, pins: TrackPins) {
-  const n = s.length, r2 = pins.halfWidth * pins.halfWidth;
-  const pinned = s.map((at) => { const [x, y] = stationPoint(roadLine(a), at); return pins.points.some((p) => (p[0] - x) ** 2 + (p[1] - y) ** 2 < r2); });
-  if (!pinned.some(Boolean)) return;
-  const hi = s.map((_, k) => (pinned[k] ? pins.level : Infinity)), lo = s.map((_, k) => (pinned[k] ? pins.level : -Infinity));
+function pinToTrack(a: Area, s: number[], z: number[], gr: number, groups: TrackPins[]) {
+  const n = s.length, line = roadLine(a);
+  const at = s.map((d) => stationPoint(line, d));
+  // each station takes the level of the nearest pin point within that pin's reach
+  const lvl: (number | undefined)[] = s.map(() => undefined), best = s.map(() => Infinity);
+  for (const g of groups) {
+    if (!g.points.length) continue;
+    const r2 = g.halfWidth * g.halfWidth;
+    at.forEach(([x, y], k) => {
+      for (const p of g.points) { const d2 = (p[0] - x) ** 2 + (p[1] - y) ** 2; if (d2 < r2 && d2 < best[k]) { best[k] = d2; lvl[k] = g.level; } }
+    });
+  }
+  if (!lvl.some((v) => v !== undefined)) return;
+  const hi = lvl.map((v) => v ?? Infinity), lo = lvl.map((v) => v ?? -Infinity);
   for (let k = 1; k < n; k++) { const d = gr * (s[k] - s[k - 1]); hi[k] = Math.min(hi[k], hi[k - 1] + d); lo[k] = Math.max(lo[k], lo[k - 1] - d); }
   for (let k = n - 2; k >= 0; k--) { const d = gr * (s[k + 1] - s[k]); hi[k] = Math.min(hi[k], hi[k + 1] + d); lo[k] = Math.max(lo[k], lo[k + 1] - d); }
   for (let k = 0; k < n; k++) z[k] = Math.min(hi[k], Math.max(lo[k], z[k]));
+  // Pins too far apart in height for the road's grade can't all be met within it: there the road
+  // runs straight from one pinned level to the next (steeper than its grade) rather than breaking.
+  let prev = -1;
+  for (let k = 0; k < n; k++) {
+    if (lvl[k] === undefined) continue;
+    if (prev >= 0 && k - prev > 1) {
+      let clash = false;
+      for (let m = prev + 1; m < k; m++) if (hi[m] < lo[m] - 1e-9) { clash = true; break; }
+      if (clash) for (let m = prev + 1; m < k; m++) z[m] = lvl[prev]! + ((lvl[k]! - lvl[prev]!) * (s[m] - s[prev])) / (s[k] - s[prev]);
+    }
+    prev = k;
+  }
 }
 
 /** Deepest cut into and highest fill above the natural ground along a road's centre line (mm). */
-export function roadEarthworks(g: HeightGrid, a: Area, pins?: TrackPins): { cut: number; fill: number } {
+export function roadEarthworks(g: HeightGrid, a: Area, pins?: Pins): { cut: number; fill: number } {
   if (a.shape !== 'path' || a.pts.length < 2 || !a.flatten) return { cut: 0, fill: 0 };
   const prof = roadProfile(g, a, Math.max(1, g.cell), pins);
   let cut = 0, fill = 0;
@@ -177,10 +202,9 @@ function interp(prof: { s: number[]; z: number[] }, at: number): number {
 }
 
 /** Grade a road (and its sidewalks) to its profile; banks at the bank angle lead back to the ground. */
-function flattenRoad(g: HeightGrid, ref: HeightGrid, a: Area, blend: number, ratio: number, tanB: number, span: number, pins?: TrackPins) {
+function flattenRoad(g: HeightGrid, a: Area, prof: { s: number[]; z: number[] }, blend: number, ratio: number, tanB: number, span: number, bed: Uint8Array) {
   if (a.pts.length < 2) return;
   const c = corridor(a, ratio);
-  const prof = roadProfile(ref, a, Math.max(1, g.cell), pins);
   const pad = bankReach(span, tanB, blend) + g.cell;
   const reach = Math.max(c.left, c.right) + pad;
   const line = roadLine(a, ratio);
@@ -192,7 +216,9 @@ function flattenRoad(g: HeightGrid, ref: HeightGrid, a: Area, blend: number, rat
     const half = pr.lateral >= 0 ? c.left : c.right;
     const out = Math.hypot(Math.max(0, Math.abs(pr.lateral) - half), pr.beyond);
     const k = j * g.nx + i, level = interp(prof, pr.s);
-    g.h[k] = bankHeight(g.h[k], level, out, tanB, blend);
+    // (a hair of tolerance: points on the centre line can come out 1e-14 mm "beyond" it)
+    if (out <= 1e-6) { if (!bed[k]) { g.h[k] = level; bed[k] = 1; } } // the road bed; where roads overlap, the leading road's (laid first) stays
+    else if (!bed[k]) g.h[k] = bankHeight(g.h[k], level, out, tanB, blend); // banks never cut another road or plot
   }
 }
 
@@ -214,6 +240,59 @@ export function applyAreas(src: HeightGrid, areas: Area[], blend: number, ratio 
   let lo = Infinity, hi = -Infinity;
   for (const v of src.h) { if (v < lo) lo = v; if (v > hi) hi = v; }
   const span = Math.min(hi - lo + 2 * WATER_DROP, 400); // largest height a bank might have to make up
-  for (const a of todo) { if (a.shape === 'path') flattenRoad(g, ref, a, b, ratio, tanB, span, pins); else flattenPolygon(g, ref, a, b, tanB, span); }
+  const bed = new Uint8Array(g.h.length);
+  // roads first, leading roads before the roads that meet them (the first bed laid in a place stays),
+  // then plots, which never pave over a road
+  const profiles = roadProfiles(ref, todo, ratio, g.cell, pins);
+  for (const id of profiles.keys()) { const a = todo.find((x) => x.id === id); if (a) flattenRoad(g, a, profiles.get(id)!, b, ratio, tanB, span, bed); }
+  for (const a of todo) if (a.shape === 'polygon') flattenPolygon(g, ref, a, b, tanB, span, bed);
   return g;
+}
+
+/**
+ * Every road's height profile, with roads meeting at junctions made to match. At a junction one road
+ * leads: the one that carries on through a T, or the one drawn first where roads cross or join. The
+ * leading road keeps its own profile; the other takes its heights from the leading road's surface
+ * wherever the two overlap (the leading road's level at the nearest point of its centre line), so the
+ * two surfaces meet exactly and drawing a road never reshapes the ones it meets. Roads are worked out
+ * leaders first; if two roads lead each other (a loop of T-junctions) the loop is cut.
+ */
+export function roadProfiles(ref: HeightGrid, areas: Area[], ratio: number, cell: number, pins?: Pins): Map<string, { s: number[]; z: number[] }> {
+  const step = Math.max(1, cell);
+  const roads = areas.filter((a) => a.shape === 'path' && a.pts.length >= 2);
+  const base = pins ? (Array.isArray(pins) ? pins : [pins]) : [];
+  const js = roadJunctions(roads.filter((a) => a.flatten), ratio);
+  const byId = new Map(roads.map((a) => [a.id, a]));
+  const order = new Map(roads.map((a, i) => [a.id, i]));
+  // who each road follows, and where
+  const follows = new Map<string, { lead: string; at: Vec2; radius: number }[]>();
+  for (const j of js) {
+    if (!j.roads.every((id) => byId.has(id))) continue;
+    const lead = j.kind === 'tee' && j.main ? j.main : [...j.roads].sort((x, y) => order.get(x)! - order.get(y)!)[0];
+    for (const id of j.roads) if (id !== lead) follows.set(id, [...(follows.get(id) ?? []), { lead, at: j.at, radius: j.radius }]);
+  }
+  const out = new Map<string, { s: number[]; z: number[] }>();
+  const busy = new Set<string>();
+  const profileOf = (id: string): { s: number[]; z: number[] } => {
+    const done = out.get(id); if (done) return done;
+    const a = byId.get(id)!;
+    busy.add(id);
+    const extra: TrackPins[] = [];
+    for (const f of follows.get(id) ?? []) {
+      if (busy.has(f.lead)) continue; // a loop: leave this junction to the other road
+      const lead = byId.get(f.lead)!, lp = profileOf(f.lead), line = roadLine(lead, ratio), c = corridor(lead, ratio);
+      const half = Math.max(c.left, c.right);
+      // the leading road's surface round the junction, as pins every couple of millimetres
+      const at = projectOnPolyline(line, f.at[0], f.at[1]).s, reach = f.radius + half;
+      for (let d = Math.max(0, at - reach); d <= Math.min(lp.s[lp.s.length - 1], at + reach); d += Math.max(1, step)) {
+        extra.push({ points: [stationPoint(line, d)], halfWidth: half, level: interp(lp, d) });
+      }
+    }
+    const prof = roadProfile(ref, a, step, [...base, ...extra]);
+    busy.delete(id);
+    out.set(id, prof);
+    return prof;
+  };
+  for (const a of roads) profileOf(a.id);
+  return out;
 }

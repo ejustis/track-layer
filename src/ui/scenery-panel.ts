@@ -4,6 +4,7 @@ import { el, h3, hint, numRow, textRow, selRow, chkRow, btn } from './forms';
 import { roadLine, Area, AreaKind, AREA_KINDS, Sidewalks, areaSize, areaOutline, laneWidth, sidewalkDefault, corridor, polylineLength, signedArea } from '../scenery/areas';
 import { coverage, kindOrder } from '../scenery/checks';
 import { roadEarthworks, ROAD_MAX_GRADE } from '../scenery/flatten';
+import { roadJunctions, Junction } from '../scenery/junctions';
 import { uid, Vec2, Vec3 } from '../core';
 import type { PlacedModel } from '../project/types';
 import { modelFootprint } from './modelutil';
@@ -58,7 +59,7 @@ export function sceneryTab(h: SceneryHost): Nodes {
       kb('water', 'Water'), kb('field', 'Field'), kb('other', 'Other')),
     hint(!drawing ? 'Pick a kind, then draw on the 2D plan. Roads, water and foliage are smooth curves; buildings, fields and others have straight sides.'
       : AREA_KINDS[ed.areaKind].shape === 'path'
-        ? 'Click along the road’s centre line; drag as you click to bend it. Double-click or Enter finishes, Backspace removes the last point, Esc stops drawing.'
+        ? 'Click along the road’s centre line; drag as you click to bend it. Points snap to other roads: end on another road’s end to join them, or on its side for a T-junction; draw across one for a crossroads. Double-click or Enter finishes, Esc stops drawing.'
         : AREA_KINDS[ed.areaKind].curve
           ? 'Drag to sketch the outline freehand, or click points (drag as you click to bend the curve) and click the first point to close it. Esc stops drawing.'
           : 'Drag a rectangle, or click corners one by one and double-click (or click the first corner) to close the shape. Points snap to the track, the board and other areas. Esc stops drawing.'),
@@ -73,6 +74,12 @@ export function sceneryTab(h: SceneryHost): Nodes {
   const sel = app.selection?.kind === 'area' ? areas.find((x) => x.id === (app.selection as { id: string }).id) : undefined;
   const selModel = app.selection?.kind === 'model' ? models.find((x) => x.id === (app.selection as { id: string }).id) : undefined;
   const total = areas.length + models.length;
+  const junctions = roadJunctions(areas, ratio);
+  const nameOf = (id: string) => areas.find((a) => a.id === id)?.name ?? '?';
+  const meets = (a: Area) => junctions.filter((j) => j.roads.includes(a.id)).map((j: Junction) => {
+    const other = nameOf(j.roads.find((id) => id !== a.id)!);
+    return j.kind === 'join' ? `joins ${other}` : j.kind === 'cross' ? `crosses ${other}` : j.main === a.id ? `${other} meets it (T)` : `meets ${other} (T)`;
+  });
   out.push(h3(`Scenery (${total})`));
   if (!total) out.push(el('div', { class: 'muted' }, 'Nothing planned yet. Pick a kind above and draw on the 2D plan, or import a model.'));
   for (const k of kindOrder) {
@@ -90,6 +97,7 @@ export function sceneryTab(h: SceneryHost): Nodes {
           el('strong', {}, a.name), el('div', { class: 'muted' }, a.shape === 'path'
             ? `${(polylineLength(roadLine(a, ratio)) / 10).toFixed(0)} cm long · ${(corridor(a, ratio).left + corridor(a, ratio).right).toFixed(0)} mm wide${a.flatten ? ' · graded' : ''}`
             : `${sizeText(areaSize(a, ratio), ratio)}${a.flatten ? ' · flattened' : ''}`),
+          a.shape === 'path' && meets(a).length ? el('div', { class: 'muted' }, meets(a).join(' · ')) : null,
           worst && worst.level !== 'info' ? el('div', { class: `issue ${worst.level}` }, worst.text) : null,
           a.shape === 'path' && earthworksBig(roadEarthworks(app.terrain, a), ratio) ? el('div', { class: 'issue warn' }, deepText(a, roadEarthworks(app.terrain, a))) : null);
       })));

@@ -71,22 +71,27 @@ export function drawAssemblyMap(ctx: CanvasRenderingContext2D | OffscreenCanvasR
     ctx.strokeStyle = '#7a8796'; ctx.lineWidth = 1.5;
     for (const r of t.rings) { poly(r); ctx.stroke(); }
   });
-  // scenery areas
+  // scenery areas: plots, then every road's sidewalk band, then every carriageway on top, so roads
+  // that meet merge into one surface
+  const ratioM = getCatalog(p.scale).ratio;
+  const roadsM = (p.areas ?? []).filter((a) => a.shape === 'path' && a.pts.length >= 2);
   for (const a of p.areas ?? []) {
-    if (a.pts.length < (a.shape === 'path' ? 2 : 3)) continue;
+    if (a.shape !== 'polygon' || a.pts.length < 3) continue;
     const col = AREA_KINDS[a.kind].color;
-    if (a.shape === 'path') {
-      const c = corridor(a, getCatalog(p.scale).ratio);
-      ctx.strokeStyle = '#cfc9bd'; ctx.lineWidth = Math.max(1, (c.left + c.right) * s); ctx.lineCap = 'butt';
-      const rl = roadLine(a, getCatalog(p.scale).ratio);
-      const mid = offsetPolyline(rl, (c.left - c.right) / 2);
-      ctx.beginPath(); mid.forEach(([x, y], i) => (i ? ctx.lineTo(X(x), Y(y)) : ctx.moveTo(X(x), Y(y)))); ctx.stroke();
-      ctx.strokeStyle = col; ctx.lineWidth = Math.max(1, c.road * s);
-      ctx.beginPath(); rl.forEach(([x, y], i) => (i ? ctx.lineTo(X(x), Y(y)) : ctx.moveTo(X(x), Y(y)))); ctx.stroke();
-    } else {
-      poly(areaPath(a)); ctx.globalAlpha = 0.45; ctx.fillStyle = col; ctx.fill(); ctx.globalAlpha = 1;
-      ctx.strokeStyle = col; ctx.lineWidth = 1.5; ctx.stroke();
-    }
+    poly(areaPath(a)); ctx.globalAlpha = 0.45; ctx.fillStyle = col; ctx.fill(); ctx.globalAlpha = 1;
+    ctx.strokeStyle = col; ctx.lineWidth = 1.5; ctx.stroke();
+  }
+  const strokeLine = (pts: Vec2[]) => { ctx.beginPath(); pts.forEach(([x, y], i) => (i ? ctx.lineTo(X(x), Y(y)) : ctx.moveTo(X(x), Y(y)))); ctx.stroke(); };
+  ctx.lineCap = 'butt'; ctx.lineJoin = 'round';
+  for (const a of roadsM) {
+    const c = corridor(a, ratioM);
+    if (!c.sidewalk) continue;
+    ctx.strokeStyle = '#cfc9bd'; ctx.lineWidth = Math.max(1, (c.left + c.right) * s);
+    strokeLine(offsetPolyline(roadLine(a, ratioM), (c.left - c.right) / 2));
+  }
+  for (const a of roadsM) {
+    ctx.strokeStyle = AREA_KINDS[a.kind].color; ctx.lineWidth = Math.max(1, corridor(a, ratioM).road * s);
+    strokeLine(roadLine(a, ratioM));
   }
   ctx.font = `${Math.max(10, Math.round(15 * o.width / 2400))}px sans-serif`; ctx.fillStyle = '#333'; ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
   for (const a of p.areas ?? []) if (a.pts.length >= 2) { const [lx, ly] = labelPoint(a); ctx.fillText(a.name, X(lx), Y(ly)); }

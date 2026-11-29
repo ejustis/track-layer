@@ -12,9 +12,10 @@ import { unpackMesh } from '../project/store';
 import { transformPoint } from './modelutil';
 import type { Part } from '../pipeline/build';
 import { sample, HeightGrid } from '../terrain/heightgrid';
-import { AREA_KINDS, AreaKind, corridor as roadCorridor, offsetPolyline, centroid, roadLine, areaPath } from '../scenery/areas';
+import { AREA_KINDS, AreaKind, corridor as roadCorridor, offsetPolyline, centroid, roadLine, areaPath, projectOnPolyline } from '../scenery/areas';
 import type { Vec2 } from '../core';
 import type { TrainSim } from '../sim/sim';
+import { roadJunctions } from '../scenery/junctions';
 import type { VehiclePose } from '../sim/train';
 import { segPoseAt, segLength } from '../track/geometry';
 
@@ -286,20 +287,28 @@ export class View3D {
         if (a.shape === 'path') {
           const c = roadCorridor(a, ratio);
           const center = densify(roadLine(a, ratio), 4);
-          const strip = (o0: number, o1: number, lift: number, color: THREE.Color) => {
-            const L = offsetPolyline(center, o0), R = offsetPolyline(center, o1);
+          // other roads' carriageways: a sidewalk stops where it would run across one
+          const others = areas.filter((o) => o.shape === 'path' && o.id !== a.id && o.pts.length >= 2).map((o) => ({ line: roadLine(o, ratio), half: roadCorridor(o, ratio).road / 2 }));
+          const onOtherRoad = (x: number, y: number) => others.some((o) => { const pr = projectOnPolyline(o.line, x, y); return pr.beyond < 0.5 && Math.abs(pr.lateral) < o.half; });
+          const strip = (o0: number, o1: number, lift: number, color: THREE.Color, skipOnRoads = false) => {
+            // three vertices across (both edges and the middle), each draped on the ground a cell inside
+            // the edge, so the surface follows the level bed rather than dipping towards the banks
+            const inset = Math.min(grid.cell * 1.5, Math.abs(o0 - o1) / 4), dir = Math.sign(o0 - o1) || 1;
+            const L = offsetPolyline(center, o0), M = offsetPolyline(center, (o0 + o1) / 2), R = offsetPolyline(center, o1);
+            const Ls = offsetPolyline(center, o0 - dir * inset), Rs = offsetPolyline(center, o1 + dir * inset);
             const pos: number[] = [], idx: number[] = [];
+            const skip = center.map((_, i) => skipOnRoads && others.length > 0 && (onOtherRoad(L[i][0], L[i][1]) || onOtherRoad(R[i][0], R[i][1])));
             center.forEach((_, i) => {
-              pos.push(L[i][0], L[i][1], sample(grid, L[i][0], L[i][1]) + lift, R[i][0], R[i][1], sample(grid, R[i][0], R[i][1]) + lift);
-              if (i) { const b = (i - 1) * 2; idx.push(b, b + 1, b + 3, b, b + 3, b + 2); }
+              pos.push(L[i][0], L[i][1], sample(grid, Ls[i][0], Ls[i][1]) + lift, M[i][0], M[i][1], sample(grid, M[i][0], M[i][1]) + lift, R[i][0], R[i][1], sample(grid, Rs[i][0], Rs[i][1]) + lift);
+              if (i && !skip[i] && !skip[i - 1]) { const b = (i - 1) * 3; idx.push(b, b + 1, b + 4, b, b + 4, b + 3, b + 1, b + 2, b + 5, b + 1, b + 5, b + 4); }
             });
             const geo = new THREE.BufferGeometry(); geo.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3)); geo.setIndex(idx); geo.computeVertexNormals();
             const m = new THREE.Mesh(geo, mat(color)); m.userData = { kind: 'area', id: a.id, name: a.name }; g.add(m);
           };
           strip(c.road / 2, -c.road / 2, 0.3, colorOf('road'));
           const s = a.sidewalks ?? 'none', sw = colorOf('sidewalk'), curb = 0.6 * k160;
-          if (s === 'left' || s === 'both') strip(c.road / 2 + c.sidewalk, c.road / 2, curb, sw);
-          if (s === 'right' || s === 'both') strip(-c.road / 2, -c.road / 2 - c.sidewalk, curb, sw);
+          if (s === 'left' || s === 'both') strip(c.road / 2 + c.sidewalk, c.road / 2, curb, sw, true);
+          if (s === 'right' || s === 'both') strip(-c.road / 2, -c.road / 2 - c.sidewalk, curb, sw, true);
           continue;
         }
         // polygon: triangulate, subdivide and drape
@@ -323,6 +332,32 @@ export class View3D {
           block.userData = { kind: 'area', id: a.id, name: a.name }; g.add(block);
         }
         if (a.kind === 'foliage') scatterTrees(outline, 18 * k160, grid, k160, trees, (a.id.charCodeAt(a.id.length - 1) * 7919) % 100000);
+      }
+      // pave each junction: a disc reaching the corners where the roads' edges meet, which neither road's
+      // own surface covers
+      const roadsHere = areas.filter((r) => r.shape === 'path' && r.pts.length >= 2);
+      for (const j of roadJunctions(roadsHere, ratio)) {
+        const half = (id: string) => { const r = roadsHere.find((x) => x.id === id); return r ? roadCorridor(r, ratio).road / 2 : 0; };
+        let R: number, c: Vec2 = j.at;
+        if (j.kind === 'tee' && j.main) {
+          // the mouth's corners sit `bh` either side of the side road, `mh` out from the main road's centre;
+          // centring the disc t = bh²/4mh into the side road reaches them without crossing the far edge
+          const side = j.roads.find((id) => id !== j.main)!, mh = half(j.main), bh = half(side);
+          const sl = roadLine(roadsHere.find((x) => x.id === side)!, ratio);
+          const near = Math.hypot(sl[0][0] - j.at[0], sl[0][1] - j.at[1]) < Math.hypot(sl[sl.length - 1][0] - j.at[0], sl[sl.length - 1][1] - j.at[1]);
+          const q = near ? sl[Math.min(3, sl.length - 1)] : sl[Math.max(0, sl.length - 4)];
+          const dx = q[0] - j.at[0], dy = q[1] - j.at[1], L = Math.hypot(dx, dy) || 1, t = (bh * bh) / (4 * Math.max(mh, 1e-3)) + 0.5;
+          c = [j.at[0] + (dx / L) * t, j.at[1] + (dy / L) * t];
+          R = mh + t;
+        } else {
+          const hs = j.roads.map(half).sort((x, y) => y - x);
+          R = j.kind === 'cross' ? Math.hypot(hs[0] ?? 0, hs[1] ?? 0) : hs[0] ?? 0; // a join only needs its own width
+        }
+        const disc = new THREE.CircleGeometry(R, 40);
+        const pos = disc.getAttribute('position') as THREE.BufferAttribute;
+        for (let i = 0; i < pos.count; i++) { const x = pos.getX(i) + c[0], y = pos.getY(i) + c[1]; pos.setXYZ(i, x, y, sample(grid, x, y) + 0.32); }
+        disc.computeVertexNormals();
+        const m = new THREE.Mesh(disc, mat(colorOf('road'))); m.userData = { kind: 'area', id: j.roads[0], name: 'junction' }; g.add(m);
       }
       if (trees.length) {
         const n = Math.min(trees.length, 4000);
