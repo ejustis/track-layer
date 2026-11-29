@@ -1,7 +1,7 @@
 import { describe, it, expect } from 'vitest';
 import { makeGrid, sample, slopeAt } from '../src/terrain/heightgrid';
 import { applyAreas, roadProfile, roadEarthworks, ROAD_MAX_GRADE } from '../src/scenery/flatten';
-import { Area, newArea, corridor, areaOutline, areaSize, projectOnPolyline, offsetPolyline } from '../src/scenery/areas';
+import { Area, newArea, corridor, areaOutline, areaSize, projectOnPolyline, offsetPolyline, roadLine, roundCorners, signedArea } from '../src/scenery/areas';
 import { areaIssues, polygonsOverlap, coverage } from '../src/scenery/checks';
 import { fitTerrain, defaultFit, levelsFor } from '../src/terrain/fit';
 import { getCatalog } from '../src/catalog/catalog';
@@ -145,6 +145,51 @@ describe('roads and the track fit', () => {
     const tunnels = [{ id: 't', x: 340, y: 100, rot: 0, length: 300, width: 120 }];
     const r = fitTerrain(N, plateau(), track(), fit, tunnels, [road]);
     expect(sample(r.grid, 340, 100)).toBeGreaterThanOrEqual(lv.boreTop + fit.roofMin - 0.5);
+  });
+});
+
+describe('road bends', () => {
+  /** True when an offset edge never runs backwards along the centre line (split into 4 mm steps, as the 3D view does). */
+  const noFold = (raw: [number, number][], d: number) => {
+    const line: [number, number][] = [raw[0]];
+    for (let i = 1; i < raw.length; i++) { const a = raw[i - 1], b = raw[i], k = Math.max(1, Math.ceil(Math.hypot(b[0] - a[0], b[1] - a[1]) / 4)); for (let j = 1; j <= k; j++) line.push([a[0] + ((b[0] - a[0]) * j) / k, a[1] + ((b[1] - a[1]) * j) / k]); }
+    const e = offsetPolyline(line, d);
+    for (let i = 1; i < line.length; i++) {
+      const tx = line[i][0] - line[i - 1][0], ty = line[i][1] - line[i - 1][1];
+      if ((e[i][0] - e[i - 1][0]) * tx + (e[i][1] - e[i - 1][1]) * ty < -1e-9) return false;
+    }
+    return true;
+  };
+  const cases: [string, [number, number][]][] = [
+    ['a right angle', [[0, 0], [200, 0], [200, 200]]],
+    ['a hairpin', [[0, 0], [200, 0], [20, 120]]],
+    ['a hairpin tighter than the road is wide', [[0, 0], [200, 0], [20, 40]]],
+    ['a zig-zag', [[0, 0], [150, 0], [60, 90], [220, 120]]],
+  ];
+  for (const [name, pts] of cases) it(`keeps both edges and sidewalks unfolded on ${name}`, () => {
+    const road: Area = { ...newArea('r', 'road', pts, 160, 1, 2), sidewalks: 'both', sidewalkWidth: 10 };
+    const c = corridor(road), line = roadLine(road) as [number, number][];
+    expect(line[0]).toEqual(pts[0]); expect(line[line.length - 1]).toEqual(pts[pts.length - 1]);
+    for (const d of [c.left, -c.right, c.road / 2, -c.road / 2]) expect(noFold(line, d)).toBe(true);
+  });
+  it('gives a well-rounded bend an outline with the road’s full area', () => {
+    const road: Area = { ...newArea('r', 'road', [[0, 0], [200, 0], [200, 200]], 160, 1, 2), sidewalks: 'both', sidewalkWidth: 10 };
+    expect(Math.abs(signedArea(areaOutline(road))) / areaSize(road)).toBeCloseTo(1, 1);
+  });
+  it('rounding keeps the bend radius wider than the road', () => {
+    const road = newArea('r', 'road', [[0, 0], [200, 0], [200, 200]], 160, 1, 2);
+    const line = roadLine(road);
+    // three consecutive arc points give the radius
+    const [a, b, c] = [line[2], line[3], line[4]];
+    const ab = Math.hypot(b[0] - a[0], b[1] - a[1]), bc = Math.hypot(c[0] - b[0], c[1] - b[1]), ca = Math.hypot(a[0] - c[0], a[1] - c[1]);
+    const R = (ab * bc * ca) / (4 * Math.abs(signedArea([a, b, c])));
+    expect(R).toBeGreaterThan(corridor(road).left);
+  });
+  it('rounds a corner with the asked radius and keeps straight runs straight', () => {
+    const r = roundCorners([[0, 0], [100, 0], [100, 100]], 30);
+    // every arc point is 30 mm from the arc centre (70, 30)
+    for (const [x, y] of r.slice(1, -1)) expect(Math.hypot(x - 70, y - 30)).toBeCloseTo(30, 6);
+    expect(roundCorners([[0, 0], [50, 0], [100, 0]], 30)).toEqual([[0, 0], [50, 0], [100, 0]]);
   });
 });
 

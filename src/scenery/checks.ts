@@ -1,7 +1,7 @@
 import { Vec2, pointInPolygon, distToSegment, polygonArea } from '../core';
 import type { WorldPiece } from '../track/layout';
 import { sampleSeg } from '../track/geometry';
-import { Area, AreaKind, AREA_KINDS, areaOutline, areaSize, projectOnPolyline, corridor } from './areas';
+import { Area, AreaKind, AREA_KINDS, areaOutline, areaSize, projectOnPolyline, corridor, roadLine } from './areas';
 
 export interface AreaIssue { area: string; level: 'bad' | 'warn' | 'info'; text: string }
 
@@ -42,7 +42,8 @@ export function areaIssues(areas: Area[], wps: WorldPiece[], board: Vec2[][], ro
     let onTrack = false;
     if (a.shape === 'path') {
       const c = corridor(a, ratio);
-      onTrack = track.some(([x, y]) => { const pr = projectOnPolyline(a.pts, x, y); return pr.beyond < half && Math.abs(pr.lateral) < (pr.lateral >= 0 ? c.left : c.right) + half; });
+      const line = roadLine(a, ratio);
+      onTrack = track.some(([x, y]) => { const pr = projectOnPolyline(line, x, y); return pr.beyond < half && Math.abs(pr.lateral) < (pr.lateral >= 0 ? c.left : c.right) + half; });
     } else onTrack = track.some((p) => signedDist(p, outline) < half);
     if (onTrack) {
       if (a.kind === 'road') out.push({ area: a.id, level: 'info', text: `${a.name} crosses the track (level crossing)` });

@@ -12,7 +12,7 @@ import { unpackMesh } from '../project/store';
 import { transformPoint } from './modelutil';
 import type { Part } from '../pipeline/build';
 import { sample, HeightGrid } from '../terrain/heightgrid';
-import { AREA_KINDS, AreaKind, corridor as roadCorridor, offsetPolyline, centroid } from '../scenery/areas';
+import { AREA_KINDS, AreaKind, corridor as roadCorridor, offsetPolyline, centroid, roadLine } from '../scenery/areas';
 import type { Vec2 } from '../core';
 import type { TrainSim } from '../sim/sim';
 import type { VehiclePose } from '../sim/train';
@@ -285,7 +285,7 @@ export class View3D {
         if (a.pts.length < (a.shape === 'path' ? 2 : 3)) continue;
         if (a.shape === 'path') {
           const c = roadCorridor(a, ratio);
-          const center = densify(a.pts, 4);
+          const center = densify(roadLine(a, ratio), 4);
           const strip = (o0: number, o1: number, lift: number, color: THREE.Color) => {
             const L = offsetPolyline(center, o0), R = offsetPolyline(center, o1);
             const pos: number[] = [], idx: number[] = [];

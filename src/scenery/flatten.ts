@@ -1,7 +1,7 @@
 import type { Vec2 } from '../core';
 import { HeightGrid, cloneGrid, sample } from '../terrain/heightgrid';
 import { distanceField } from '../terrain/distance';
-import { Area, WATER_DROP, corridor, offsetPolyline, polylineLength, projectOnPolyline } from './areas';
+import { Area, WATER_DROP, corridor, offsetPolyline, polylineLength, projectOnPolyline, roadLine } from './areas';
 
 /**
  * Where the track is, so roads can meet it at a level crossing: road stations within `halfWidth` of a
@@ -95,7 +95,7 @@ function flattenPolygon(g: HeightGrid, ref: HeightGrid, a: Area, blend: number, 
  * (averaging keeps it within the grade).
  */
 export function roadProfile(g: HeightGrid, a: Area, step: number, pins?: TrackPins): { s: number[]; z: number[] } {
-  const pts = a.pts, L = polylineLength(pts);
+  const pts = roadLine(a), L = polylineLength(pts);
   const n = Math.max(2, Math.ceil(L / step) + 1);
   const s: number[] = [], raw: number[] = [];
   let seg = 1, acc = 0;
@@ -138,7 +138,7 @@ function stationPoint(pts: Vec2[], at: number): Vec2 {
  */
 function pinToTrack(a: Area, s: number[], z: number[], gr: number, pins: TrackPins) {
   const n = s.length, r2 = pins.halfWidth * pins.halfWidth;
-  const pinned = s.map((at) => { const [x, y] = stationPoint(a.pts, at); return pins.points.some((p) => (p[0] - x) ** 2 + (p[1] - y) ** 2 < r2); });
+  const pinned = s.map((at) => { const [x, y] = stationPoint(roadLine(a), at); return pins.points.some((p) => (p[0] - x) ** 2 + (p[1] - y) ** 2 < r2); });
   if (!pinned.some(Boolean)) return;
   const hi = s.map((_, k) => (pinned[k] ? pins.level : Infinity)), lo = s.map((_, k) => (pinned[k] ? pins.level : -Infinity));
   for (let k = 1; k < n; k++) { const d = gr * (s[k] - s[k - 1]); hi[k] = Math.min(hi[k], hi[k - 1] + d); lo[k] = Math.max(lo[k], lo[k - 1] - d); }
@@ -157,9 +157,10 @@ export function roadEarthworks(g: HeightGrid, a: Area, pins?: TrackPins): { cut:
 
 function rawAt(g: HeightGrid, a: Area, at: number): number {
   let acc = 0;
-  for (let i = 1; i < a.pts.length; i++) {
-    const p = a.pts[i - 1], q = a.pts[i], L = Math.hypot(q[0] - p[0], q[1] - p[1]);
-    if (acc + L >= at || i === a.pts.length - 1) { const t = Math.max(0, Math.min(1, (at - acc) / (L || 1))); return sample(g, p[0] + (q[0] - p[0]) * t, p[1] + (q[1] - p[1]) * t); }
+  const pts = roadLine(a);
+  for (let i = 1; i < pts.length; i++) {
+    const p = pts[i - 1], q = pts[i], L = Math.hypot(q[0] - p[0], q[1] - p[1]);
+    if (acc + L >= at || i === pts.length - 1) { const t = Math.max(0, Math.min(1, (at - acc) / (L || 1))); return sample(g, p[0] + (q[0] - p[0]) * t, p[1] + (q[1] - p[1]) * t); }
     acc += L;
   }
   return sample(g, a.pts[0][0], a.pts[0][1]);
@@ -182,10 +183,11 @@ function flattenRoad(g: HeightGrid, ref: HeightGrid, a: Area, blend: number, rat
   const prof = roadProfile(ref, a, Math.max(1, g.cell), pins);
   const pad = bankReach(span, tanB, blend) + g.cell;
   const reach = Math.max(c.left, c.right) + pad;
-  const w = window(g, [...offsetPolyline(a.pts, c.left), ...offsetPolyline(a.pts, -c.right)], pad);
+  const line = roadLine(a, ratio);
+  const w = window(g, [...offsetPolyline(line, c.left), ...offsetPolyline(line, -c.right)], pad);
   for (let j = w.j0; j <= w.j1; j++) for (let i = w.i0; i <= w.i1; i++) {
     const x = g.x0 + i * g.cell, y = g.y0 + j * g.cell;
-    const pr = projectOnPolyline(a.pts, x, y);
+    const pr = projectOnPolyline(line, x, y);
     if (pr.d2 > reach * reach) continue;
     const half = pr.lateral >= 0 ? c.left : c.right;
     const out = Math.hypot(Math.max(0, Math.abs(pr.lateral) - half), pr.beyond);

@@ -7,7 +7,7 @@ import { time } from '../perf';
 import type { TurnoutDef } from '../catalog/catalog';
 import { modelFootprint } from './modelutil';
 import { insideTunnel, levelsFor } from '../terrain/fit';
-import { AreaKind, AREA_KINDS, newArea, dedupe, corridor, offsetPolyline, labelPoint, areaOutline } from '../scenery/areas';
+import { AreaKind, AREA_KINDS, newArea, dedupe, corridor, offsetPolyline, labelPoint, areaOutline, roadLine } from '../scenery/areas';
 import { areaIssues, AreaIssue } from '../scenery/checks';
 
 export type Tool = 'select' | 'place' | 'measure' | 'brush' | 'tunnel' | 'area';
@@ -606,18 +606,18 @@ export class Editor2D {
       const col = areaC(ar.kind);
       ctx.lineJoin = 'round'; ctx.lineCap = 'butt';
       if (ar.shape === 'path') {
-        const c = corridor(ar, cat.ratio);
+        const c = corridor(ar, cat.ratio), rl = roadLine(ar, cat.ratio);
         ctx.lineCap = 'butt';
         if (c.sidewalk) {
           const sideways = ar.sidewalks ?? 'none';
           ctx.strokeStyle = sidewalkC; ctx.lineWidth = Math.max(1, c.sidewalk * this.scale);
-          if (sideways === 'left' || sideways === 'both') { line(offsetPolyline(ar.pts, c.road / 2 + c.sidewalk / 2)); ctx.stroke(); }
-          if (sideways === 'right' || sideways === 'both') { line(offsetPolyline(ar.pts, -(c.road / 2 + c.sidewalk / 2))); ctx.stroke(); }
+          if (sideways === 'left' || sideways === 'both') { line(offsetPolyline(rl, c.road / 2 + c.sidewalk / 2)); ctx.stroke(); }
+          if (sideways === 'right' || sideways === 'both') { line(offsetPolyline(rl, -(c.road / 2 + c.sidewalk / 2))); ctx.stroke(); }
         }
-        line(ar.pts); ctx.strokeStyle = col; ctx.lineWidth = Math.max(2, c.road * this.scale); ctx.stroke();
+        line(rl); ctx.strokeStyle = col; ctx.lineWidth = Math.max(2, c.road * this.scale); ctx.stroke();
         ctx.strokeStyle = marking; ctx.lineWidth = Math.max(1, 0.6 * this.scale);
-        if ((ar.lanes ?? 2) === 2) { ctx.setLineDash([3 * this.scale, 3 * this.scale]); line(ar.pts); ctx.stroke(); ctx.setLineDash([]); }
-        else for (const o of [c.road / 2 - 1.5, -(c.road / 2 - 1.5)]) { line(offsetPolyline(ar.pts, o)); ctx.stroke(); }
+        if ((ar.lanes ?? 2) === 2) { ctx.setLineDash([3 * this.scale, 3 * this.scale]); line(rl); ctx.stroke(); ctx.setLineDash([]); }
+        else for (const o of [c.road / 2 - 1.5, -(c.road / 2 - 1.5)]) { line(offsetPolyline(rl, o)); ctx.stroke(); }
         if (sel || badAreas.has(ar.id)) { path(areaOutline(ar, cat.ratio)); ctx.strokeStyle = sel ? accent : trackBad; ctx.lineWidth = 2 * dpr; ctx.stroke(); }
       } else {
         path(ar.pts);

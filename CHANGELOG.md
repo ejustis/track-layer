@@ -11,6 +11,7 @@ All notable changes to Track Landscape Generator. Versions follow [Semantic Vers
   - Roads come in 1-lane (25 mm) and 2-lane (45 mm) N-scale widths, with optional sidewalks on either or both sides.
   - Buildings, roads and water level the printed terrain under them. Banks beside them follow the Fit tab's bank angle, so big height differences become slopes rather than cliffs.
   - Roads balance cutting through rises against building up over dips, with a steepest grade you can set per road (8% by default); the Scenery tab warns when a road needs deep cuts or fills.
+  - Road bends are rounded to a radius wider than the road and its sidewalks, so the road surface no longer creases or folds at sharp corners; the points you click become control points the road curves inside.
   - Roads that cross the track become level crossings, ramping down to the rails at their grade; the track bed and shoulders always stay as fitted, and the track's own cut banks no longer slice through nearby roads or plots.
   - Areas appear in 3D (roads with sidewalks, building blocks, trees), on the assembly map with a colour key, and in a scenery plan in the PDF.
   - Checks warn about buildings or water on the track, overlapping buildings and areas past the board edge; a coverage bar shows how much of the board is planned.

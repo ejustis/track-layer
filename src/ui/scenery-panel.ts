@@ -1,7 +1,7 @@
 import type { App } from './state';
 import type { Editor2D } from './editor2d';
 import { el, h3, hint, numRow, textRow, selRow, chkRow, btn } from './forms';
-import { Area, AreaKind, AREA_KINDS, Sidewalks, areaSize, areaOutline, laneWidth, sidewalkDefault, corridor, polylineLength } from '../scenery/areas';
+import { roadLine, Area, AreaKind, AREA_KINDS, Sidewalks, areaSize, areaOutline, laneWidth, sidewalkDefault, corridor, polylineLength } from '../scenery/areas';
 import { coverage, kindOrder } from '../scenery/checks';
 import { roadEarthworks, ROAD_MAX_GRADE } from '../scenery/flatten';
 import { uid, Vec2, Vec3 } from '../core';
@@ -72,7 +72,7 @@ export function sceneryTab(h: SceneryHost): Nodes {
         const worst = issues.filter((x) => x.area === a.id).sort((x, y) => (x.level === 'bad' ? -1 : y.level === 'bad' ? 1 : 0))[0];
         return el('div', { class: `item ${sel?.id === a.id ? 'selected' : ''}`, onclick: () => { app.select({ kind: 'area', id: a.id }); } },
           el('strong', {}, a.name), el('div', { class: 'muted' }, a.shape === 'path'
-            ? `${(polylineLength(a.pts) / 10).toFixed(0)} cm long · ${(corridor(a, ratio).left + corridor(a, ratio).right).toFixed(0)} mm wide${a.flatten ? ' · graded' : ''}`
+            ? `${(polylineLength(roadLine(a, ratio)) / 10).toFixed(0)} cm long · ${(corridor(a, ratio).left + corridor(a, ratio).right).toFixed(0)} mm wide${a.flatten ? ' · graded' : ''}`
             : `${sizeText(areaSize(a, ratio), ratio)}${a.flatten ? ' · flattened' : ''}`),
           worst && worst.level !== 'info' ? el('div', { class: `issue ${worst.level}` }, worst.text) : null,
           a.shape === 'path' && earthworksBig(roadEarthworks(app.terrain, a), ratio) ? el('div', { class: 'issue warn' }, deepText(a, roadEarthworks(app.terrain, a))) : null);

@@ -1,5 +1,5 @@
 import { zip, strToU8 } from 'fflate';
-import { AREA_KINDS, corridor, offsetPolyline, labelPoint, polylineLength, areaSize } from '../scenery/areas';
+import { AREA_KINDS, corridor, offsetPolyline, labelPoint, polylineLength, areaSize, roadLine } from '../scenery/areas';
 import { jsPDF } from 'jspdf';
 import type { Project } from '../project/types';
 import type { BuildOutput, Part } from '../pipeline/build';
@@ -78,10 +78,11 @@ export function drawAssemblyMap(ctx: CanvasRenderingContext2D | OffscreenCanvasR
     if (a.shape === 'path') {
       const c = corridor(a, getCatalog(p.scale).ratio);
       ctx.strokeStyle = '#cfc9bd'; ctx.lineWidth = Math.max(1, (c.left + c.right) * s); ctx.lineCap = 'butt';
-      const mid = offsetPolyline(a.pts, (c.left - c.right) / 2);
+      const rl = roadLine(a, getCatalog(p.scale).ratio);
+      const mid = offsetPolyline(rl, (c.left - c.right) / 2);
       ctx.beginPath(); mid.forEach(([x, y], i) => (i ? ctx.lineTo(X(x), Y(y)) : ctx.moveTo(X(x), Y(y)))); ctx.stroke();
       ctx.strokeStyle = col; ctx.lineWidth = Math.max(1, c.road * s);
-      ctx.beginPath(); a.pts.forEach(([x, y], i) => (i ? ctx.lineTo(X(x), Y(y)) : ctx.moveTo(X(x), Y(y)))); ctx.stroke();
+      ctx.beginPath(); rl.forEach(([x, y], i) => (i ? ctx.lineTo(X(x), Y(y)) : ctx.moveTo(X(x), Y(y)))); ctx.stroke();
     } else {
       poly(a.pts); ctx.globalAlpha = 0.45; ctx.fillStyle = col; ctx.fill(); ctx.globalAlpha = 1;
       ctx.strokeStyle = col; ctx.lineWidth = 1.5; ctx.stroke();
@@ -193,7 +194,7 @@ export function assemblyPDF(dataURL: string, w: number, h: number, p: Project, o
     const ratio = getCatalog(p.scale).ratio;
     y += 4; doc.setFontSize(12); line('Scenery plan'); doc.setFontSize(9);
     for (const a of p.areas) {
-      const size = a.shape === 'path' ? `${(polylineLength(a.pts) / 10).toFixed(0)} cm road, ${(corridor(a, ratio).left + corridor(a, ratio).right).toFixed(0)} mm wide` : `${(areaSize(a, ratio) / 100).toFixed(0)} cm²`;
+      const size = a.shape === 'path' ? `${(polylineLength(roadLine(a, ratio)) / 10).toFixed(0)} cm road, ${(corridor(a, ratio).left + corridor(a, ratio).right).toFixed(0)} mm wide` : `${(areaSize(a, ratio) / 100).toFixed(0)} cm²`;
       line(`${AREA_KINDS[a.kind].label}: ${a.name} (${size}${a.flatten ? ', levelled' : ''})${a.notes ? ` - ${a.notes.replace(/\s+/g, ' ')}` : ''}`);
     }
   }

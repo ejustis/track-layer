@@ -75,7 +75,7 @@ export function offsetPolyline(pts: Vec2[], d: number): Vec2[] {
   const n = pts.length;
   if (n < 2) return pts.map((p) => [p[0], p[1]] as Vec2);
   const normal = (a: Vec2, b: Vec2): Vec2 => { const L = Math.hypot(b[0] - a[0], b[1] - a[1]) || 1; return [-(b[1] - a[1]) / L, (b[0] - a[0]) / L]; };
-  return pts.map((p, i) => {
+  const out = pts.map((p, i) => {
     const n0 = i > 0 ? normal(pts[i - 1], p) : null, n1 = i < n - 1 ? normal(p, pts[i + 1]) : null;
     let m: Vec2 = n0 && n1 ? [n0[0] + n1[0], n0[1] + n1[1]] : (n0 ?? n1)!;
     const L = Math.hypot(m[0], m[1]) || 1; m = [m[0] / L, m[1] / L];
@@ -83,13 +83,63 @@ export function offsetPolyline(pts: Vec2[], d: number): Vec2[] {
     const cos = Math.max(0.35, m[0] * ref[0] + m[1] * ref[1]); // mitre limit ≈ 2.9 × d
     return [p[0] + (m[0] * d) / cos, p[1] + (m[1] * d) / cos] as Vec2;
   });
+  // Where a bend is too tight for the offset (inner radius below zero), the edge would run backwards
+  // and fold over itself; hold it at the last point instead until the line has turned past.
+  for (let i = 1; i < n; i++) {
+    const tx = pts[i][0] - pts[i - 1][0], ty = pts[i][1] - pts[i - 1][1];
+    if ((out[i][0] - out[i - 1][0]) * tx + (out[i][1] - out[i - 1][1]) * ty < 0) out[i] = [out[i - 1][0], out[i - 1][1]];
+  }
+  return out;
+}
+
+/**
+ * A polyline with each corner replaced by a circular arc of radius `radius` (smaller where the
+ * neighbouring segments are too short to fit it: the arc may use up to half of each). Arcs are
+ * sampled every `maxStep` degrees.
+ */
+export function roundCorners(pts: Vec2[], radius: number, maxStep = 6): Vec2[] {
+  const n = pts.length;
+  if (n < 3 || radius <= 0) return pts.map((p) => [p[0], p[1]] as Vec2);
+  const len = pts.slice(1).map((q, i) => Math.hypot(q[0] - pts[i][0], q[1] - pts[i][1]));
+  const dir = pts.slice(1).map((q, i) => [(q[0] - pts[i][0]) / (len[i] || 1), (q[1] - pts[i][1]) / (len[i] || 1)] as Vec2);
+  // signed turn at each interior corner, and the tangent length its radius wants
+  const turn = pts.map((_, i) => (i === 0 || i === n - 1 ? 0 : Math.atan2(dir[i - 1][0] * dir[i][1] - dir[i - 1][1] * dir[i][0], dir[i - 1][0] * dir[i][0] + dir[i - 1][1] * dir[i][1])));
+  const want = turn.map((t) => (Math.abs(t) < 1e-3 ? 0 : radius * Math.tan(Math.abs(t) / 2)));
+  // corners sharing a segment split it in proportion to what they want; end segments go to one corner
+  const fit = len.map((L, j) => { const need = want[j] + want[j + 1]; return need > L ? L / need : 1; });
+  const t = want.map((w, i) => (i === 0 || i === n - 1 ? 0 : w * Math.min(fit[i - 1], fit[i])));
+  const out: Vec2[] = [[pts[0][0], pts[0][1]]];
+  for (let i = 1; i < n - 1; i++) {
+    const v = pts[i], d1 = dir[i - 1];
+    if (!t[i]) { out.push([v[0], v[1]]); continue; }
+    const r = t[i] / Math.tan(Math.abs(turn[i]) / 2);
+    const a: Vec2 = [v[0] - d1[0] * t[i], v[1] - d1[1] * t[i]];
+    const sgn = Math.sign(turn[i]), nrm: Vec2 = [-d1[1] * sgn, d1[0] * sgn]; // towards the inside of the turn
+    const c: Vec2 = [a[0] + nrm[0] * r, a[1] + nrm[1] * r];
+    const a0 = Math.atan2(a[1] - c[1], a[0] - c[0]);
+    const steps = Math.max(1, Math.ceil((Math.abs(turn[i]) * 180) / Math.PI / maxStep));
+    for (let k = 0; k <= steps; k++) { const ang = a0 + (turn[i] * k) / steps; out.push([c[0] + r * Math.cos(ang), c[1] + r * Math.sin(ang)]); }
+  }
+  out.push([pts[n - 1][0], pts[n - 1][1]]);
+  return out;
+}
+
+/**
+ * A road's centre line with its corners rounded, so that neither edge (nor a sidewalk's) can fold
+ * back on itself: each bend's radius exceeds the widest half of the corridor. Every part of the app
+ * builds road geometry from this line; `pts` are only the control points the user drags.
+ */
+export function roadLine(a: Area, ratio = 160): Vec2[] {
+  if (a.shape !== 'path' || a.pts.length < 3) return a.pts;
+  const c = corridor(a, ratio);
+  return roundCorners(a.pts, 1.25 * Math.max(c.left, c.right) + 1);
 }
 
 /** Outline of an area as a polygon (a road's outline includes its sidewalks). */
 export function areaOutline(a: Area, ratio = 160): Vec2[] {
   if (a.shape === 'polygon') return a.pts;
-  const c = corridor(a, ratio);
-  return [...offsetPolyline(a.pts, c.left), ...offsetPolyline(a.pts, -c.right).reverse()];
+  const c = corridor(a, ratio), line = roadLine(a, ratio);
+  return [...offsetPolyline(line, c.left), ...offsetPolyline(line, -c.right).reverse()];
 }
 
 export function polylineLength(pts: Vec2[]): number {
@@ -109,7 +159,7 @@ export function signedArea(poly: Vec2[]): number {
 export function areaSize(a: Area, ratio = 160): number {
   if (a.shape === 'polygon') return Math.abs(signedArea(a.pts));
   const c = corridor(a, ratio);
-  return polylineLength(a.pts) * (c.left + c.right);
+  return polylineLength(roadLine(a, ratio)) * (c.left + c.right);
 }
 
 export function centroid(pts: Vec2[]): Vec2 {
@@ -126,10 +176,11 @@ export function centroid(pts: Vec2[]): Vec2 {
 /** Where to put a label: the centroid for polygons, the middle of the centre line for roads. */
 export function labelPoint(a: Area): Vec2 {
   if (a.shape === 'polygon') return centroid(a.pts);
-  const half = polylineLength(a.pts) / 2;
+  const line = roadLine(a);
+  const half = polylineLength(line) / 2;
   let s = 0;
-  for (let i = 1; i < a.pts.length; i++) {
-    const p = a.pts[i - 1], q = a.pts[i], L = Math.hypot(q[0] - p[0], q[1] - p[1]);
+  for (let i = 1; i < line.length; i++) {
+    const p = line[i - 1], q = line[i], L = Math.hypot(q[0] - p[0], q[1] - p[1]);
     if (s + L >= half) { const t = (half - s) / (L || 1); return [p[0] + (q[0] - p[0]) * t, p[1] + (q[1] - p[1]) * t]; }
     s += L;
   }
