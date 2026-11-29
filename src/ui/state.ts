@@ -1,6 +1,7 @@
 import type { ManifoldToplevel } from 'manifold-3d';
 import type { Project } from '../project/types';
-import { Assets, autosave, saveLandscape, loadLandscape, packFloats } from '../project/store';
+import { Assets, autosave, saveLandscape, loadLandscape, packFloats, migrate } from '../project/store';
+import { Snapshot, makeSnapshot } from '../project/snapshots';
 import { defaultProject } from '../project/defaults';
 import { projectBoard, projectTerrain, baseTerrain, editsGrid, addEdits, previewCell } from '../project/derive';
 import type { Board } from '../board/board';
@@ -13,15 +14,17 @@ import type { TriMesh } from '../geometry/mesh';
 import { boardBounds } from '../board/board';
 import type { Tiling } from '../pipeline/tiling';
 import { uid } from '../core';
+import { modelAreas } from './modelutil';
 import { time, timeAsync } from '../perf';
 
 /** 'terrain-edit' = a brush stroke: the cached base terrain stays, only the edited cells change. */
-export type ChangeKind = 'layout' | 'board' | 'terrain' | 'terrain-edit' | 'models' | 'settings' | 'build' | 'selection' | 'preview' | 'project' | 'measure';
+export type ChangeKind = 'layout' | 'board' | 'terrain' | 'terrain-edit' | 'models' | 'settings' | 'build' | 'selection' | 'preview' | 'project' | 'measure' | 'snapshots' | 'areas' | 'sim';
 
 export type Selection =
   | { kind: 'piece'; id: string }
   | { kind: 'model'; id: string }
   | { kind: 'tunnel'; id: string }
+  | { kind: 'area'; id: string }
   | { kind: 'part'; name: string }
   | null;
 
@@ -33,6 +36,8 @@ export interface CellRect { i0: number; i1: number; j0: number; j1: number }
 export class App {
   project: Project;
   assets: Assets = new Map();
+  /** Saved versions of this project, oldest first. */
+  snapshots: Snapshot[] = [];
   wasm: ManifoldToplevel | null = null;
   selection: Selection = null;
   preview: BuildOutput | null = null;
@@ -43,6 +48,8 @@ export class App {
   previewState: { running: boolean; error?: string; ms?: number } = { running: false };
   /** Bumped whenever the displayed terrain changes (base, edits or a new fit preview). */
   terrainVersion = 0;
+  /** Bumped whenever the scenery areas change. */
+  areasVersion = 0;
   /** Bumped whenever track, board or check-relevant settings change. */
   layoutVersion = 0;
   /** Cells changed by the latest brush step, or null for a full change. */
@@ -51,6 +58,12 @@ export class App {
   /** Tiles picked for a test fit (highlighted in the 2D view). */
   testPair: [string, string] | null = null;
   status = '';
+  /** Rebuild the tiles automatically, at most once every `every` seconds, after changes (a UI preference). */
+  autoBuild: { on: boolean; every: number } = loadAutoBuild();
+  /** True when the inputs have changed since the last full build (or there hasn't been one). */
+  buildStale = true;
+  private inputVersion = 0;
+  private autoTimer: number | undefined;
   /** Bumped when a different project is loaded or started (not on undo/redo). */
   projectSerial = 0;
   private listeners: Listener[] = [];
@@ -108,12 +121,16 @@ export class App {
       if (k === 'terrain') { this.baseCache = null; this.terrainCache = null; }
       if (k === 'board' || k === 'terrain' || k === 'terrain-edit' || k === 'project') this.terrainVersion++;
       if (k === 'layout' || k === 'board' || k === 'settings' || k === 'project') this.layoutVersion++;
+      if (k === 'areas' || k === 'project') this.areasVersion++;
       if (k !== 'terrain-edit') this.dirtyRect = null;
-      if (['layout', 'board', 'terrain', 'terrain-edit', 'models', 'settings', 'project'].includes(k)) {
+      if (['layout', 'board', 'terrain', 'terrain-edit', 'models', 'settings', 'project', 'areas'].includes(k)) {
         // results are stale once inputs change
         if (this.build) { this.build = null; this.pending.add('build'); }
+        this.inputVersion++;
+        if (!this.buildStale) { this.buildStale = true; this.pending.add('build'); }
+        this.scheduleAutoBuild();
       }
-      if (['layout', 'board', 'terrain', 'terrain-edit', 'settings', 'project'].includes(k)) {
+      if (['layout', 'board', 'terrain', 'terrain-edit', 'settings', 'project', 'areas'].includes(k) || (k === 'models' && this.project.models.placed.some((m) => m.flatten))) {
         if (this.preview) { this.lastTiling = this.preview.tiling; this.preview = null; this.terrainVersion++; }
         this.pending.add('preview');
         previewStale = true;
@@ -198,18 +215,20 @@ export class App {
   undo() {
     const s = this.undoStack.pop(); if (!s) return;
     this.redoStack.push(JSON.stringify(this.project));
-    const guide = this.project.guide;
+    const guide = this.project.guide, preview = this.project.preview;
     this.project = JSON.parse(s);
-    this.project.guide = guide; // guide progress isn't part of undo history
-    this.changed(['layout', 'models', 'board', 'terrain', 'settings', 'project']);
+    this.project.guide = guide; // guide progress and preview settings aren't part of undo history
+    this.project.preview = preview;
+    this.changed(['layout', 'models', 'board', 'terrain', 'settings', 'project', 'areas']);
   }
   redo() {
     const s = this.redoStack.pop(); if (!s) return;
     this.undoStack.push(JSON.stringify(this.project));
-    const guide = this.project.guide;
+    const guide = this.project.guide, preview = this.project.preview;
     this.project = JSON.parse(s);
     this.project.guide = guide;
-    this.changed(['layout', 'models', 'board', 'terrain', 'settings', 'project']);
+    this.project.preview = preview;
+    this.changed(['layout', 'models', 'board', 'terrain', 'settings', 'project', 'areas']);
   }
 
   /** Save guide progress (tab, seen guides) without an undo step or a re-render. */
@@ -222,7 +241,7 @@ export class App {
     clearTimeout(this.saveTimer);
     this.saveTimer = window.setTimeout(() => {
       const run = async () => {
-        await timeAsync('autosave', () => autosave(this.project, this.assets));
+        await timeAsync('autosave', () => autosave(this.project, this.assets, this.snapshots));
         this.setStatus(`Autosaved ${new Date().toLocaleTimeString()}`);
       };
       const ric = (window as any).requestIdleCallback as ((cb: () => void, o?: { timeout: number }) => void) | undefined;
@@ -230,14 +249,46 @@ export class App {
     }, 1000);
   }
 
-  replaceProject(p: Project, assets: Assets) {
-    this.project = p; this.assets = assets; this.selection = null; this.projectSerial++;
+  replaceProject(p: Project, assets: Assets, snapshots: Snapshot[] = []) {
+    this.project = p; this.assets = assets; this.snapshots = snapshots; this.selection = null; this.projectSerial++;
     this.undoStack = []; this.redoStack = [];
-    this.changed(['project', 'layout', 'models', 'board', 'terrain', 'settings', 'build', 'preview']);
+    this.changed(['project', 'layout', 'models', 'board', 'terrain', 'settings', 'build', 'preview', 'snapshots', 'areas']);
   }
 
-  saveFile(): Uint8Array { return saveLandscape(this.project, this.assets); }
-  openFile(buf: Uint8Array) { const r = loadLandscape(buf); this.replaceProject(r.project, r.assets); }
+  saveFile(): Uint8Array { return saveLandscape(this.project, this.assets, this.snapshots); }
+  openFile(buf: Uint8Array) { const r = loadLandscape(buf); this.replaceProject(r.project, r.assets, r.snapshots); }
+
+  // ---------- saved versions ----------
+
+  saveSnapshot(name: string, auto = false): Snapshot {
+    const s = makeSnapshot(this.project, name.trim() || `Version ${this.snapshots.length + 1}`, auto);
+    this.snapshots = [...this.snapshots, s];
+    this.changed(['snapshots']);
+    return s;
+  }
+
+  /** Replace the current work with a saved version. Saves the current state first, and Undo brings it back. */
+  restoreSnapshot(id: string) {
+    const s = this.snapshots.find((x) => x.id === id); if (!s) return;
+    const restored = migrate(JSON.parse(s.project));
+    this.saveSnapshot(`Before restoring "${s.name}"`, true);
+    this.edit(['layout', 'models', 'board', 'terrain', 'settings', 'project', 'areas'], (q) => {
+      const guide = q.guide;
+      for (const k of Object.keys(q) as (keyof Project)[]) delete (q as any)[k];
+      Object.assign(q, restored, { guide });
+    });
+    this.selection = null;
+  }
+
+  renameSnapshot(id: string, name: string) {
+    this.snapshots = this.snapshots.map((x) => (x.id === id ? { ...x, name } : x));
+    this.changed(['snapshots']);
+  }
+
+  deleteSnapshot(id: string) {
+    this.snapshots = this.snapshots.filter((x) => x.id !== id);
+    this.changed(['snapshots']);
+  }
 
   meshes(): Record<string, TriMesh> {
     const out: Record<string, TriMesh> = {};
@@ -250,7 +301,7 @@ export class App {
     // previews use the editing resolution; builds use full resolution
     const t = previewOnly ? this.terrain : time('full-resolution terrain', () => projectTerrain(p, this.assets, this.board));
     return {
-      scale: p.scale, layout: p.layout, tunnels: p.tunnels, board: this.board.rings, boardHoles: this.board.holes,
+      scale: p.scale, layout: p.layout, tunnels: p.tunnels, areas: [...p.areas, ...modelAreas(this)], board: this.board.rings, boardHoles: this.board.holes,
       terrain: { ...t, h: new Float32Array(t.h) }, fit: p.fit, printer: p.printer, print: p.print, joints: p.joints,
       fixing: p.fixing, lids: p.lids, models: previewOnly ? [] : p.models.placed, meshes: previewOnly ? {} : this.meshes(), previewOnly, onlyTiles,
     };
@@ -277,7 +328,28 @@ export class App {
     }
   }
 
+  /** Turn automatic rebuilding on or off, or change how often it may run (saved in this browser). */
+  setAutoBuild(on: boolean, every = this.autoBuild.every) {
+    this.autoBuild = { on, every: Math.max(5, Math.min(3600, every)) };
+    try { localStorage.setItem('tlg.autoBuild', JSON.stringify(this.autoBuild)); } catch { /* storage blocked */ }
+    clearTimeout(this.autoTimer); this.autoTimer = undefined;
+    this.scheduleAutoBuild();
+    this.changed(['build']);
+  }
+
+  /** With auto rebuild on, build once the timer runs out if anything changed (not mid-stroke or mid-build). */
+  private scheduleAutoBuild() {
+    if (!this.autoBuild.on || this.autoTimer !== undefined) return;
+    this.autoTimer = window.setTimeout(() => {
+      this.autoTimer = undefined;
+      if (!this.autoBuild.on || !this.buildStale) return;
+      if (this.buildState.running || this.stroke || !this.wasm) { this.scheduleAutoBuild(); return; }
+      void this.runBuild();
+    }, this.autoBuild.every * 1000);
+  }
+
   async runBuild(onlyTiles?: string[]) {
+    const startVersion = this.inputVersion;
     this.buildState = { running: true, msg: 'Starting…', frac: 0 };
     this.changed(['build']);
     const t0 = performance.now();
@@ -287,10 +359,12 @@ export class App {
       this.lastTiling = this.build.tiling;
       this.terrainVersion++;
       this.buildState = { running: false, msg: `Built ${this.build.parts.length} parts in ${((performance.now() - t0) / 1000).toFixed(1)} s`, frac: 1 };
+      if (!onlyTiles) this.buildStale = this.inputVersion !== startVersion;
     } catch (e) {
       this.buildState = { running: false, msg: '', frac: 0, error: (e as Error).message };
     }
     this.changed(['build', 'preview']);
+    if (this.buildStale) this.scheduleAutoBuild(); // changes arrived while building
   }
 
   /** Build just the strips either side of the seam between two tiles, for a quick fit print. */
@@ -311,4 +385,12 @@ export class App {
   cancelBuild() { this.client.cancel(); this.buildState = { running: false, msg: 'Cancelled', frac: 0 }; this.changed(['build']); }
 
   boardSize() { const b = boardBounds(this.board); return { w: b.maxX - b.minX, l: b.maxY - b.minY }; }
+}
+
+function loadAutoBuild(): { on: boolean; every: number } {
+  try {
+    const v = JSON.parse(localStorage.getItem('tlg.autoBuild') ?? 'null');
+    if (v && typeof v.on === 'boolean' && typeof v.every === 'number') return v;
+  } catch { /* storage blocked or bad value */ }
+  return { on: false, every: 30 };
 }

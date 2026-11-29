@@ -9,8 +9,15 @@ import { worldPieces } from '../track/layout';
 import { sampleSeg } from '../track/geometry';
 import { levelsFor } from '../terrain/fit';
 import { unpackMesh } from '../project/store';
-import { transformPoint } from './modelutil';
+import { transformPoint, modelFootprint } from './modelutil';
 import type { Part } from '../pipeline/build';
+import { sample, HeightGrid } from '../terrain/heightgrid';
+import { AREA_KINDS, AreaKind, corridor as roadCorridor, offsetPolyline, centroid, roadLine, areaPath, projectOnPolyline, areaOutline, labelPoint } from '../scenery/areas';
+import type { Vec2 } from '../core';
+import type { TrainSim } from '../sim/sim';
+import { roadJunctions } from '../scenery/junctions';
+import type { VehiclePose } from '../sim/train';
+import { segPoseAt, segLength } from '../track/geometry';
 
 export type Tool3D = 'orbit' | 'distance' | 'angle' | 'bbox' | 'gap';
 
@@ -33,11 +40,14 @@ export class View3D {
   controls: OrbitControls;
   tool: Tool3D = 'orbit';
   showTiles = true;
+  /** Scenery outlines and names drawn on the built tiles. */
+  showMarkers = true;
+  private markerLabels: HTMLDivElement[] = [];
   explode = 0;
   section: { on: boolean; axis: 'x' | 'y'; at: number } = { on: false, axis: 'x', at: 0 };
   scaleUnits = false;
   onReadout: (s: string) => void = () => {};
-  private groups = { terrain: new THREE.Group(), track: new THREE.Group(), models: new THREE.Group(), parts: new THREE.Group(), overlay: new THREE.Group(), board: new THREE.Group() };
+  private groups = { terrain: new THREE.Group(), track: new THREE.Group(), models: new THREE.Group(), parts: new THREE.Group(), overlay: new THREE.Group(), board: new THREE.Group(), areas: new THREE.Group(), routes: new THREE.Group(), train: new THREE.Group(), markers: new THREE.Group() };
   private plane = new THREE.Plane(new THREE.Vector3(-1, 0, 0), 0);
   private ray = new THREE.Raycaster();
   private picks: { p: THREE.Vector3; normal?: THREE.Vector3; obj?: THREE.Object3D }[] = [];
@@ -46,6 +56,16 @@ export class View3D {
   private dirty = true;
   private visible = false;
   lastMeasure: { a: Vec3; b: Vec3 } | null = null;
+  /** Preview tab: the train simulation, and whether the tab is open. */
+  sim: TrainSim | null = null;
+  previewMode = false;
+  /** Vehicles that don't fit the tunnel bore where they are (set by the clearance check). */
+  vehicleTight: (v: VehiclePose) => boolean = () => false;
+  private trainKey = '';
+  private aheadShown: unknown = null;
+  private lastFrame = performance.now();
+  private downAt: [number, number] = [0, 0];
+  private chaseTarget = new THREE.Vector3();
 
   constructor(private app: App, private host: HTMLElement) {
     this.renderer.setPixelRatio(window.devicePixelRatio);
@@ -64,18 +84,25 @@ export class View3D {
     for (const g of Object.values(this.groups)) this.scene.add(g);
     new ResizeObserver(() => this.resize()).observe(host);
     this.renderer.domElement.addEventListener('pointermove', (e) => this.onHover(e));
+    this.renderer.domElement.addEventListener('pointerdown', (e) => { this.downAt = [e.clientX, e.clientY]; });
     this.renderer.domElement.addEventListener('click', (e) => this.onClick(e));
     app.on((k) => {
       if (k.has('terrain') || k.has('terrain-edit') || k.has('board') || k.has('preview') || k.has('project')) this.rebuildTerrain();
       if (k.has('layout') || k.has('project') || k.has('settings')) this.rebuildTrack();
       if (k.has('models') || k.has('project')) this.rebuildModels();
+      if (this.previewMode && (k.has('sim') || k.has('layout') || k.has('project') || k.has('settings') || k.has('preview'))) { this.applyXray(); this.rebuildRoutes(); this.rebuildTrain(); }
+      if (k.has('areas') || k.has('project') || k.has('preview') || k.has('terrain') || k.has('terrain-edit') || k.has('board')) this.rebuildAreas();
       if (k.has('build') || k.has('project')) this.rebuildParts();
+      else if (k.has('areas') || k.has('models')) this.rebuildMarkers();
       if (k.has('measure') || k.has('project')) this.rebuildOverlay();
       this.dirty = true;
     });
     const loop = () => {
       requestAnimationFrame(loop);
+      const now = performance.now(), dt = (now - this.lastFrame) / 1000;
+      this.lastFrame = now;
       if (!this.visible) return;
+      if (this.previewMode && this.sim) this.animateTrain(dt);
       this.controls.update();
       this.renderer.render(this.scene, this.camera);
       this.updateLabels();
@@ -89,13 +116,14 @@ export class View3D {
     this.scene.background = new THREE.Color(css.getPropertyValue('--canvas').trim() || '#eef1f5');
     this.measureColor = new THREE.Color(css.getPropertyValue('--measure').trim() || '#0a9396').getHex();
     this.rebuildOverlay();
+    this.rebuildAreas();
   }
   private measureColor = 0x0a9396;
 
   setVisible(v: boolean) {
     this.visible = v;
     if (v && this.dirty) {
-      this.rebuildTerrain(); this.rebuildTrack(); this.rebuildModels(); this.rebuildParts(); this.rebuildOverlay();
+      this.rebuildTerrain(); this.rebuildTrack(); this.rebuildModels(); this.rebuildParts(); this.rebuildOverlay(); this.rebuildAreas();
       this.dirty = false;
       if (!this.framed) this.frame();
     }
@@ -241,6 +269,262 @@ export class View3D {
     }
   }
 
+  /**
+   * Scenery areas draped on the (fitted) terrain: coloured ground for every kind, road ribbons with
+   * sidewalks, translucent blocks on building plots and scattered low-poly trees in foliage.
+   */
+  rebuildAreas() {
+    if (!this.visible) { this.dirty = true; return; }
+    const g = this.groups.areas;
+    for (const c of [...g.children]) { g.remove(c); const m = c as THREE.Mesh; m.geometry?.dispose(); (m.material as THREE.Material)?.dispose?.(); }
+    const app = this.app, areas = app.project.areas;
+    if (!areas.length) return;
+    time('3D areas', () => {
+      const grid = app.preview?.fittedGrid ?? app.terrain;
+      const css = getComputedStyle(document.documentElement);
+      const colorOf = (k: AreaKind | 'sidewalk') => new THREE.Color(k === 'sidewalk' ? (css.getPropertyValue('--area-sidewalk').trim() || '#c8c2b6') : (css.getPropertyValue(AREA_KINDS[k].token).trim() || AREA_KINDS[k].color));
+      const mat = (c: THREE.Color, opacity = 1) => new THREE.MeshStandardMaterial({ color: c, roughness: 0.9, transparent: opacity < 1, opacity, polygonOffset: true, polygonOffsetFactor: -2, polygonOffsetUnits: -2, side: THREE.DoubleSide });
+      const ratio = app.cat.ratio, k160 = 160 / ratio;
+      const trees: { x: number; y: number; z: number; h: number }[] = [];
+      for (const a of areas) {
+        if (a.pts.length < (a.shape === 'path' ? 2 : 3)) continue;
+        if (a.shape === 'path') {
+          const c = roadCorridor(a, ratio);
+          const center = densify(roadLine(a, ratio), 4);
+          // other roads' carriageways: a sidewalk stops where it would run across one
+          const others = areas.filter((o) => o.shape === 'path' && o.id !== a.id && o.pts.length >= 2).map((o) => ({ line: roadLine(o, ratio), half: roadCorridor(o, ratio).road / 2 }));
+          const onOtherRoad = (x: number, y: number) => others.some((o) => { const pr = projectOnPolyline(o.line, x, y); return pr.beyond < 0.5 && Math.abs(pr.lateral) < o.half; });
+          const strip = (o0: number, o1: number, lift: number, color: THREE.Color, skipOnRoads = false) => {
+            // three vertices across (both edges and the middle), each draped on the ground a cell inside
+            // the edge, so the surface follows the level bed rather than dipping towards the banks
+            const inset = Math.min(grid.cell * 1.5, Math.abs(o0 - o1) / 4), dir = Math.sign(o0 - o1) || 1;
+            const L = offsetPolyline(center, o0), M = offsetPolyline(center, (o0 + o1) / 2), R = offsetPolyline(center, o1);
+            const Ls = offsetPolyline(center, o0 - dir * inset), Rs = offsetPolyline(center, o1 + dir * inset);
+            const pos: number[] = [], idx: number[] = [];
+            const skip = center.map((_, i) => skipOnRoads && others.length > 0 && (onOtherRoad(L[i][0], L[i][1]) || onOtherRoad(R[i][0], R[i][1])));
+            center.forEach((_, i) => {
+              pos.push(L[i][0], L[i][1], sample(grid, Ls[i][0], Ls[i][1]) + lift, M[i][0], M[i][1], sample(grid, M[i][0], M[i][1]) + lift, R[i][0], R[i][1], sample(grid, Rs[i][0], Rs[i][1]) + lift);
+              if (i && !skip[i] && !skip[i - 1]) { const b = (i - 1) * 3; idx.push(b, b + 1, b + 4, b, b + 4, b + 3, b + 1, b + 2, b + 5, b + 1, b + 5, b + 4); }
+            });
+            const geo = new THREE.BufferGeometry(); geo.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3)); geo.setIndex(idx); geo.computeVertexNormals();
+            const m = new THREE.Mesh(geo, mat(color)); m.userData = { kind: 'area', id: a.id, name: a.name }; g.add(m);
+          };
+          strip(c.road / 2, -c.road / 2, 0.3, colorOf('road'));
+          const s = a.sidewalks ?? 'none', sw = colorOf('sidewalk'), curb = 0.6 * k160;
+          if (s === 'left' || s === 'both') strip(c.road / 2 + c.sidewalk, c.road / 2, curb, sw, true);
+          if (s === 'right' || s === 'both') strip(-c.road / 2, -c.road / 2 - c.sidewalk, curb, sw, true);
+          continue;
+        }
+        // polygon: triangulate, subdivide and drape
+        const outline = areaPath(a);
+        const contour = outline.map(([x, y]) => new THREE.Vector2(x, y));
+        const tris = THREE.ShapeUtils.triangulateShape(contour, []);
+        const pos: number[] = [];
+        const maxEdge = Math.max(4, grid.cell * 3);
+        for (const t of tris) subdivide(outline[t[0]], outline[t[1]], outline[t[2]], maxEdge, (p, q, r) => {
+          for (const v of [p, q, r]) pos.push(v[0], v[1], sample(grid, v[0], v[1]) + (a.kind === 'water' ? 0.2 : 0.35));
+        });
+        const geo = new THREE.BufferGeometry(); geo.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3)); geo.computeVertexNormals();
+        const surf = new THREE.Mesh(geo, mat(colorOf(a.kind), a.kind === 'water' ? 0.8 : a.kind === 'foliage' ? 0.9 : 0.85));
+        surf.userData = { kind: 'area', id: a.id, name: a.name }; g.add(surf);
+        if (a.kind === 'building') {
+          const c = centroid(outline);
+          const shape = new THREE.Shape(contour);
+          const h = 20 * k160;
+          const block = new THREE.Mesh(new THREE.ExtrudeGeometry(shape, { depth: h, bevelEnabled: false }), new THREE.MeshStandardMaterial({ color: colorOf('building'), transparent: true, opacity: 0.35, roughness: 0.8, depthWrite: false }));
+          block.position.z = sample(grid, c[0], c[1]);
+          block.userData = { kind: 'area', id: a.id, name: a.name }; g.add(block);
+        }
+        if (a.kind === 'foliage') scatterTrees(outline, 18 * k160, grid, k160, trees, (a.id.charCodeAt(a.id.length - 1) * 7919) % 100000);
+      }
+      // pave each junction: a disc reaching the corners where the roads' edges meet, which neither road's
+      // own surface covers
+      const roadsHere = areas.filter((r) => r.shape === 'path' && r.pts.length >= 2);
+      for (const j of roadJunctions(roadsHere, ratio)) {
+        const half = (id: string) => { const r = roadsHere.find((x) => x.id === id); return r ? roadCorridor(r, ratio).road / 2 : 0; };
+        let R: number, c: Vec2 = j.at;
+        if (j.kind === 'tee' && j.main) {
+          // the mouth's corners sit `bh` either side of the side road, `mh` out from the main road's centre;
+          // centring the disc t = bh²/4mh into the side road reaches them without crossing the far edge
+          const side = j.roads.find((id) => id !== j.main)!, mh = half(j.main), bh = half(side);
+          const sl = roadLine(roadsHere.find((x) => x.id === side)!, ratio);
+          const near = Math.hypot(sl[0][0] - j.at[0], sl[0][1] - j.at[1]) < Math.hypot(sl[sl.length - 1][0] - j.at[0], sl[sl.length - 1][1] - j.at[1]);
+          const q = near ? sl[Math.min(3, sl.length - 1)] : sl[Math.max(0, sl.length - 4)];
+          const dx = q[0] - j.at[0], dy = q[1] - j.at[1], L = Math.hypot(dx, dy) || 1, t = (bh * bh) / (4 * Math.max(mh, 1e-3)) + 0.5;
+          c = [j.at[0] + (dx / L) * t, j.at[1] + (dy / L) * t];
+          R = mh + t;
+        } else {
+          const hs = j.roads.map(half).sort((x, y) => y - x);
+          R = j.kind === 'cross' ? Math.hypot(hs[0] ?? 0, hs[1] ?? 0) : hs[0] ?? 0; // a join only needs its own width
+        }
+        const disc = new THREE.CircleGeometry(R, 40);
+        const pos = disc.getAttribute('position') as THREE.BufferAttribute;
+        for (let i = 0; i < pos.count; i++) { const x = pos.getX(i) + c[0], y = pos.getY(i) + c[1]; pos.setXYZ(i, x, y, sample(grid, x, y) + 0.32); }
+        disc.computeVertexNormals();
+        const m = new THREE.Mesh(disc, mat(colorOf('road'))); m.userData = { kind: 'area', id: j.roads[0], name: 'junction' }; g.add(m);
+      }
+      if (trees.length) {
+        const n = Math.min(trees.length, 4000);
+        const cone = new THREE.ConeGeometry(0.32, 1, 7); cone.rotateX(Math.PI / 2); cone.translate(0, 0, 0.5);
+        const inst = new THREE.InstancedMesh(cone, new THREE.MeshStandardMaterial({ color: colorOf('foliage').multiplyScalar(0.8), roughness: 0.95, flatShading: true }), n);
+        const m4 = new THREE.Matrix4();
+        for (let i = 0; i < n; i++) { const t = trees[i]; m4.makeScale(t.h, t.h, t.h).setPosition(t.x, t.y, t.z); inst.setMatrixAt(i, m4); }
+        inst.instanceMatrix.needsUpdate = true;
+        g.add(inst);
+      }
+      g.visible = !(this.showTiles && app.build);
+    });
+  }
+
+  // ---------- Preview tab: train, turnout routes ----------
+
+  /** Enter or leave the Preview tab: shows the train and turnout markers, and pauses the train when leaving. */
+  setPreview(on: boolean) {
+    this.previewMode = on;
+    if (!on && this.sim) this.sim.setPlaying(false);
+    this.groups.train.visible = on; this.groups.routes.visible = on;
+    this.applyXray();
+    if (on) { this.rebuildRoutes(); this.rebuildTrain(); }
+  }
+
+  /** See-through terrain so the train shows in tunnels. */
+  applyXray() {
+    const x = this.previewMode && !!this.app.project.preview?.xray;
+    for (const m of [MAT.terrain, MAT.tile]) { m.transparent = x; m.opacity = x ? 0.35 : 1; m.depthWrite = !x; m.needsUpdate = true; }
+  }
+
+  /** Thin ribbon along a polyline, a little above the rails. */
+  private ribbon(pts: Vec2[], width: number, z: number, mat: THREE.Material): THREE.Mesh {
+    const pos: number[] = [], idx: number[] = [];
+    pts.forEach((p, i) => {
+      const q = pts[Math.min(pts.length - 1, i + 1)], o = pts[Math.max(0, i - 1)];
+      const dx = q[0] - o[0], dy = q[1] - o[1], L = Math.hypot(dx, dy) || 1, nx = -dy / L * width / 2, ny = dx / L * width / 2;
+      pos.push(p[0] + nx, p[1] + ny, z, p[0] - nx, p[1] - ny, z);
+      if (i) { const b = (i - 1) * 2; idx.push(b, b + 1, b + 3, b, b + 3, b + 2); }
+    });
+    const geo = new THREE.BufferGeometry(); geo.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3)); geo.setIndex(idx); geo.computeVertexNormals();
+    return new THREE.Mesh(geo, mat);
+  }
+
+  /** Turnout markers and route colours, plus the route ahead of the train. */
+  rebuildRoutes() {
+    const g = this.groups.routes;
+    for (const c of [...g.children]) { g.remove(c); const m = c as THREE.Mesh; m.geometry?.dispose(); (m.material as THREE.Material)?.dispose?.(); }
+    const sim = this.sim, net = sim?.ensure();
+    if (!this.previewMode || !sim || !net) return;
+    const cat = this.app.cat, lv = levelsFor(cat, this.app.project.fit), k = 160 / cat.ratio;
+    const routes = sim.settings.routes;
+    const css = getComputedStyle(document.documentElement);
+    const accent = new THREE.Color(css.getPropertyValue('--accent').trim() || '#2463eb');
+    const on = new THREE.MeshBasicMaterial({ color: accent, depthTest: false, transparent: true, opacity: 0.9 });
+    const off = new THREE.MeshBasicMaterial({ color: 0x8a8f98, depthTest: false, transparent: true, opacity: 0.55 });
+    const ahead = sim.ahead();
+    net.turnouts.forEach((pi, n) => {
+      const wp = net.wps[pi], id = wp.placed.id, r = routes[id] ?? 0;
+      wp.paths.forEach((seg, k2) => {
+        const L = segLength(seg), pts: Vec2[] = [];
+        for (let s = 0; s <= L; s += 4) { const p = segPoseAt(seg, s); pts.push([p.x, p.y]); }
+        const m = this.ribbon(pts, 3 * k, lv.railTop + 0.8, k2 === r ? on : off); m.renderOrder = 6; g.add(m);
+      });
+      const motor = wp.wirePoints.find((w) => w.kind === 'motor')?.p ?? [wp.ends[0].x, wp.ends[0].y];
+      const against = ahead?.outcome === 'against' && ahead.turnout === pi;
+      const marker = new THREE.Mesh(new THREE.CylinderGeometry(5 * k, 5 * k, 8 * k, 20), new THREE.MeshStandardMaterial({ color: against ? 0xd62828 : r ? 0xe9a23b : 0x3d9a50, roughness: 0.5 }));
+      marker.rotation.x = Math.PI / 2; marker.position.set(motor[0], motor[1], lv.railTop + 4 * k);
+      marker.userData = { kind: 'turnout', id, name: `Turnout ${n + 1}` };
+      g.add(marker);
+    });
+    // tunnel clearance: bore centre lines green where the train fits, red discs where it doesn't
+    const rep = sim.clearance(), fit = this.app.preview?.fit;
+    if (rep && fit) {
+      const okMat = new THREE.MeshBasicMaterial({ color: 0x2f9e44, transparent: true, opacity: 0.7, depthTest: false });
+      for (const line of fit.tunnelLines) if (line.length > 1) { const m = this.ribbon(line, 2 * k, lv.boreTop + 1, okMat); m.renderOrder = 4; g.add(m); }
+      const bad = [...rep.tight.loco, ...rep.tight.car];
+      if (bad.length) {
+        const disc = new THREE.CylinderGeometry(lv.boreHalfWidth, lv.boreHalfWidth, 1, 24); disc.rotateX(Math.PI / 2);
+        const inst = new THREE.InstancedMesh(disc, new THREE.MeshBasicMaterial({ color: 0xd62828, transparent: true, opacity: 0.35, depthTest: false }), bad.length);
+        const m4 = new THREE.Matrix4();
+        bad.forEach((p, i) => { m4.makeTranslation(p[0], p[1], lv.boreTop + 1.2); inst.setMatrixAt(i, m4); });
+        inst.renderOrder = 5; g.add(inst);
+      }
+    }
+    if (ahead && ahead.points.length > 1) {
+      const col = ahead.outcome === 'loop' || ahead.outcome === 'far' ? accent : new THREE.Color(0xd62828);
+      const m = this.ribbon(ahead.points, 6 * k, lv.railTop + 0.6, new THREE.MeshBasicMaterial({ color: col, transparent: true, opacity: 0.45, depthTest: false }));
+      m.renderOrder = 5; g.add(m);
+      if (ahead.outcome !== 'loop' && ahead.outcome !== 'far') {
+        const end = ahead.points[ahead.points.length - 1];
+        const stop = new THREE.Mesh(new THREE.SphereGeometry(6 * k, 16, 12), new THREE.MeshBasicMaterial({ color: 0xd62828 }));
+        stop.position.set(end[0], end[1], lv.railTop + 6 * k); g.add(stop);
+      }
+    }
+    this.aheadShown = ahead;
+    g.visible = this.previewMode;
+  }
+
+  /** Vehicle meshes (rebuilt only when the train's make-up changes). */
+  rebuildTrain() {
+    const g = this.groups.train, sim = this.sim;
+    if (!sim || !this.previewMode) { g.visible = false; return; }
+    // rebuild when the make-up changes, or when the train couldn't be placed last time (no track yet)
+    const t = sim.settings.train, poses = sim.poses(), key = `${JSON.stringify(t)}:${poses.length}`;
+    if (key !== this.trainKey) {
+      for (const c of [...g.children]) { g.remove(c); c.traverse((o) => { (o as THREE.Mesh).geometry?.dispose(); }); }
+      const k = 160 / this.app.cat.ratio, floor = 3 * k;
+      const mk = (len: number, loco: boolean) => {
+        const grp = new THREE.Group();
+        const h = Math.max(4, t.height - floor);
+        const body = new THREE.Mesh(new THREE.BoxGeometry(len - 1, t.width, h), new THREE.MeshStandardMaterial({ color: loco ? 0xc8452c : 0x2f6fb0, roughness: 0.55 }));
+        body.position.z = floor + h / 2; body.userData = { part: 'body' };
+        const roof = new THREE.Mesh(new THREE.BoxGeometry(len - 6 * k, t.width * 0.7, 1.5 * k), new THREE.MeshStandardMaterial({ color: 0x3a3d44, roughness: 0.7 }));
+        roof.position.z = floor + h + 0.7 * k;
+        const under = new THREE.Mesh(new THREE.BoxGeometry(len - 8 * k, t.width * 0.6, floor), new THREE.MeshStandardMaterial({ color: 0x222222 }));
+        under.position.z = floor / 2;
+        grp.add(body, roof, under);
+        if (loco) {
+          const glass = new THREE.Mesh(new THREE.BoxGeometry(2 * k, t.width * 0.8, h * 0.3), new THREE.MeshStandardMaterial({ color: 0x1b2836, roughness: 0.2 }));
+          glass.position.set(len / 2 - 1.5 * k, 0, floor + h * 0.7); grp.add(glass);
+        }
+        return grp;
+      };
+      poses.forEach((p) => g.add(mk(p.vehicle.length, p.vehicle.loco)));
+      this.trainKey = key;
+    }
+    this.placeTrain();
+    g.visible = true;
+  }
+
+  /** Move the vehicle meshes to the train's current position; tint any that don't fit the bore. */
+  private placeTrain() {
+    const sim = this.sim; if (!sim) return;
+    const lv = levelsFor(this.app.cat, this.app.project.fit);
+    const poses = sim.poses();
+    this.groups.train.children.forEach((grp, i) => {
+      const p = poses[i]; if (!p) { grp.visible = false; return; }
+      grp.visible = true;
+      grp.position.set(p.x, p.y, lv.railTop);
+      grp.rotation.set(0, 0, (p.h * Math.PI) / 180);
+      const body = grp.children.find((c) => c.userData.part === 'body') as THREE.Mesh | undefined;
+      if (body) (body.material as THREE.MeshStandardMaterial).emissive.setHex(this.vehicleTight(p) ? 0xaa0000 : 0x000000);
+    });
+  }
+
+  private animateTrain(dt: number) {
+    const sim = this.sim!;
+    if (sim.tick(dt)) this.placeTrain();
+    if (sim.ahead() !== this.aheadShown) this.rebuildRoutes();
+    if (sim.settings.chase) {
+      const p = sim.poses()[0];
+      if (p) {
+        const k = 160 / this.app.cat.ratio, lv = levelsFor(this.app.cat, this.app.project.fit);
+        const hx = Math.cos((p.h * Math.PI) / 180), hy = Math.sin((p.h * Math.PI) / 180);
+        this.chaseTarget.set(p.x + hx * 60 * k, p.y + hy * 60 * k, lv.railTop + 10 * k);
+        const want = new THREE.Vector3(p.x - hx * 220 * k, p.y - hy * 220 * k, lv.railTop + 110 * k);
+        this.camera.position.lerp(want, Math.min(1, dt * 3));
+        this.controls.target.lerp(this.chaseTarget, Math.min(1, dt * 4));
+      }
+    }
+  }
+
   private meshFromTri(tm: TriMesh, mat: THREE.Material): THREE.Mesh {
     const geo = new THREE.BufferGeometry();
     geo.setAttribute('position', new THREE.BufferAttribute(tm.positions, 3));
@@ -273,6 +557,7 @@ export class View3D {
     const b = this.app.build;
     this.groups.terrain.visible = !(this.showTiles && b);
     this.groups.models.visible = !(this.showTiles && b);
+    this.groups.areas.visible = !(this.showTiles && b);
     this.groups.track.visible = true;
     if (!b || !this.showTiles) return;
     const { w, l } = this.app.boardSize();
@@ -287,6 +572,58 @@ export class View3D {
       }
       mesh.userData = { kind: 'part', part: p };
       g.add(mesh);
+    }
+    this.rebuildMarkers();
+  }
+
+  /**
+   * Scenery markers on the built tiles: each area's outline (a road's includes its sidewalks) and each
+   * model's footprint traced on the tile surface in its kind's colour, with its name. Hidden while the
+   * parts are exploded, since the outlines are drawn where the tiles sit when assembled.
+   */
+  rebuildMarkers() {
+    const g = this.groups.markers;
+    for (const c of [...g.children]) { g.remove(c); const m = c as THREE.Mesh; m.geometry?.dispose(); (m.material as THREE.Material)?.dispose?.(); }
+    for (const l of this.markerLabels) l.remove();
+    this.markerLabels = [];
+    const app = this.app, b = app.build;
+    const on = !!(this.visible && b && this.showTiles && this.showMarkers && !this.explode);
+    g.visible = on;
+    if (!on || !b) { if (!this.visible) this.dirty = true; return; }
+    const grid = b.fittedGrid, ratio = app.cat.ratio, k = 160 / ratio;
+    const css = getComputedStyle(document.documentElement);
+    const colour = (kind: AreaKind) => css.getPropertyValue(AREA_KINDS[kind].token).trim() || AREA_KINDS[kind].color;
+    const items: { name: string; kind: AreaKind; loop: Vec2[]; at: Vec2 }[] = [];
+    for (const a of app.project.areas) {
+      if (a.pts.length < (a.shape === 'path' ? 2 : 3)) continue;
+      items.push({ name: a.name, kind: a.kind, loop: areaOutline(a, ratio), at: labelPoint(a) });
+    }
+    for (const m of app.project.models.placed) {
+      const fp = modelFootprint(app, m); if (!fp || fp.length < 3) continue;
+      items.push({ name: m.name, kind: m.kind ?? 'other', loop: fp, at: centroid(fp) });
+    }
+    // roads are dark grey, which barely shows on pale printed tiles: their markers are wider and in a
+    // bright road-sign amber instead
+    const roadMarker = css.getPropertyValue('--marker-road').trim() || '#f5a300';
+    const markColour = (kind: AreaKind) => (kind === 'road' ? roadMarker : colour(kind));
+    const width = (kind: AreaKind) => (kind === 'road' ? 2.2 : 1.2) * k;
+    for (const it of items) {
+      const loop = densify([...it.loop, it.loop[0]], 3);
+      const w = width(it.kind);
+      const L = offsetPolyline(loop, w / 2), R = offsetPolyline(loop, -w / 2);
+      const pos: number[] = [], idx: number[] = [];
+      loop.forEach((_, i) => {
+        pos.push(L[i][0], L[i][1], sample(grid, L[i][0], L[i][1]) + 0.4, R[i][0], R[i][1], sample(grid, R[i][0], R[i][1]) + 0.4);
+        if (i) { const q = (i - 1) * 2; idx.push(q, q + 1, q + 3, q, q + 3, q + 2); }
+      });
+      const geo = new THREE.BufferGeometry(); geo.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3)); geo.setIndex(idx);
+      const mesh = new THREE.Mesh(geo, new THREE.MeshBasicMaterial({ color: new THREE.Color(markColour(it.kind)), side: THREE.DoubleSide, polygonOffset: true, polygonOffsetFactor: -4, polygonOffsetUnits: -4 }));
+      mesh.renderOrder = 3;
+      g.add(mesh);
+      const d = document.createElement('div');
+      d.className = 'label3d scenery'; d.textContent = it.name; d.style.borderColor = markColour(it.kind);
+      (d as any).world = new THREE.Vector3(it.at[0], it.at[1], sample(grid, it.at[0], it.at[1]) + 4 * k);
+      this.labelHost.appendChild(d); this.markerLabels.push(d);
     }
   }
 
@@ -314,7 +651,7 @@ export class View3D {
 
   private updateLabels() {
     const r = this.renderer.domElement.getBoundingClientRect();
-    for (const l of this.labels) {
+    for (const l of [...this.labels, ...(this.groups.markers.visible ? this.markerLabels : [])]) {
       const v = ((l as any).world as THREE.Vector3).clone().project(this.camera);
       l.style.display = v.z < 1 ? '' : 'none';
       l.style.left = `${((v.x + 1) / 2) * r.width}px`; l.style.top = `${((1 - v.y) / 2) * r.height}px`;
@@ -414,6 +751,13 @@ export class View3D {
   }
 
   private onClick(e: MouseEvent) {
+    if (Math.hypot(e.clientX - this.downAt[0], e.clientY - this.downAt[1]) > 5) return; // that was an orbit drag
+    if (this.previewMode && this.sim && this.groups.routes.visible) {
+      const r = this.renderer.domElement.getBoundingClientRect();
+      this.ray.setFromCamera(new THREE.Vector2(((e.clientX - r.left) / r.width) * 2 - 1, -((e.clientY - r.top) / r.height) * 2 + 1), this.camera);
+      const hit = this.ray.intersectObjects(this.groups.routes.children.filter((c) => c.userData.kind === 'turnout'), false)[0];
+      if (hit) { this.sim.toggleTurnout(hit.object.userData.id); return; }
+    }
     if (this.tool === 'orbit') return;
     const h = this.raycast(e); if (!h) return;
     const n = h.face ? h.face.normal.clone().transformDirection(h.object.matrixWorld) : undefined;
@@ -541,4 +885,39 @@ export function shapeMesh(shape: string, s: Vec3): TriMesh {
   const pos = geo.getAttribute('position').array as Float32Array;
   const idx = geo.index ? new Uint32Array(geo.index.array) : new Uint32Array(pos.length / 3).map((_, i) => i);
   return { positions: new Float32Array(pos), indices: idx };
+}
+
+/** Points along a polyline no more than `step` apart (keeps the original corners). */
+function densify(pts: Vec2[], step: number): Vec2[] {
+  const out: Vec2[] = [pts[0]];
+  for (let i = 1; i < pts.length; i++) {
+    const a = pts[i - 1], b = pts[i], n = Math.max(1, Math.ceil(Math.hypot(b[0] - a[0], b[1] - a[1]) / step));
+    for (let k = 1; k <= n; k++) out.push([a[0] + ((b[0] - a[0]) * k) / n, a[1] + ((b[1] - a[1]) * k) / n]);
+  }
+  return out;
+}
+
+/** Split a triangle until no edge is longer than `max`, so a draped surface follows the ground. */
+function subdivide(a: Vec2, b: Vec2, c: Vec2, max: number, emit: (a: Vec2, b: Vec2, c: Vec2) => void, depth = 0) {
+  const ab = Math.hypot(b[0] - a[0], b[1] - a[1]), bc = Math.hypot(c[0] - b[0], c[1] - b[1]), ca = Math.hypot(a[0] - c[0], a[1] - c[1]);
+  const m = Math.max(ab, bc, ca);
+  if (m <= max || depth > 12) { emit(a, b, c); return; }
+  const mid = (p: Vec2, q: Vec2): Vec2 => [(p[0] + q[0]) / 2, (p[1] + q[1]) / 2];
+  if (m === ab) { const d = mid(a, b); subdivide(a, d, c, max, emit, depth + 1); subdivide(d, b, c, max, emit, depth + 1); }
+  else if (m === bc) { const d = mid(b, c); subdivide(a, b, d, max, emit, depth + 1); subdivide(a, d, c, max, emit, depth + 1); }
+  else { const d = mid(c, a); subdivide(a, b, d, max, emit, depth + 1); subdivide(d, b, c, max, emit, depth + 1); }
+}
+
+/** Scatter trees inside a polygon on a jittered grid (seeded, so they stay put between redraws). */
+function scatterTrees(poly: Vec2[], spacing: number, grid: HeightGrid, k: number, out: { x: number; y: number; z: number; h: number }[], seed: number) {
+  let s = seed || 1;
+  const rnd = () => { s = (s * 16807) % 2147483647; return s / 2147483647; };
+  const xs = poly.map((p) => p[0]), ys = poly.map((p) => p[1]);
+  const inPoly = (x: number, y: number) => { let c = false; for (let i = 0, j = poly.length - 1; i < poly.length; j = i++) { const a = poly[i], b = poly[j]; if ((a[1] > y) !== (b[1] > y) && x < ((b[0] - a[0]) * (y - a[1])) / (b[1] - a[1]) + a[0]) c = !c; } return c; };
+  for (let y = Math.min(...ys); y <= Math.max(...ys); y += spacing) for (let x = Math.min(...xs); x <= Math.max(...xs); x += spacing) {
+    if (out.length >= 4000) return;
+    const px = x + (rnd() - 0.5) * spacing * 0.8, py = y + (rnd() - 0.5) * spacing * 0.8;
+    if (!inPoly(px, py)) continue;
+    out.push({ x: px, y: py, z: sample(grid, px, py), h: (14 + rnd() * 14) * k });
+  }
 }

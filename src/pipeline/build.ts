@@ -1,4 +1,5 @@
 import type { ManifoldToplevel, Manifold, CrossSection } from 'manifold-3d';
+import type { Area } from '../scenery/areas';
 import { Vec2, Vec3, Polygon, bbox, pointInRings } from '../core';
 import { getCatalog, Scale } from '../catalog/catalog';
 import { Layout, worldPieces, railJoints } from '../track/layout';
@@ -20,6 +21,7 @@ export interface BuildInput {
   scale: Scale;
   layout: Layout;
   tunnels?: TunnelObject[];
+  areas?: Area[];
   board: Polygon[];
   boardHoles: BoardHole[];
   terrain: HeightGrid;
@@ -63,7 +65,7 @@ export interface Part {
 export interface BuildOutput {
   parts: Part[];
   tiling: Tiling;
-  fit: Pick<FitResult, 'runs' | 'levels' | 'samples' | 'centrelines' | 'tunnelLines'>;
+  fit: Pick<FitResult, 'runs' | 'levels' | 'samples' | 'centrelines' | 'tunnelLines' | 'roadGrades'>;
   fittedGrid: HeightGrid;
   joints: JointFeature[];
   fixings: FixingFeature[];
@@ -197,7 +199,7 @@ export async function buildParts(wasm: ManifoldToplevel, input: BuildInput, prog
   const { print, printer, joints: J, fixing: FX, lids: LIDS } = input;
   progress('Fitting terrain to track', 0.02);
   const wps = worldPieces(cat, input.layout);
-  const fit = time('fitTerrain', () => fitTerrain(cat, input.terrain, wps, input.fit, input.tunnels ?? []));
+  const fit = time('fitTerrain', () => fitTerrain(cat, input.terrain, wps, input.fit, input.tunnels ?? [], input.areas ?? []));
   const lv = fit.levels;
   const grid = fit.grid;
   const roadHW = C.roadbedWidth / 2;
@@ -249,7 +251,7 @@ export async function buildParts(wasm: ManifoldToplevel, input: BuildInput, prog
     const crosses = tiling.xs.slice(1, -1).some((x) => x > mi.b.min[0] && x < mi.b.max[0]) || tiling.ys.slice(1, -1).some((y) => y > mi.b.min[1] && y < mi.b.max[1]);
     if (crosses && !mi.m.separate) warnings.push(`Model "${mi.m.name}" crosses a tile seam (move it, or set it to print as a separate part)`);
   }
-  const fitOut = { runs: fit.runs, levels: lv, samples: fit.samples, centrelines: fit.centrelines, tunnelLines: fit.tunnelLines };
+  const fitOut = { runs: fit.runs, levels: lv, samples: fit.samples, centrelines: fit.centrelines, tunnelLines: fit.tunnelLines, roadGrades: fit.roadGrades };
   if (input.previewOnly) {
     return { parts: [], tiling, fit: fitOut, fittedGrid: grid, joints: [], fixings: [], hardware: [], lidTiles: [], separateModels: [], warnings };
   }

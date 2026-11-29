@@ -3,6 +3,7 @@ import type { Scale } from '../catalog/catalog';
 import { getCatalog } from '../catalog/catalog';
 import { defaultFit } from '../terrain/fit';
 import { defaultNoise } from '../terrain/noise';
+import { defaultPreview } from '../sim/train';
 
 /**
  * Starting values. These are educated guesses for a 0.4 mm nozzle; the plan says the real
@@ -12,7 +13,7 @@ export function defaultProject(scale: Scale = 'N'): Project {
   const cat = getCatalog(scale);
   const ho = scale === 'HO';
   return {
-    version: 1,
+    version: 2,
     name: 'Untitled landscape',
     scale,
     inventory: ho ? { '2-150': 2, '2-210': 4 } : { '20-000': 2, '20-020': 1, '20-100': 2, '20-021': 1 },
@@ -25,6 +26,7 @@ export function defaultProject(scale: Scale = 'N'): Project {
     terrain: { source: 'generated', flatHeight: 10, noise: { ...defaultNoise, maxHeight: ho ? 110 : 60, baseHeight: ho ? 18 : 12 } },
     layout: { pieces: [] },
     tunnels: [],
+    areas: [],
     fit: defaultFit(cat),
     printer: { bedX: 256, bedY: 256, maxZ: 250, margin: 5 },
     print: {
@@ -48,6 +50,7 @@ export function defaultProject(scale: Scale = 'N'): Project {
     models: { library: [], placed: [] },
     measurements: [],
     exportFormat: '3mf',
+    preview: defaultPreview(cat.ratio),
     guide: { tab: 'project', seen: [], auto: true },
   };
 }

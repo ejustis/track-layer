@@ -13,22 +13,29 @@ import { manifoldFromTriMesh } from '../geometry/mesh';
 import { decodeHeightmapFile } from '../terrain/imports';
 import { packFloats, packMesh } from '../project/store';
 import { uid, Vec3, dist, distToSegment, Vec2 } from '../core';
+import { AREA_KINDS, AreaKind } from '../scenery/areas';
 import type { PlacedModel, ModelShape, JointStyle, FixingStyle } from '../project/types';
 import { sample } from '../terrain/heightgrid';
 import { levelsFor, defaultFit, defaultBankBlend, TunnelObject } from '../terrain/fit';
-import { localBounds, worldCorners } from './modelutil';
+import { localBounds, worldCorners, pruneLibrary } from './modelutil';
 import { sampleSeg } from '../track/geometry';
 import { icon, IconName } from './icons';
 import { Tour, STAGE_INFO } from './guide';
 import type { GuideState } from '../project/types';
 import { exportZip, exportTestZip, partsList, drawAssemblyMap } from '../export/exporter';
+import { compareProjects } from '../project/snapshots';
+import { migrate } from '../project/store';
+import { openChangelog } from './changelog';
+import { APP_VERSION } from '../version';
+import { sceneryTab } from './scenery-panel';
+import { previewTab } from './preview-panel';
 import type { FitMode } from '../terrain/heightgrid';
 
 type Nodes = (Node | null)[];
 
-export type TabId = 'project' | 'board' | 'terrain' | 'track' | 'fit' | 'models' | 'print' | 'export';
+export type TabId = 'project' | 'board' | 'terrain' | 'track' | 'scenery' | 'fit' | 'preview' | 'print' | 'export';
 
-const TABS: [TabId, string][] = [['project', 'Project'], ['board', 'Board'], ['terrain', 'Terrain'], ['track', 'Track'], ['fit', 'Fit'], ['models', 'Models'], ['print', 'Print'], ['export', 'Export']];
+const TABS: [TabId, string][] = [['project', 'Project'], ['board', 'Board'], ['terrain', 'Terrain'], ['track', 'Track'], ['scenery', 'Scenery'], ['fit', 'Fit'], ['preview', 'Preview'], ['print', 'Finalize'], ['export', 'Export']];
 
 export class Panels {
   tab: TabId = 'project';
@@ -37,6 +44,7 @@ export class Panels {
   private serial = -1;
   private candidates: Candidate[] = [];
   private template: Template = 'oval';
+  private compareId: string | null = null;
   private pendingBoard: import('../board/board').Board & { name: string } | null = null;
   private trackOffset = 20;
   private paper: 'a4' | 'letter' = 'a4';
@@ -44,14 +52,16 @@ export class Panels {
 
   /** Called when a tab is picked or a guide starts (main uses it to expand a collapsed sidebar). */
   onTabPicked: () => void = () => {};
+  /** Called whenever the shown tab changes (main switches to 3D for the Preview tab). */
+  onTabShown: (t: TabId) => void = () => {};
 
   constructor(private app: App, private ed: Editor2D, public v3: View3D, private tabsEl: HTMLElement, private panelEl: HTMLElement) {
     this.renderTabs();
     app.on((k) => {
       const relevant: Record<TabId, string[]> = {
-        project: ['project'], board: ['board', 'project'], terrain: ['terrain', 'project'],
-        track: ['layout', 'selection', 'project', 'settings'], fit: ['settings', 'preview', 'build', 'project', 'selection'],
-        models: ['models', 'selection', 'project'], print: ['build', 'settings', 'project', 'selection'], export: ['build', 'project'],
+        project: ['project', 'snapshots'], board: ['board', 'project'], terrain: ['terrain', 'project'],
+        track: ['layout', 'selection', 'project', 'settings'], scenery: ['areas', 'models', 'selection', 'project', 'layout', 'board', 'terrain', 'preview'], fit: ['settings', 'preview', 'build', 'project', 'selection'],
+        preview: ['sim', 'layout', 'project', 'selection', 'preview', 'settings'], print: ['build', 'settings', 'project', 'selection'], export: ['build', 'project'],
       };
       if (this.app.projectSerial !== this.serial) { this.resume(); return; }
       if (relevant[this.tab].some((r) => k.has(r as any))) this.render();
@@ -69,6 +79,7 @@ export class Panels {
     if (g.tab !== t || first) { g.tab = t; this.app.guideChanged(); }
     this.renderTabs(); this.render();
     this.panelEl.scrollTop = 0;
+    if (prevTab !== t || first) this.onTabShown(t);
     if (first && g.auto) this.startTour(); else if (prevTab !== t) this.tour.close();
   }
 
@@ -80,6 +91,7 @@ export class Panels {
   /** Open the current project where the user left it: a new project starts on Project with its guide. */
   resume() {
     this.serial = this.app.projectSerial;
+    if (this.guide.tab === 'models') this.guide.tab = 'scenery'; // the Models tab is now part of Scenery
     const t = this.guide.tab as TabId;
     this.show(TABS.some(([id]) => id === t) ? t : 'project');
   }
@@ -124,7 +136,7 @@ export class Panels {
 
   render() {
     const scroll = this.panelEl.scrollTop;
-    const fn = { project: this.projectTab, board: this.boardTab, terrain: this.terrainTab, track: this.trackTab, fit: this.fitTab, models: this.modelsTab, print: this.printTab, export: this.exportTab }[this.tab];
+    const fn = { project: this.projectTab, board: this.boardTab, terrain: this.terrainTab, track: this.trackTab, scenery: this.sceneryTab, fit: this.fitTab, preview: this.previewTab, print: this.printTab, export: this.exportTab }[this.tab];
     this.panelEl.replaceChildren(...cards(fn.call(this).filter(Boolean) as Node[]));
     this.panelEl.scrollTop = scroll;
   }
@@ -149,9 +161,42 @@ export class Panels {
         }),
         btn('Save .landscape', () => download(`${p.name.replace(/[^\w.-]+/g, '_')}.landscape`, app.saveFile()), 'primary'),
       ),
-      hint('A .landscape file is a zip holding the settings, layout, imported models and heightmap. Your work is also autosaved in this browser.'),
+      hint('A .landscape file is a zip holding the settings, layout, imported models, heightmap and saved versions. Your work is also autosaved in this browser.'),
+      ...this.versionsCard(),
       h3('Keyboard'),
       el('div', { class: 'muted' }, 'R rotate · Shift+R rotate back · F flip / swap hand · Delete remove · Ctrl+Z undo · Ctrl+Y redo · Esc stop placing. Middle- or right-drag pans, scroll zooms.'),
+    ];
+  }
+
+  /** Saved versions: save, compare with the current work, restore (undoable) or delete. */
+  private versionsCard(): Nodes {
+    const app = this.app;
+    const name = el('input', { type: 'text', placeholder: `Version ${app.snapshots.length + 1}`, 'aria-label': 'Version name' }) as HTMLInputElement;
+    const save = () => { const s = app.saveSnapshot(name.value); app.setStatus(`Saved version "${s.name}"`); };
+    name.addEventListener('keydown', (e) => { if (e.key === 'Enter') save(); });
+    const fmt = (iso: string) => new Date(iso).toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'short' });
+    const list = [...app.snapshots].reverse().map((s) => {
+      let diff: Node | null = null;
+      if (this.compareId === s.id) {
+        const lines = compareProjects(migrate(JSON.parse(s.project)), app.project);
+        diff = lines.length ? el('ul', { class: 'diff' }, ...lines.map((l) => el('li', {}, l))) : el('div', { class: 'muted' }, 'Same as your current work.');
+      }
+      return el('div', { class: 'item' },
+        el('div', {}, el('strong', {}, s.name), s.auto ? el('span', { class: 'tag' }, 'auto') : null),
+        el('div', { class: 'muted' }, `${fmt(s.createdAt)} · app v${s.appVersion}`),
+        diff ? el('div', { class: 'muted' }, 'Changes since this version:') : null, diff,
+        el('div', { class: 'btns' },
+          btn('Restore', () => { if (confirm(`Restore "${s.name}"? Your current work is saved as a version first, and Undo brings it back.`)) { app.restoreSnapshot(s.id); app.setStatus(`Restored "${s.name}"`); } }),
+          btn(this.compareId === s.id ? 'Hide changes' : 'Compare', () => { this.compareId = this.compareId === s.id ? null : s.id; this.render(); }),
+          btn('Rename', () => { const n = prompt('Version name', s.name); if (n?.trim()) app.renameSnapshot(s.id, n.trim()); }),
+          btn('Delete', () => { if (confirm(`Delete the saved version "${s.name}"? This can't be undone.`)) app.deleteSnapshot(s.id); })));
+    });
+    return [
+      h3('Versions'),
+      el('div', { class: 'row' }, el('label', {}, 'Name'), name),
+      el('div', { class: 'btns' }, btn('Save version', save, 'primary'), btn(`What's new in v${APP_VERSION}`, () => openChangelog())),
+      hint('Save a version before a big change. Versions are stored in the project file and in autosave.'),
+      app.snapshots.length ? el('div', { class: 'list versions' }, ...list) : el('div', { class: 'muted' }, 'No saved versions yet.'),
     ];
   }
 
@@ -277,6 +322,26 @@ export class Panels {
   }
 
   // ---------------- Track ----------------
+  /** Piece buttons, with the parts you own first. Unowned parts are easy to pick by mistake (e.g. R216 next to R249). */
+  private palette(): Nodes {
+    const cat = this.app.cat, inv = this.app.project.inventory;
+    const button = (pn: string, owned: boolean) => {
+      const part = cat.parts[pn], piece = part.contents[0].piece;
+      const cls = [this.ed.armed === piece ? 'active' : '', owned ? '' : 'unowned'].filter(Boolean).join(' ');
+      return el('button', { class: cls, onclick: () => { this.ed.arm(piece); this.render(); }, title: part.name },
+        `${pn} ${piece}`, el('small', {}, `${part.name}${part.verified ? '' : ' · unverified'}${owned ? '' : ' · not owned'}`));
+    };
+    const all = Object.keys(cat.parts);
+    const owned = all.filter((pn) => (inv[pn] ?? 0) > 0), other = all.filter((pn) => !((inv[pn] ?? 0) > 0));
+    return [
+      owned.length ? el('div', { class: 'palette-label' }, 'In your inventory') : null,
+      owned.length ? el('div', { class: 'palette' }, ...owned.map((pn) => button(pn, true))) : null,
+      el('details', { class: 'palette-other', open: owned.length === 0 },
+        el('summary', {}, `Other parts (${other.length})`),
+        el('div', { class: 'palette' }, ...other.map((pn) => button(pn, false)))),
+    ];
+  }
+
   private trackTab(): Nodes {
     const app = this.app, cat = app.cat, p = app.project;
     const chk = checkLayout(cat, p.layout, p.inventory, app.board.rings, p.board.trackMargin);
@@ -298,11 +363,7 @@ export class Panels {
         btn('Undo', () => app.undo(), '', 'Ctrl+Z'), btn('Redo', () => app.redo(), '', 'Ctrl+Y'),
       ),
       h3('Place a piece'),
-      el('div', { class: 'palette' }, ...Object.entries(cat.parts).map(([pn, part]) => {
-        const piece = part.contents[0].piece;
-        return el('button', { class: this.ed.armed === piece ? 'active' : '', onclick: () => { this.ed.arm(piece); this.render(); }, title: part.name },
-          `${pn} ${piece}`, el('small', {}, `${part.name}${part.verified ? '' : ' · unverified'}`));
-      })),
+      ...this.palette(),
       hint('Click near an open end (orange arrow) to join it. R cycles which end joins, F flips a curve or swaps a turnout\'s hand.'),
     ];
     // selection
@@ -348,6 +409,23 @@ export class Panels {
     if (this.candidates.length) out.push(el('div', { class: 'list' }, ...this.candidates.map((c) => el('div', { class: 'item', onclick: () => app.edit(['layout'], (q) => { q.layout = { pieces: c.layout.pieces.map((x) => ({ ...x, pinned: false })) }; }) },
       el('strong', {}, c.description), el('div', { class: 'muted' }, `${c.layout.pieces.length} pieces · fills ${c.score.toFixed(0)} · closure ${c.closureError.toFixed(2)} mm · click to use`)))));
     return out;
+  }
+
+  // ---------------- Scenery ----------------
+  private sceneryTab(): Nodes {
+    return sceneryTab({
+      app: this.app, ed: this.ed, render: () => this.render(),
+      placeBox: (name: string, size: Vec3, pos: Vec2, rot: number, kind: AreaKind) => this.addModel({ shape: 'box', name, size, pos, rot, kind }),
+      importModel: () => this.importModel(),
+      modelForm: (m: PlacedModel) => this.modelForm(m),
+    });
+  }
+
+  // ---------------- Preview ----------------
+  private previewTab(): Nodes {
+    const sim = this.v3.sim;
+    if (!sim) return [el('div', { class: 'muted' }, 'Preview is not available.')];
+    return previewTab({ app: this.app, sim, render: () => this.render(), goTo: (t) => this.show(t) });
   }
 
   // ---------------- Fit ----------------
@@ -418,29 +496,14 @@ export class Panels {
       b.running ? btn('Cancel', () => this.app.cancelBuild()) : null);
   }
 
-  // ---------------- Models ----------------
-  private modelsTab(): Nodes {
-    const app = this.app, p = app.project;
-    const out: Nodes = [h3('Model library'),
-      el('div', { class: 'btns' }, btn('Import STL / 3MF / OBJ…', () => this.importModel(), 'primary'),
-        ...(['box', 'cylinder', 'wedge'] as ModelShape[]).map((s) => btn(`+ ${s}`, () => this.addModel({ shape: s, name: s })))),
-      el('div', { class: 'list' }, ...p.models.library.map((m) => el('div', { class: 'item' }, el('strong', {}, m.name), el('div', { class: 'muted' }, `${m.tris} triangles${m.repaired ? ` · ${m.repaired}` : ''}`),
-        el('div', { class: 'btns' }, btn('Place', () => this.addModel({ asset: m.asset, name: m.name })), btn('Remove', () => app.edit(['models'], (q) => { q.models.library = q.models.library.filter((x) => x.id !== m.id); q.models.placed = q.models.placed.filter((x) => x.asset !== m.asset); })))))),
-      h3('Placed'),
-      el('div', { class: 'list' }, ...p.models.placed.map((m) => el('div', { class: `item ${app.selection?.kind === 'model' && app.selection.id === m.id ? 'selected' : ''}`, onclick: () => app.select({ kind: 'model', id: m.id }) },
-        `${m.name} · ${m.mode === 'add' ? 'additive' : 'subtractive'}${m.separate ? ' · separate part' : ''}`))),
-    ];
-    const m = app.selection?.kind === 'model' ? p.models.placed.find((x) => x.id === (app.selection as any).id) : undefined;
-    if (m) out.push(...this.modelForm(m));
-    return out;
-  }
-
-  private addModel(o: { shape?: ModelShape; asset?: string; name: string }) {
+  // ---------------- Models (listed in the Scenery tab) ----------------
+  private addModel(o: { shape?: ModelShape; asset?: string; name: string; size?: Vec3; pos?: Vec2; rot?: number; kind?: AreaKind }) {
     const app = this.app;
     const { w, l } = app.boardSize();
     const m: PlacedModel = {
-      id: uid('mdl'), name: o.name, asset: o.asset, shape: o.shape, size: [40, 30, 20], pos: [w / 2, l / 2, 0], rot: [0, 0, 0], scale: [1, 1, 1],
+      id: uid('mdl'), name: o.name, asset: o.asset, shape: o.shape, size: o.size ?? [40, 30, 20], pos: [o.pos?.[0] ?? w / 2, o.pos?.[1] ?? l / 2, 0], rot: [0, 0, o.rot ?? 0], scale: [1, 1, 1],
       mode: 'add', extendBase: true, sink: 0, separate: false, clearance: null, depthLimit: app.project.print.minFloor, protectTrack: true, hullFallback: false,
+      kind: o.kind ?? 'other',
     };
     m.pos[2] = this.groundUnder(m);
     app.edit(['models'], (q) => q.models.placed.push(m));
@@ -475,8 +538,11 @@ export class Panels {
     const vec = (label: string, v: Vec3, apply: (q: PlacedModel, i: number, val: number) => void, unit: string) =>
       el('div', { class: 'row' }, el('label', {}, `${label} (${unit})`), el('div', { style: 'display:grid;grid-template-columns:repeat(3,1fr);gap:3px' },
         ...v.map((val, i) => { const n = el('input', { type: 'number', value: String(+val.toFixed(2)), step: 'any', title: 'xyz'[i] }) as HTMLInputElement; n.onchange = () => set((q) => apply(q, i, parseFloat(n.value))); return n; })));
-    const out: Nodes = [h3(`Selected: ${m.name}`),
+    const kinds = (Object.keys(AREA_KINDS) as AreaKind[]).filter((k) => AREA_KINDS[k].shape === 'polygon');
+    const out: Nodes = [h3(`Selected model: ${m.name}`),
       textRow('Name', m.name, (v) => set((q) => { q.name = v; })),
+      selRow<AreaKind>('Kind', m.kind ?? 'other', kinds.map((k) => [k, AREA_KINDS[k].label]), (v) => set((q) => { q.kind = v; q.flatten = AREA_KINDS[v].flatten || undefined; })),
+      chkRow('Level the ground under it', !!m.flatten, (v) => set((q) => { q.flatten = v || undefined; }), 'Flattens the terrain under its footprint to the height of its base, easing into the ground around it.'),
       selRow('Mode', m.mode, [['add', 'Additive (joined to terrain)'], ['sub', 'Subtractive (cut out)']], (v) => set((q) => { q.mode = v; })),
       vec('Position', m.pos, (q, i, v) => { q.pos[i] = v; }, 'mm'),
       vec('Rotation', m.rot, (q, i, v) => { q.rot[i] = v; }, '°'),
@@ -511,7 +577,7 @@ export class Panels {
       chkRow('Protect the track', m.protectTrack, (v) => set((q) => { q.protectTrack = v; }), 'When on, the model can never block the track or the train clearance.'),
       m.asset ? chkRow('Use convex hull if not watertight', m.hullFallback, (v) => set((q) => { q.hullFallback = v; })) : null,
       el('div', { class: 'btns' }, btn('Duplicate', () => { const c = { ...structuredClone(m), id: uid('mdl'), pos: [m.pos[0] + 20, m.pos[1] + 20, m.pos[2]] as Vec3 }; app.edit(['models'], (q) => q.models.placed.push(c)); app.select({ kind: 'model', id: c.id }); }),
-        btn('Delete', () => { app.edit(['models'], (q) => { q.models.placed = q.models.placed.filter((x) => x.id !== m.id); }); app.select(null); })),
+        btn('Delete', () => { app.edit(['models'], (q) => { q.models.placed = q.models.placed.filter((x) => x.id !== m.id); pruneLibrary(q); }); app.select(null); })),
     );
     return out;
   }
@@ -679,13 +745,13 @@ export class Panels {
       selRow('Template paper', this.paper, [['a4', 'A4'], ['letter', 'US Letter']], (v) => { this.paper = v; }),
     ];
     if (!app.build) {
-      out.push(el('div', { class: 'warn' }, 'Build the tiles first (Print tab).'), el('div', { class: 'btns' }, btn('Build all tiles', () => { app.runBuild(); this.show('print'); }, 'primary')));
+      out.push(el('div', { class: 'warn' }, 'Build the tiles first (Finalize tab).'), el('div', { class: 'btns' }, btn('Build all tiles', () => { app.runBuild(); this.show('print'); }, 'primary')));
       out.push(el('div', { class: 'btns' }, btn('Download parts list only', () => download('parts-list.csv', partsList(p, null), 'text/csv'))));
       return out;
     }
     const b = app.build;
     if (b.testFit) {
-      out.push(el('div', { class: 'warn' }, `The current build is a test fit of ${b.testFit.a} and ${b.testFit.b}. Build all tiles (Print tab) to export the full set.`),
+      out.push(el('div', { class: 'warn' }, `The current build is a test fit of ${b.testFit.a} and ${b.testFit.b}. Build all tiles (Finalize tab) to export the full set.`),
         el('div', { class: 'btns' }, btn('Download test strips (.zip)', async () => download(`test-fit-${b.testFit!.a}-${b.testFit!.b}.zip`, await exportTestZip(p, b), 'application/zip'), 'primary'),
           btn('Build all tiles', () => { app.runBuild(); this.show('print'); })));
       return out;

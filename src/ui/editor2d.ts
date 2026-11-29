@@ -1,14 +1,18 @@
 import type { App } from './state';
 import { Vec2, Pose, dist, uid, normAngle, distToSegment } from '../core';
-import { worldPieces, connectivity, placeAt, WorldPiece, PlacedPiece, checkLayout } from '../track/layout';
+import { worldPieces, connectivity, placeAt, WorldPiece, PlacedPiece, checkLayout, inventoryReport } from '../track/layout';
 import { sampleSeg, pieceGeom, snapTransform, applyPose } from '../track/geometry';
 import { gridRange, BrushKind, sample, HeightGrid } from '../terrain/heightgrid';
 import { time } from '../perf';
 import type { TurnoutDef } from '../catalog/catalog';
-import { modelFootprint } from './modelutil';
+import { modelFootprint, pruneLibrary } from './modelutil';
 import { insideTunnel, levelsFor } from '../terrain/fit';
+import { AreaKind, AREA_KINDS, newArea, dedupeIndices, corridor, offsetPolyline, labelPoint, areaOutline, roadLine, areaPath } from '../scenery/areas';
+import { Handle, handleAt, bezierPath, bezierSegments, simplifyClosed } from '../scenery/curves';
+import { nearestOnRoads, roadJunctions } from '../scenery/junctions';
+import { areaIssues, AreaIssue } from '../scenery/checks';
 
-export type Tool = 'select' | 'place' | 'measure' | 'brush' | 'tunnel';
+export type Tool = 'select' | 'place' | 'measure' | 'brush' | 'tunnel' | 'area';
 
 export class Editor2D {
   canvas = document.createElement('canvas');
@@ -19,9 +23,18 @@ export class Editor2D {
   ghostMirror = false;
   ghostRot = 0;
   brush: { kind: BrushKind; radius: number; strength: number } = { kind: 'raise', radius: 40, strength: 1 };
+  /** Area tool: the kind being drawn, road lanes, and the points placed so far. */
+  areaKind: AreaKind = 'building';
+  areaLanes: 1 | 2 = 2;
+  draft: Vec2[] | null = null;
+  /** Bézier handles pulled out while drawing a curve (pen tool), one per draft point. */
+  draftHandles: Handle[] = [];
+  /** Tunnel points where the preview train doesn't fit the bore (from the Preview tab's check). */
+  tightPoints: () => Vec2[] = () => [];
+  private issues: { key: string; list: AreaIssue[] } | null = null;
   private cx = 0; private cy = 0; private scale = 0.5;
   private mouse: Vec2 = [0, 0];
-  private drag: null | { mode: 'pan' | 'move' | 'measure' | 'brush'; start: Vec2; last: Vec2; ids?: string[]; model?: string; tunnel?: string; moved?: boolean } = null;
+  private drag: null | { mode: 'pan' | 'move' | 'measure' | 'brush' | 'rect' | 'vertex' | 'pen' | 'lasso' | 'handle'; start: Vec2; last: Vec2; ids?: string[]; model?: string; tunnel?: string; area?: string; vi?: number; which?: 0 | 1; at?: Vec2; trail?: Vec2[]; moved?: boolean } = null;
   private img: { canvas: HTMLCanvasElement; data: ImageData; grid: HeightGrid; version: number; step: number; min: number; span: number; nx: number; ny: number } | null = null;
   private chk: { version: number; result: ReturnType<typeof checkLayout> } | null = null;
   measure: { a: Vec2; b: Vec2 } | null = null;
@@ -37,6 +50,7 @@ export class Editor2D {
     this.canvas.addEventListener('pointermove', (e) => this.onMove(e));
     this.canvas.addEventListener('pointerup', (e) => this.onUp(e));
     this.canvas.addEventListener('contextmenu', (e) => e.preventDefault());
+    this.canvas.addEventListener('dblclick', (e) => this.onDouble(e));
     this.canvas.tabIndex = 0;
     this.canvas.addEventListener('keydown', (e) => this.onKey(e));
     app.on((k) => {
@@ -66,7 +80,17 @@ export class Editor2D {
   toWorld(s: Vec2): Vec2 { return [(s[0] - this.canvas.width / 2) / this.scale + this.cx, this.cy - (s[1] - this.canvas.height / 2) / this.scale]; }
   private evPt(e: PointerEvent | WheelEvent): Vec2 { const r = this.canvas.getBoundingClientRect(); const d = window.devicePixelRatio || 1; return [(e.clientX - r.left) * d, (e.clientY - r.top) * d]; }
 
-  setTool(t: Tool) { this.tool = t; if (t !== 'place') this.armed = null; this.measure = t === 'measure' ? this.measure : null; this.canvas.focus(); this.app.changed(['selection']); }
+  setTool(t: Tool) { this.tool = t; if (t !== 'place') this.armed = null; if (t !== 'area') { this.draft = null; this.draftHandles = []; } this.measure = t === 'measure' ? this.measure : null; this.canvas.focus(); this.app.changed(['selection']); }
+
+  /** Start drawing areas of one kind (roads: with the given number of lanes). */
+  armArea(kind: AreaKind, lanes: 1 | 2 = this.areaLanes) {
+    this.areaKind = kind; this.areaLanes = lanes; this.draft = null; this.draftHandles = []; this.setTool('area');
+    const k = AREA_KINDS[kind];
+    this.app.setStatus(k.shape === 'path'
+      ? 'Click along the road; drag as you click to bend it. Double-click or Enter to finish, Backspace removes the last point, Esc cancels.'
+      : k.curve ? 'Drag to sketch the outline freehand, or click points (drag as you click to bend the curve) and click the first point to close it.'
+        : 'Drag a rectangle, or click the corners one by one and double-click (or click the first corner) to finish.');
+  }
   arm(piece: string) { this.armed = piece; this.tool = 'place'; this.ghostEnd = 0; this.ghostMirror = false; this.ghostRot = 0; this.canvas.focus(); this.app.changed(['selection']); }
 
   private onWheel(e: WheelEvent) {
@@ -145,13 +169,30 @@ export class Editor2D {
   }
 
   /** Points the measure tool snaps to: track ends, board vertices, tile seam corners. */
-  private snapPoint(p: Vec2): Vec2 {
+  /**
+   * Snap target for a point being placed. With `forRoad`, other roads come first: their ends (to
+   * join them), then anywhere along their centre lines (for a T-junction); a road drawn across
+   * another makes a crossroads by itself.
+   */
+  private snapPoint(p: Vec2, excludeArea?: string, forRoad = false): Vec2 {
+    if (forRoad) {
+      const r = 10 / this.scale * (window.devicePixelRatio || 1) / 1.25;
+      let best: Vec2 | null = null, bd = r;
+      for (const a of this.app.project.areas) {
+        if (a.shape !== 'path' || a.id === excludeArea || a.pts.length < 2) continue;
+        for (const e of [a.pts[0], a.pts[a.pts.length - 1]]) { const d = dist(p, e); if (d < bd) { bd = d; best = e; } }
+      }
+      if (best) return [best[0], best[1]];
+      const on = nearestOnRoads(this.app.project.areas, p, r, this.app.cat.ratio, excludeArea);
+      if (on) return on;
+    }
     const cands: Vec2[] = [];
     for (const wp of worldPieces(this.app.cat, this.app.project.layout)) {
       for (const e of wp.ends) cands.push([e.x, e.y]);
       for (const s of wp.paths) for (const q of sampleSeg(s, 10)) cands.push([q.x, q.y]);
     }
     for (const r of this.app.board.rings) cands.push(...r);
+    for (const a of this.app.project.areas) if (a.id !== excludeArea) cands.push(...a.pts);
     const t = this.app.preview?.tiling;
     if (t) for (const tile of t.tiles) for (const r of tile.rings) cands.push(...r);
     let best = p, bd = 8 / this.scale;
@@ -176,13 +217,24 @@ export class Editor2D {
     if (e.button === 1 || e.button === 2 || (e.button === 0 && e.altKey)) { this.drag = { mode: 'pan', start: s, last: s }; return; }
     if (this.tool === 'place' && this.armed) {
       const g = this.ghost();
-      if (g) { this.app.edit(['layout'], (pr) => pr.layout.pieces.push({ ...g.pp, pinned: true })); this.app.setStatus(g.snapped ? 'Placed and joined' : 'Placed (not joined)'); }
+      if (g) {
+        this.app.edit(['layout'], (pr) => pr.layout.pieces.push({ ...g.pp, pinned: true }));
+        const msg = g.snapped ? 'Placed and joined' : 'Placed (not joined)';
+        const row = inventoryReport(this.app.cat, this.app.project.layout, this.app.project.inventory).rows.find((r) => r.piece === g.pp.piece);
+        const short = row && row.short > 0 ? (row.owned ? ` — you own only ${row.owned} ${g.pp.piece}` : ` — ${g.pp.piece} isn't in your inventory`) : '';
+        this.app.setStatus(msg + short);
+      }
       return;
     }
     if (this.tool === 'tunnel') { this.placeTunnel(p); return; }
+    if (this.tool === 'area') { this.areaDown(s, p); return; }
     if (this.tool === 'measure') { const a = this.snapPoint(p); this.measure = { a, b: a }; this.drag = { mode: 'measure', start: s, last: s }; return; }
     if (this.tool === 'brush') { this.drag = { mode: 'brush', start: s, last: s }; this.app.beginStroke(); this.paint(p); return; }
-    // select
+    // select: a selected area's curve handles and corner points come first
+    const hh = this.hitHandle(s);
+    if (hh) { this.drag = { mode: 'handle', start: s, last: s, area: hh.area, vi: hh.vi, which: hh.which }; return; }
+    const vh = this.hitVertex(s);
+    if (vh) { this.drag = { mode: 'vertex', start: s, last: s, area: vh.area, vi: vh.vi }; return; }
     const mid = this.hitModel(p);
     const hp = mid ? null : this.hitPiece(p);
     if (hp) {
@@ -195,6 +247,10 @@ export class Editor2D {
       const tid = this.hitTunnel(p)!;
       this.app.select({ kind: 'tunnel', id: tid });
       this.drag = { mode: 'move', start: s, last: s, tunnel: tid };
+    } else if (this.hitArea(p)) {
+      const aid = this.hitArea(p)!;
+      this.app.select({ kind: 'area', id: aid });
+      this.drag = { mode: 'move', start: s, last: s, area: aid };
     } else {
       this.app.select(null);
       this.drag = { mode: 'pan', start: s, last: s };
@@ -210,7 +266,8 @@ export class Editor2D {
     else if (d?.mode === 'move') {
       const dx = (s[0] - d.last[0]) / this.scale, dy = -(s[1] - d.last[1]) / this.scale;
       if (Math.hypot(s[0] - d.start[0], s[1] - d.start[1]) > 4 || d.moved) {
-        this.app.edit(d.ids ? ['layout'] : d.tunnel ? ['settings'] : ['models'], (pr) => {
+        this.app.edit(d.ids ? ['layout'] : d.tunnel ? ['settings'] : d.area ? ['areas'] : ['models'], (pr) => {
+          if (d.area) { const a = pr.areas.find((x) => x.id === d.area); if (a) a.pts = a.pts.map(([x, y]) => [x + dx, y + dy] as Vec2); }
           if (d.tunnel) { const t = pr.tunnels.find((x) => x.id === d.tunnel); if (t) { t.x += dx; t.y += dy; } }
           if (d.ids) for (const pc of pr.layout.pieces) { if (d.ids.includes(pc.id)) { pc.x += dx; pc.y += dy; } }
           if (d.model) { const m = pr.models.placed.find((mm) => mm.id === d.model); if (m) { m.pos[0] += dx; m.pos[1] += dy; } }
@@ -219,11 +276,62 @@ export class Editor2D {
       }
       d.last = s;
     } else if (d?.mode === 'measure' && this.measure) { this.measure.b = this.snapPoint(p); }
+    else if (d?.mode === 'rect') { if (Math.hypot(s[0] - d.start[0], s[1] - d.start[1]) > 4) d.moved = true; }
+    else if (d?.mode === 'lasso' && d.trail) {
+      if (Math.hypot(s[0] - d.start[0], s[1] - d.start[1]) > 6) d.moved = true;
+      const last = d.trail[d.trail.length - 1];
+      if (Math.hypot(p[0] - last[0], p[1] - last[1]) > 3 / this.scale) d.trail.push(p);
+    } else if (d?.mode === 'pen' && this.draft && d.vi !== undefined) {
+      if (Math.hypot(s[0] - d.start[0], s[1] - d.start[1]) > 4 || d.moved) {
+        const pt = this.draft[d.vi], o: Vec2 = [p[0] - pt[0], p[1] - pt[1]];
+        this.draftHandles[d.vi] = [[-o[0], -o[1]], o];
+        d.moved = true;
+      }
+    } else if (d?.mode === 'handle' && d.area !== undefined && d.vi !== undefined && d.which !== undefined) {
+      if (Math.hypot(s[0] - d.start[0], s[1] - d.start[1]) > 2 || d.moved) {
+        const vi = d.vi, which = d.which, free = e.altKey;
+        this.app.edit(['areas'], (pr) => {
+          const a = pr.areas.find((x) => x.id === d.area); if (!a) return;
+          const closed = a.shape === 'polygon', pt = a.pts[vi];
+          const h = handleAt(a.pts, a.handles, vi, closed).map((v) => [v[0], v[1]] as Vec2) as [Vec2, Vec2];
+          const v: Vec2 = [p[0] - pt[0], p[1] - pt[1]];
+          h[which] = v;
+          if (!free) { // keep the curve smooth through the point: the other handle stays opposite
+            const o = h[1 - which], L = Math.hypot(o[0], o[1]) || Math.hypot(v[0], v[1]), V = Math.hypot(v[0], v[1]) || 1;
+            h[1 - which] = [-v[0] / V * L, -v[1] / V * L];
+          }
+          a.handles = a.pts.map((_, k) => a.handles?.[k] ?? null);
+          a.handles[vi] = h;
+        }, !d.moved);
+        d.moved = true;
+      }
+    }
+    else if (d?.mode === 'vertex' && d.area !== undefined && d.vi !== undefined) {
+      if (Math.hypot(s[0] - d.start[0], s[1] - d.start[1]) > 2 || d.moved) {
+        const isRoad = this.app.project.areas.find((x) => x.id === d.area)?.shape === 'path';
+        const q = this.snapPoint(p, d.area, isRoad && (d.vi === 0 || d.vi === (this.app.project.areas.find((x) => x.id === d.area)?.pts.length ?? 0) - 1));
+        this.app.edit(['areas'], (pr) => { const a = pr.areas.find((x) => x.id === d.area); if (a) a.pts[d.vi!] = q; }, !d.moved);
+        d.moved = true;
+      }
+    }
     this.updateReadout();
     this.draw();
   }
 
   private onUp(e: PointerEvent) {
+    const d = this.drag;
+    if (d?.mode === 'lasso' && d.at) {
+      const tr = d.trail ?? [];
+      let L = 0; for (let i = 1; i < tr.length; i++) L += Math.hypot(tr[i][0] - tr[i - 1][0], tr[i][1] - tr[i - 1][1]);
+      if (d.moved && L * this.scale > 40) this.commitArea(simplifyClosed(tr, Math.max(0.8, 2.5 / this.scale)));
+      else { this.draft = [d.at]; this.draftHandles = [null]; } // a click: place points one by one
+    }
+    if (d?.mode === 'rect' && d.at) {
+      if (d.moved) {
+        const b = this.snapPoint(this.mouse), a = d.at;
+        this.commitArea([a, [b[0], a[1]], b, [a[0], b[1]]]);
+      } else this.draft = [d.at]; // a click: start a shape point by point
+    }
     if (this.drag?.mode === 'move' && this.drag.moved && this.drag.ids) this.snapGroup(this.drag.ids);
     if (this.drag?.mode === 'brush') this.app.endStroke();
     this.drag = null;
@@ -259,10 +367,148 @@ export class Editor2D {
     this.app.strokeAt(b.kind, p[0], p[1], b.radius, b.strength);
   }
 
+  // ---------- scenery areas ----------
+
+  /**
+   * Area tool press. Straight-sided kinds: drag a rectangle, or click to start a shape point by point.
+   * Curved kinds: drag to sketch freehand, or click points; dragging as you click pulls out the
+   * point's Bézier handles (like a pen tool). Roads always add points.
+   */
+  private areaDown(s: Vec2, p: Vec2) {
+    const q = this.snapPoint(p, undefined, AREA_KINDS[this.areaKind].shape === 'path');
+    const k = AREA_KINDS[this.areaKind];
+    if (k.shape === 'polygon' && !this.draft) {
+      this.drag = k.curve ? { mode: 'lasso', start: s, last: s, at: q, trail: [p] } : { mode: 'rect', start: s, last: s, at: q };
+      return;
+    }
+    if (k.shape === 'polygon' && this.draft && this.draft.length >= 3) {
+      const f = this.toScreen(this.draft[0]);
+      if (Math.hypot(f[0] - s[0], f[1] - s[1]) < 10 * (window.devicePixelRatio || 1)) { this.commitArea(this.draft, this.draftHandles); return; }
+    }
+    (this.draft ??= []).push(q);
+    this.draftHandles.push(null);
+    if (k.curve) this.drag = { mode: 'pen', start: s, last: s, vi: this.draft.length - 1 };
+    this.draw();
+  }
+
+  /** Add the drawn area (if it has enough points) and select it; the tool stays armed for the next one. */
+  commitArea(raw: Vec2[], handles?: Handle[]) {
+    const kind = this.areaKind, shape = AREA_KINDS[kind].shape;
+    const keep = dedupeIndices(raw, 0.5);
+    const pts = keep.map((i) => raw[i]);
+    const hs = handles ? keep.map((i) => handles[i] ?? null) : [];
+    this.draft = null; this.draftHandles = [];
+    if (pts.length < (shape === 'path' ? 2 : 3)) { this.app.setStatus(shape === 'path' ? 'A road needs at least two points' : 'A shape needs at least three corners'); this.draw(); return; }
+    const app = this.app;
+    const a = newArea(uid('area'), kind, pts, app.cat.ratio, app.project.areas.filter((x) => x.kind === kind).length + 1, this.areaLanes);
+    if (hs.some(Boolean)) a.handles = hs;
+    app.edit(['areas'], (q) => q.areas.push(a));
+    app.select({ kind: 'area', id: a.id });
+    app.setStatus(`${a.name} added. Keep drawing, or press Esc to stop.`);
+  }
+
+  private hitArea(p: Vec2): string | null {
+    const ratio = this.app.cat.ratio;
+    for (const a of [...this.app.project.areas].reverse()) {
+      if (a.pts.length < 2) continue;
+      if (pointInPoly(p, areaOutline(a, ratio))) return a.id;
+    }
+    return null;
+  }
+
+  /** The selected area, if any. */
+  private selectedArea() {
+    const sel = this.app.selection;
+    return sel?.kind === 'area' ? this.app.project.areas.find((x) => x.id === sel.id) ?? null : null;
+  }
+
+  /** Bézier handle ends of the selected curved area, in world coordinates (skips zero-length ones). */
+  handleEnds(a: { pts: Vec2[]; handles?: Handle[]; shape: string; curve?: boolean }): { vi: number; which: 0 | 1; at: Vec2 }[] {
+    if (!a.curve) return [];
+    const closed = a.shape === 'polygon', out: { vi: number; which: 0 | 1; at: Vec2 }[] = [];
+    a.pts.forEach((pt, vi) => {
+      const h = handleAt(a.pts, a.handles, vi, closed);
+      ([0, 1] as const).forEach((which) => {
+        if (!closed && ((vi === 0 && which === 0) || (vi === a.pts.length - 1 && which === 1))) return;
+        if (Math.hypot(h[which][0], h[which][1]) < 1e-6) return;
+        out.push({ vi, which, at: [pt[0] + h[which][0], pt[1] + h[which][1]] });
+      });
+    });
+    return out;
+  }
+
+  private hitHandle(s: Vec2): { area: string; vi: number; which: 0 | 1 } | null {
+    const a = this.selectedArea(); if (!a) return null;
+    const r = 7 * (window.devicePixelRatio || 1);
+    for (const h of this.handleEnds(a)) { const q = this.toScreen(h.at); if (Math.hypot(q[0] - s[0], q[1] - s[1]) < r) return { area: a.id, vi: h.vi, which: h.which }; }
+    return null;
+  }
+
+  /** Corner handle of the selected area under the cursor (screen space). */
+  private hitVertex(s: Vec2): { area: string; vi: number } | null {
+    const sel = this.app.selection;
+    if (sel?.kind !== 'area') return null;
+    const a = this.app.project.areas.find((x) => x.id === sel.id); if (!a) return null;
+    const r = 8 * (window.devicePixelRatio || 1);
+    for (let i = a.pts.length - 1; i >= 0; i--) { const q = this.toScreen(a.pts[i]); if (Math.hypot(q[0] - s[0], q[1] - s[1]) < r) return { area: a.id, vi: i }; }
+    return null;
+  }
+
+  /**
+   * Double-click: finishes the shape being drawn; on a curved area's point, switches it between a
+   * smooth point and a sharp corner; on an edge of the selected area, adds a point there.
+   */
+  private onDouble(e: MouseEvent) {
+    if (this.tool === 'area' && this.draft) { this.commitArea(this.draft, this.draftHandles); return; }
+    const a = this.selectedArea();
+    if (this.tool !== 'select' || !a) return;
+    const s = this.evPt(e as PointerEvent), p = this.toWorld(s);
+    const vh = this.hitVertex(s);
+    if (vh && a.curve) {
+      const cur = a.handles?.[vh.vi];
+      const corner = !!cur && Math.hypot(...cur[0]) < 1e-6 && Math.hypot(...cur[1]) < 1e-6;
+      this.app.edit(['areas'], (q) => { const x = q.areas.find((y) => y.id === a.id); if (!x) return; x.handles = x.pts.map((_, k) => x.handles?.[k] ?? null); x.handles[vh.vi] = corner ? null : [[0, 0], [0, 0]]; });
+      this.app.setStatus(corner ? 'Point made smooth.' : 'Point made a sharp corner. Double-click it again to smooth it.');
+      return;
+    }
+    const closed = a.shape === 'polygon';
+    let best = -1, bd = 8 / this.scale * (window.devicePixelRatio || 1);
+    if (a.curve) {
+      bezierSegments(a.pts, a.handles, closed, 2).forEach((seg, i) => {
+        const pts = [...seg, a.pts[(i + 1) % a.pts.length]];
+        for (let k = 0; k + 1 < pts.length; k++) { const d = distToSegment(p, pts[k], pts[k + 1]); if (d < bd) { bd = d; best = i; } }
+      });
+    } else for (let i = 0; i + (closed ? 0 : 1) < a.pts.length; i++) {
+      const d = distToSegment(p, a.pts[i], a.pts[(i + 1) % a.pts.length]);
+      if (d < bd) { bd = d; best = i; }
+    }
+    if (best < 0) return;
+    this.app.edit(['areas'], (q) => {
+      const x = q.areas.find((y) => y.id === a.id); if (!x) return;
+      x.pts.splice(best + 1, 0, p);
+      if (x.handles) x.handles.splice(best + 1, 0, null);
+    });
+    this.app.setStatus(a.curve ? 'Point added. Drag it or its handles to shape the curve.' : 'Corner added. Drag it to shape the area.');
+  }
+
+  /** Area problems, recomputed only when the areas, track or board change. */
+  areaIssues(): AreaIssue[] {
+    const app = this.app, key = `${app.areasVersion}:${app.layoutVersion}`;
+    if (!this.issues || this.issues.key !== key) {
+      this.issues = { key, list: areaIssues(app.project.areas, worldPieces(app.cat, app.project.layout), app.board.rings, app.cat.constants.roadbedWidth, app.cat.ratio) };
+    }
+    return this.issues.list;
+  }
+
   private onKey(e: KeyboardEvent) {
     const app = this.app;
     if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'z') { e.preventDefault(); if (e.shiftKey) app.redo(); else app.undo(); return; }
     if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'y') { e.preventDefault(); app.redo(); return; }
+    if (this.tool === 'area' && this.draft) {
+      if (e.key === 'Escape') { this.draft = null; this.draftHandles = []; this.draw(); return; }
+      if (e.key === 'Enter') { this.commitArea(this.draft, this.draftHandles); return; }
+      if (e.key === 'Backspace') { this.draft.pop(); this.draftHandles.pop(); if (!this.draft.length) this.draft = null; this.draw(); return; }
+    }
     if (e.key === 'Escape') { this.setTool('select'); app.select(null); return; }
     if (e.key === 'Delete' || e.key === 'Backspace') { this.deleteSelection(); return; }
     if (e.key.toLowerCase() === 'r') { this.rotate(e.shiftKey ? -1 : 1); return; }
@@ -273,7 +519,8 @@ export class Editor2D {
     const s = this.app.selection;
     if (s?.kind === 'piece') this.app.edit(['layout'], (p) => { p.layout.pieces = p.layout.pieces.filter((x) => x.id !== s.id); });
     if (s?.kind === 'tunnel') this.app.edit(['settings'], (p) => { p.tunnels = p.tunnels.filter((x) => x.id !== s.id); });
-    if (s?.kind === 'model') this.app.edit(['models'], (p) => { p.models.placed = p.models.placed.filter((x) => x.id !== s.id); });
+    if (s?.kind === 'model') this.app.edit(['models'], (p) => { p.models.placed = p.models.placed.filter((x) => x.id !== s.id); pruneLibrary(p); });
+    if (s?.kind === 'area') this.app.edit(['areas'], (p) => { p.areas = p.areas.filter((x) => x.id !== s.id); });
     this.app.select(null);
   }
 
@@ -404,7 +651,7 @@ export class Editor2D {
   }
 
   /** Layout checks only change with the track, board or settings. */
-  private checks() {
+  checks() {
     const app = this.app;
     if (!this.chk || this.chk.version !== app.layoutVersion) {
       this.chk = { version: app.layoutVersion, result: time('checkLayout', () => checkLayout(app.cat, app.project.layout, app.project.inventory, app.board.rings, app.project.board.trackMargin)) };
@@ -421,6 +668,7 @@ export class Editor2D {
     const css = getComputedStyle(document.documentElement);
     const v = (n: string, f: string) => css.getPropertyValue(n).trim() || f;
     const ink = v('--ink', '#222'), accent = v('--accent', '#2463eb');
+    const laneW = (lanes: 1 | 2) => newArea('', 'road', [], app.cat.ratio, 0, lanes).width!;
     const seam = v('--seam', '#3653a8'), trackC = v('--track', '#555b66'), trackBad = v('--track-bad', '#c0392b');
     const tunnelC = v('--tunnel', '#8b5a2b'), tunnelInk = v('--tunnel-ink', '#5c3b1c'), measureC = v('--measure', '#0a9396');
     const addC = v('--model-add', '#2a9d8f'), subC = v('--model-sub', '#e76f51'), openEnd = v('--open-end', '#e67e22');
@@ -466,8 +714,82 @@ export class Editor2D {
       ctx.strokeStyle = v('--panel', '#fff'); ctx.lineWidth = 3 * dpr; ctx.lineJoin = 'round';
       for (const t of tiling.tiles) { const s = this.toScreen([(t.bounds.minX + t.bounds.maxX) / 2, (t.bounds.minY + t.bounds.maxY) / 2]); ctx.strokeText(t.id, s[0], s[1]); ctx.fillText(t.id, s[0], s[1]); }
     }
-    // track
+    // scenery areas (under the track)
     const cat = app.cat;
+    const areaC = (k: AreaKind) => v(AREA_KINDS[k].token, AREA_KINDS[k].color);
+    const issues = this.areaIssues();
+    const badAreas = new Set(issues.filter((x) => x.level === 'bad').map((x) => x.area));
+    const line = (pts: Vec2[]) => { ctx.beginPath(); pts.forEach((p, i) => { const q = this.toScreen(p); if (i) ctx.lineTo(q[0], q[1]); else ctx.moveTo(q[0], q[1]); }); };
+    const sidewalkC = v('--area-sidewalk', '#c8c2b6'), marking = 'rgba(255,255,255,0.85)';
+    const roadsDrawn = app.project.areas.filter((a) => a.shape === 'path' && a.pts.length >= 2);
+    const junctions = roadJunctions(roadsDrawn, cat.ratio);
+    // straight-sided and curved plots
+    for (const ar of app.project.areas) {
+      if (ar.shape !== 'polygon' || ar.pts.length < 2) continue;
+      const sel = app.selection?.kind === 'area' && app.selection.id === ar.id, col = areaC(ar.kind);
+      ctx.lineJoin = 'round';
+      path(areaPath(ar));
+      ctx.fillStyle = alpha(col, ar.kind === 'building' ? 0.6 : ar.kind === 'water' ? 0.55 : 0.4); ctx.fill();
+      if (ar.kind === 'foliage' || ar.kind === 'field') { ctx.setLineDash([4 * dpr, 3 * dpr]); }
+      ctx.strokeStyle = sel ? accent : badAreas.has(ar.id) ? trackBad : col; ctx.lineWidth = (sel ? 2.5 : 1.5) * dpr; ctx.stroke(); ctx.setLineDash([]);
+    }
+    // roads in layers, so where they meet the surfaces merge: every sidewalk, then every carriageway
+    // (covering sidewalks that run across another road), then markings, which stop at junctions
+    ctx.lineJoin = 'round'; ctx.lineCap = 'butt';
+    for (const ar of roadsDrawn) {
+      const c = corridor(ar, cat.ratio), rl = roadLine(ar, cat.ratio), sideways = ar.sidewalks ?? 'none';
+      if (!c.sidewalk) continue;
+      ctx.strokeStyle = sidewalkC; ctx.lineWidth = Math.max(1, c.sidewalk * this.scale);
+      if (sideways === 'left' || sideways === 'both') { line(offsetPolyline(rl, c.road / 2 + c.sidewalk / 2)); ctx.stroke(); }
+      if (sideways === 'right' || sideways === 'both') { line(offsetPolyline(rl, -(c.road / 2 + c.sidewalk / 2))); ctx.stroke(); }
+    }
+    for (const ar of roadsDrawn) {
+      const c = corridor(ar, cat.ratio);
+      line(roadLine(ar, cat.ratio)); ctx.strokeStyle = areaC(ar.kind); ctx.lineWidth = Math.max(2, c.road * this.scale); ctx.stroke();
+    }
+    for (const j of junctions) {
+      // fill the wedge where two road ends meet at an angle, and pave the middle of a junction
+      const w = Math.min(...j.roads.map((id) => { const r = roadsDrawn.find((x) => x.id === id); return r ? corridor(r, cat.ratio).road / 2 : 0; }));
+      const sc = this.toScreen(j.at); ctx.fillStyle = areaC('road'); ctx.beginPath(); ctx.arc(sc[0], sc[1], Math.max(1, w * this.scale), 0, Math.PI * 2); ctx.fill();
+    }
+    ctx.save();
+    const clipJ = junctions.filter((j) => j.kind !== 'join');
+    if (clipJ.length) {
+      ctx.beginPath(); ctx.rect(0, 0, canvas.width, canvas.height);
+      for (const j of clipJ) { const sc = this.toScreen(j.at); ctx.moveTo(sc[0] + j.radius * this.scale, sc[1]); ctx.arc(sc[0], sc[1], j.radius * this.scale, 0, Math.PI * 2, true); }
+      ctx.clip('evenodd');
+    }
+    for (const ar of roadsDrawn) {
+      const c = corridor(ar, cat.ratio), rl = roadLine(ar, cat.ratio);
+      ctx.strokeStyle = marking; ctx.lineWidth = Math.max(1, 0.6 * this.scale);
+      if ((ar.lanes ?? 2) === 2) { ctx.setLineDash([3 * this.scale, 3 * this.scale]); line(rl); ctx.stroke(); ctx.setLineDash([]); }
+      else for (const o of [c.road / 2 - 1.5, -(c.road / 2 - 1.5)]) { line(offsetPolyline(rl, o)); ctx.stroke(); }
+    }
+    ctx.restore();
+    for (const ar of roadsDrawn) {
+      const sel = app.selection?.kind === 'area' && app.selection.id === ar.id;
+      if (sel || badAreas.has(ar.id)) { path(areaOutline(ar, cat.ratio)); ctx.strokeStyle = sel ? accent : trackBad; ctx.lineWidth = 2 * dpr; ctx.stroke(); }
+    }
+    // handles, points and labels on top
+    for (const ar of app.project.areas) {
+      if (ar.pts.length < 2) continue;
+      const sel = app.selection?.kind === 'area' && app.selection.id === ar.id;
+      if (sel) {
+        // Bézier handles: a line from the point to each handle end, with a round knob
+        ctx.strokeStyle = alpha(accent, 0.8); ctx.lineWidth = 1 * dpr;
+        for (const h of this.handleEnds(ar)) {
+          const a0 = this.toScreen(ar.pts[h.vi]), b0 = this.toScreen(h.at);
+          ctx.beginPath(); ctx.moveTo(a0[0], a0[1]); ctx.lineTo(b0[0], b0[1]); ctx.stroke();
+          ctx.fillStyle = accent; ctx.beginPath(); ctx.arc(b0[0], b0[1], 3.5 * dpr, 0, Math.PI * 2); ctx.fill();
+        }
+      }
+      if (sel) for (const q of ar.pts) { const sc = this.toScreen(q); ctx.fillStyle = v('--panel', '#fff'); ctx.strokeStyle = accent; ctx.lineWidth = 1.5 * dpr; ctx.fillRect(sc[0] - 4 * dpr, sc[1] - 4 * dpr, 8 * dpr, 8 * dpr); ctx.strokeRect(sc[0] - 4 * dpr, sc[1] - 4 * dpr, 8 * dpr, 8 * dpr); }
+      const lp = this.toScreen(labelPoint(ar));
+      ctx.font = `600 ${11 * dpr}px sans-serif`; ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+      ctx.strokeStyle = v('--panel', '#fff'); ctx.lineWidth = 3 * dpr; ctx.strokeText(ar.name, lp[0], lp[1]);
+      ctx.fillStyle = ink; ctx.fillText(ar.name, lp[0], lp[1]); ctx.textBaseline = 'alphabetic';
+    }
+    // track
     const wps = worldPieces(cat, app.project.layout);
     const chk = this.checks();
     const bad = new Set([...chk.overlaps.flatMap((o) => [o.a, o.b]), ...chk.outside.map((o) => o.piece)]);
@@ -497,6 +819,12 @@ export class Editor2D {
       for (const line of app.preview.fit.tunnelLines) { ctx.beginPath(); line.forEach((p, i) => { const s = this.toScreen(p); if (i) ctx.lineTo(s[0], s[1]); else ctx.moveTo(s[0], s[1]); }); ctx.stroke(); }
       ctx.globalAlpha = 1;
       for (const run of app.preview.fit.runs) for (const pt of run.portals) { const s = this.toScreen([pt.x, pt.y]); ctx.fillStyle = tunnelC; ctx.fillRect(s[0] - 5, s[1] - 5, 10, 10); }
+      const tight = this.tightPoints();
+      if (tight.length) {
+        ctx.fillStyle = alpha(trackBad, 0.35);
+        const r = Math.max(3 * dpr, levelsFor(cat, app.project.fit).boreHalfWidth * this.scale);
+        for (const p of tight) { const s = this.toScreen(p); ctx.beginPath(); ctx.arc(s[0], s[1], r, 0, Math.PI * 2); ctx.fill(); }
+      }
     }
     // open ends
     for (const o of chk.openEnds) {
@@ -512,9 +840,11 @@ export class Editor2D {
       const fp = modelFootprint(app, m); if (!fp) continue;
       path(fp);
       const sel = app.selection?.kind === 'model' && app.selection.id === m.id;
-      ctx.fillStyle = alpha(m.mode === 'add' ? addC : subC, 0.35);
+      // coloured by its scenery kind; a subtractive model keeps its cut-out colour
+      const kc = m.mode === 'sub' ? subC : areaC(m.kind ?? 'other');
+      ctx.fillStyle = alpha(kc, 0.45);
       ctx.fill();
-      ctx.strokeStyle = sel ? accent : m.mode === 'add' ? addC : subC; ctx.lineWidth = (sel ? 2.5 : 1.5) * dpr;
+      ctx.strokeStyle = sel ? accent : kc; ctx.lineWidth = (sel ? 2.5 : 1.5) * dpr;
       if (m.separate) ctx.setLineDash([4 * dpr, 3 * dpr]);
       ctx.stroke(); ctx.setLineDash([]);
     }
@@ -553,6 +883,41 @@ export class Editor2D {
     };
     for (const m of app.project.measurements) drawMeasure([m.a[0], m.a[1]], [m.b[0], m.b[1]], `${m.label ? m.label + ' ' : ''}${Math.hypot(m.b[0] - m.a[0], m.b[1] - m.a[1], m.b[2] - m.a[2]).toFixed(1)} mm`);
     if (this.measure) drawMeasure(this.measure.a, this.measure.b, `${dist(this.measure.a, this.measure.b).toFixed(1)} mm`);
+    // area being drawn
+    if (this.tool === 'area') {
+      const col = areaC(this.areaKind);
+      // where a road point would land when it snaps to another road
+      if (AREA_KINDS[this.areaKind].shape === 'path' && this.drag?.mode !== 'pen') {
+        const sp = this.snapPoint(this.mouse, undefined, true);
+        if (dist(sp, this.mouse) > 1e-6) { const sc = this.toScreen(sp); ctx.strokeStyle = accent; ctx.lineWidth = 2 * dpr; ctx.beginPath(); ctx.arc(sc[0], sc[1], 7 * dpr, 0, Math.PI * 2); ctx.stroke(); }
+      }
+      ctx.strokeStyle = col; ctx.fillStyle = alpha(col, 0.25); ctx.lineWidth = 2 * dpr; ctx.setLineDash([6 * dpr, 4 * dpr]);
+      const d = this.drag;
+      if (d?.mode === 'rect' && d.at && d.moved) {
+        const b2 = this.snapPoint(this.mouse), a2 = d.at;
+        path([a2, [b2[0], a2[1]], b2, [a2[0], b2[1]]]); ctx.fill(); ctx.stroke();
+        ctx.setLineDash([]); ctx.fillStyle = ink; ctx.font = `${11 * dpr}px sans-serif`; ctx.textAlign = 'left';
+        const sc = this.toScreen(b2); ctx.fillText(`${Math.abs(b2[0] - a2[0]).toFixed(0)} × ${Math.abs(b2[1] - a2[1]).toFixed(0)} mm`, sc[0] + 10, sc[1] + 16);
+      } else if (d?.mode === 'lasso' && d.trail && d.moved) {
+        path(d.trail); ctx.fill(); ctx.stroke();
+      } else if (this.draft?.length) {
+        const k = AREA_KINDS[this.areaKind], penning = d?.mode === 'pen';
+        // while pulling a handle the curve ends at the point being placed; otherwise it follows the mouse
+        const pts = penning ? this.draft : [...this.draft, this.snapPoint(this.mouse, undefined, k.shape === 'path')];
+        const hs = penning ? this.draftHandles : [...this.draftHandles, null];
+        const shown = k.curve && pts.length >= 2 ? bezierPath(pts, hs, k.shape === 'polygon' && pts.length >= 3) : pts;
+        if (k.shape === 'path') {
+          ctx.setLineDash([]); ctx.globalAlpha = 0.6; line(shown); ctx.lineWidth = Math.max(2, laneW(this.areaLanes) * this.scale); ctx.stroke(); ctx.globalAlpha = 1;
+        } else { path(shown); ctx.fill(); ctx.stroke(); }
+        ctx.setLineDash([]);
+        this.draft.forEach((q, i) => {
+          const sc = this.toScreen(q), h = this.draftHandles[i];
+          if (h) for (const o of h) { const e2 = this.toScreen([q[0] + o[0], q[1] + o[1]]); ctx.strokeStyle = col; ctx.lineWidth = 1 * dpr; ctx.beginPath(); ctx.moveTo(sc[0], sc[1]); ctx.lineTo(e2[0], e2[1]); ctx.stroke(); ctx.fillStyle = col; ctx.beginPath(); ctx.arc(e2[0], e2[1], 3 * dpr, 0, Math.PI * 2); ctx.fill(); }
+          ctx.fillStyle = col; ctx.beginPath(); ctx.arc(sc[0], sc[1], 4 * dpr, 0, Math.PI * 2); ctx.fill();
+        });
+      }
+      ctx.setLineDash([]);
+    }
   }
 
   /** Save the current 2D measurement as a pinned dimension. */

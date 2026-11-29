@@ -6,6 +6,8 @@ import type { FitParams, TunnelObject } from '../terrain/fit';
 import type { Printer } from '../pipeline/tiling';
 import type { ParametricBoardSpec, Board } from '../board/board';
 import type { Vec3 } from '../core';
+import type { Area, AreaKind } from '../scenery/areas';
+import type { PreviewSettings } from '../sim/train';
 
 export type JointStyle = 'none' | 'pins' | 'puzzle' | 'magnets';
 export type FixingStyle = 'glue' | 'screws' | 'pins';
@@ -81,6 +83,10 @@ export interface PlacedModel {
   depthLimit: number;       // subtractive: stop this far above the tile floor
   protectTrack: boolean;
   hullFallback: boolean;
+  /** Scenery kind it's listed and coloured as (default Other). */
+  kind?: AreaKind;
+  /** Level the ground under its footprint to its base. */
+  flatten?: boolean;
 }
 
 export interface LibraryModel { id: string; name: string; asset: string; tris: number; repaired?: string }
@@ -88,7 +94,8 @@ export interface LibraryModel { id: string; name: string; asset: string; tris: n
 export interface SavedMeasure { id: string; a: Vec3; b: Vec3; label?: string; inMap: boolean }
 
 export interface Project {
-  version: 1;
+  /** Schema version (see SCHEMA_VERSION and migrate() in store.ts). */
+  version: number;
   name: string;
   scale: Scale;
   inventory: Inventory;
@@ -96,6 +103,8 @@ export interface Project {
   terrain: TerrainSettings;
   layout: Layout;
   tunnels: TunnelObject[];
+  /** Planned scenery areas: buildings, roads, foliage, water… */
+  areas: Area[];
   fit: FitParams;
   printer: Printer;
   print: PrintSettings;
@@ -105,6 +114,8 @@ export interface Project {
   models: { library: LibraryModel[]; placed: PlacedModel[] };
   measurements: SavedMeasure[];
   exportFormat: '3mf' | 'stl';
+  /** Preview tab: the train and how the turnouts are set. */
+  preview: PreviewSettings;
   /** Guided setup: the tab the user was on and the tabs whose guide has been shown. */
   guide?: GuideState;
 }

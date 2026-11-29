@@ -1,4 +1,7 @@
 import { Vec2, Pose } from '../core';
+import { applyAreas } from '../scenery/flatten';
+import type { Area } from '../scenery/areas';
+import type { RoadGrade } from '../scenery/flatten';
 import type { Catalog } from '../catalog/catalog';
 import type { WorldPiece } from '../track/layout';
 import { sampleSeg } from '../track/geometry';
@@ -85,6 +88,8 @@ export interface FitResult {
   levels: Levels;
   centrelines: Vec2[][];  // one polyline per path segment
   tunnelLines: Vec2[][];  // centreline pieces that are in tunnel
+  /** Roads that had to be steeper than their grade to meet the roads or track they connect to. */
+  roadGrades: RoadGrade[];
 }
 
 export function levelsFor(cat: Catalog, p: FitParams): Levels {
@@ -185,12 +190,20 @@ function erodeSet(adj: { to: number; w: number }[][], set: boolean[], r: number)
  * Fit the terrain to a flat layout: classify tunnel vs cut, flatten the formation,
  * and blend banks (cuts) and embankments at the bank angle.
  */
-export function fitTerrain(cat: Catalog, srcIn: HeightGrid, wps: WorldPiece[], p: FitParams, tunnels: TunnelObject[] = []): FitResult {
-  let src = srcIn;
+export function fitTerrain(cat: Catalog, srcIn: HeightGrid, wps: WorldPiece[], p: FitParams, tunnels: TunnelObject[] = [], areas: Area[] = []): FitResult {
   const lv = levelsFor(cat, p);
-  const step = Math.max(1, src.cell);
+  const step = Math.max(1, srcIn.cell);
   const { nodes, adj, centrelines, lineNodes } = buildGraph(wps, step * 2);
   const halfRoad = cat.constants.roadbedWidth / 2;
+  // Scenery areas are levelled before the fit (so tunnels see the new ground) and again after it
+  // (below). Roads crossing the track are pinned to the formation there: a level crossing.
+  const areaBlend = p.bankBlend ?? defaultBankBlend(cat);
+  // Before the fit, only track that isn't going to be in a tunnel can be crossed (low natural ground,
+  // not forced into a tunnel); afterwards, exactly the open track.
+  const forcedTunnel = (i: number) => wps[nodes[i].piece].placed.section === 'tunnel' || tunnels.some((t) => insideTunnel(t, nodes[i].x, nodes[i].y) <= 1);
+  const pinsFor = (open: (i: number) => boolean) => ({ points: nodes.filter((_, i) => open(i)).map((n) => [n.x, n.y] as Vec2), halfWidth: halfRoad + p.shoulder, level: lv.formation });
+  const pins = pinsFor((i) => !forcedTunnel(i) && sample(srcIn, nodes[i].x, nodes[i].y) < lv.boreTop + p.roofMin);
+  let src = areas.length ? applyAreas(srcIn, areas, areaBlend, cat.ratio, p.bankAngle, srcIn, pins) : srcIn;
   const needForTunnel = lv.boreTop + p.roofMin;
 
   // ground under each node: highest point across the roadbed width
@@ -363,7 +376,21 @@ export function fitTerrain(cat: Catalog, srcIn: HeightGrid, wps: WorldPiece[], p
     const v = k > 1e-6 ? smoothMax(g, lower, k) : Math.max(g, lower);
     out.h[idx] = k > 1e-6 ? smoothMin(v, upper, k) : Math.min(v, upper);
   }
-  return { grid: out, samples, runs, levels: lv, centrelines, tunnelLines };
+  // Re-level the scenery areas over the fitted ground so the track's cut banks don't slice through a
+  // road or plot further out. The track bed and shoulders always stay as fitted, and the ground over
+  // a tunnel never drops below what the tunnel's roof needs.
+  const roadGrades: RoadGrade[] = [];
+  if (areas.length) {
+    const re = applyAreas(out, areas, areaBlend, cat.ratio, p.bankAngle, srcIn, pinsFor((i) => !tunnel[i]), roadGrades);
+    for (let idx = 0; idx < out.h.length; idx++) {
+      if (re.h[idx] === out.h[idx]) continue;
+      const d = best[idx], dT = bestTunnel[idx];
+      if (d <= flatHalf + out.cell || dT <= flatHalf + out.cell) continue;
+      const roof = Number.isFinite(dT) ? needForTunnel - Math.max(0, dT - portalWing) * tanA : -Infinity;
+      out.h[idx] = Math.max(re.h[idx], roof);
+    }
+  }
+  return { grid: out, samples, runs, levels: lv, centrelines, tunnelLines, roadGrades };
 }
 
 function smooth01(t: number): number {

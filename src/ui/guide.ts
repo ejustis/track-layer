@@ -8,9 +8,10 @@ export const STAGE_INFO: Record<string, string> = {
   board: 'Set the size and corners of your mounting board, or upload its outline as STL, 3MF, SVG or DXF. Margins keep the track away from the edge.',
   terrain: 'Generate hills from a seed, load a heightmap or GeoTIFF, or start flat. Then shape it with the raise, lower, smooth and flatten brushes in the plan.',
   track: 'List the Kato Unitrack you own, then place pieces in the plan or let Auto layout find loops that fit. Checks flag overlaps and open ends.',
+  scenery: 'Plan the whole map. Draw roads as curves (drag as you click to bend them), sketch ponds and woods freehand, mark out buildings and fields, and import STL, 3MF or OBJ models. Pick a kind for each; buildings, roads and water can level the ground under them.',
   fit: 'Set how the track bed sits in the ground and drop tunnels on the track. The preview shows cuts, banks and tunnels as you go.',
-  models: 'Import STL, 3MF or OBJ buildings, or add simple shapes, then snap them to the ground, beside the track or to the board edge.',
-  print: 'Enter your printer’s bed size, choose joints and fixings, print a test strip of two tiles, then build all the tiles.',
+  preview: 'Run a train round the layout in 3D. Throw the turnouts to see where it goes, and the tunnel check shows whether your train fits through every tunnel.',
+  print: 'Finalize the print: enter your printer’s bed size, choose joints and fixings, print a test strip of two tiles, then build all the tiles. Build tiles in the top bar does the same from any tab.',
   export: 'Download every tile, the assembly map, the drilling template and the parts list as one zip.',
 };
 

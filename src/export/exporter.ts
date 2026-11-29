@@ -1,4 +1,5 @@
 import { zip, strToU8 } from 'fflate';
+import { AREA_KINDS, corridor, offsetPolyline, labelPoint, polylineLength, areaSize, roadLine, areaPath } from '../scenery/areas';
 import { jsPDF } from 'jspdf';
 import type { Project } from '../project/types';
 import type { BuildOutput, Part } from '../pipeline/build';
@@ -57,9 +58,9 @@ export function drawAssemblyMap(ctx: CanvasRenderingContext2D | OffscreenCanvasR
   const bb = bbox(board.rings[0]);
   const pad = 60;
   const s = (o.width - 2 * pad) / (bb.maxX - bb.minX);
-  const H = Math.ceil((bb.maxY - bb.minY) * s + 2 * pad + 60);
+  const H = Math.ceil((bb.maxY - bb.minY) * s + 2 * pad + 60 + ((p.areas ?? []).length ? 20 : 0));
   const X = (x: number) => pad + (x - bb.minX) * s;
-  const Y = (y: number) => H - 60 - pad - (y - bb.minY) * s + 0;
+  const Y = (y: number) => H - 60 - ((p.areas ?? []).length ? 20 : 0) - pad - (y - bb.minY) * s + 0;
   const poly = (ring: Polygon) => { ctx.beginPath(); ring.forEach(([x, y], i) => (i ? ctx.lineTo(X(x), Y(y)) : ctx.moveTo(X(x), Y(y)))); ctx.closePath(); };
   ctx.fillStyle = '#ffffff'; ctx.fillRect(0, 0, o.width, H);
   ctx.lineJoin = 'round';
@@ -70,6 +71,31 @@ export function drawAssemblyMap(ctx: CanvasRenderingContext2D | OffscreenCanvasR
     ctx.strokeStyle = '#7a8796'; ctx.lineWidth = 1.5;
     for (const r of t.rings) { poly(r); ctx.stroke(); }
   });
+  // scenery areas: plots, then every road's sidewalk band, then every carriageway on top, so roads
+  // that meet merge into one surface
+  const ratioM = getCatalog(p.scale).ratio;
+  const roadsM = (p.areas ?? []).filter((a) => a.shape === 'path' && a.pts.length >= 2);
+  for (const a of p.areas ?? []) {
+    if (a.shape !== 'polygon' || a.pts.length < 3) continue;
+    const col = AREA_KINDS[a.kind].color;
+    poly(areaPath(a)); ctx.globalAlpha = 0.45; ctx.fillStyle = col; ctx.fill(); ctx.globalAlpha = 1;
+    ctx.strokeStyle = col; ctx.lineWidth = 1.5; ctx.stroke();
+  }
+  const strokeLine = (pts: Vec2[]) => { ctx.beginPath(); pts.forEach(([x, y], i) => (i ? ctx.lineTo(X(x), Y(y)) : ctx.moveTo(X(x), Y(y)))); ctx.stroke(); };
+  ctx.lineCap = 'butt'; ctx.lineJoin = 'round';
+  for (const a of roadsM) {
+    const c = corridor(a, ratioM);
+    if (!c.sidewalk) continue;
+    ctx.strokeStyle = '#cfc9bd'; ctx.lineWidth = Math.max(1, (c.left + c.right) * s);
+    strokeLine(offsetPolyline(roadLine(a, ratioM), (c.left - c.right) / 2));
+  }
+  for (const a of roadsM) {
+    ctx.strokeStyle = AREA_KINDS[a.kind].color; ctx.lineWidth = Math.max(1, corridor(a, ratioM).road * s);
+    strokeLine(roadLine(a, ratioM));
+  }
+  ctx.font = `${Math.max(10, Math.round(15 * o.width / 2400))}px sans-serif`; ctx.fillStyle = '#333'; ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+  for (const a of p.areas ?? []) if (a.pts.length >= 2) { const [lx, ly] = labelPoint(a); ctx.fillText(a.name, X(lx), Y(ly)); }
+  ctx.textBaseline = 'alphabetic';
   // lids
   ctx.fillStyle = 'rgba(160, 110, 40, 0.18)';
   // track
@@ -132,6 +158,16 @@ export function drawAssemblyMap(ctx: CanvasRenderingContext2D | OffscreenCanvasR
     `${p.name} · ${p.scale} · ${out.tiling.tiles.length} tiles · board ${Math.round(bb.maxX - bb.minX)} × ${Math.round(bb.maxY - bb.minY)} mm`,
     'Dashed brown = tunnel. Dots at seams = joints. Red N / blue S = magnet pole facing out of that tile. Orange crosses = board fixings.',
   ];
+  const kinds = [...new Set((p.areas ?? []).map((a) => a.kind))];
+  if (kinds.length) {
+    // colour key for the scenery areas, on its own line
+    let x = pad; const y = H - 40 + legend.length * 20, sz = 12;
+    ctx.fillText('Scenery:', x, y); x += ctx.measureText('Scenery: ').width;
+    for (const k of kinds) {
+      ctx.fillStyle = AREA_KINDS[k].color; ctx.fillRect(x, y - sz + 2, sz, sz); x += sz + 4;
+      ctx.fillStyle = '#111'; ctx.fillText(AREA_KINDS[k].label, x, y); x += ctx.measureText(AREA_KINDS[k].label).width + 14;
+    }
+  }
   legend.forEach((l, i) => ctx.fillText(l, pad, H - 40 + i * 20));
   return { height: H };
 }
@@ -159,6 +195,14 @@ export function assemblyPDF(dataURL: string, w: number, h: number, p: Project, o
   let y = 28;
   const line = (t: string) => { if (y > 280) { doc.addPage('a4', 'portrait'); y = 18; } doc.text(t, 15, y); y += 5; };
   for (const l of partsList(p, out).split('\n')) line(l);
+  if ((p.areas ?? []).length) {
+    const ratio = getCatalog(p.scale).ratio;
+    y += 4; doc.setFontSize(12); line('Scenery plan'); doc.setFontSize(9);
+    for (const a of p.areas) {
+      const size = a.shape === 'path' ? `${(polylineLength(roadLine(a, ratio)) / 10).toFixed(0)} cm road, ${(corridor(a, ratio).left + corridor(a, ratio).right).toFixed(0)} mm wide` : `${(areaSize(a, ratio) / 100).toFixed(0)} cm²`;
+      line(`${AREA_KINDS[a.kind].label}: ${a.name} (${size}${a.flatten ? ', levelled' : ''})${a.notes ? ` - ${a.notes.replace(/\s+/g, ' ')}` : ''}`);
+    }
+  }
   return new Uint8Array(doc.output('arraybuffer'));
 }
 
@@ -258,7 +302,7 @@ export async function exportTestZip(p: Project, out: BuildOutput): Promise<Uint8
     '- The strips butt together flat, with the seam gap you expect.',
     '- The joints go together: pins slide in, magnets attract (see the assembly map for poles), puzzle tabs fit.',
     '- Kato roadbed drops into the seat snugly and sits level across the seam, and rail joiners line up.',
-    '- If the seat is too tight or too loose, adjust "Seat fit tolerance" (Fit tab); for joints, adjust their clearance (Print tab).',
+    '- If the seat is too tight or too loose, adjust "Seat fit tolerance" (Fit tab); for joints, adjust their clearance (Finalize tab).',
     '',
     ...out.hardware.map((h) => `Hardware: ${h.qty} × ${h.item}`),
     ...out.warnings.map((w) => `Warning: ${w}`),
