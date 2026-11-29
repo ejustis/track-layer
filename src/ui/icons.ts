@@ -9,7 +9,7 @@ const PATHS: Record<string, string> = {
   preview: '<circle cx="12" cy="12" r="9"/><path d="M10 8.5v7l6-3.5z"/>',
   fit: '<path d="M3 20v-9a9 9 0 0 1 18 0v9"/><path d="M8 20v-6a4 4 0 0 1 8 0v6"/>',
   models: '<path d="M12 3l8 4.5v9L12 21l-8-4.5v-9z"/><path d="M12 12l8-4.5M12 12v9M12 12L4 7.5"/>',
-  print: '<path d="M6 9V3h12v6"/><path d="M6 17H4v-8h16v8h-2"/><path d="M6 14h12v7H6z"/>',
+  print: '<path d="M5 21V4"/><path d="M5 4h11l-2 4 2 4H5"/>',
   export: '<path d="M12 3v12"/><path d="M7 10l5 5 5-5"/><path d="M4 21h16"/>',
   save: '<path d="M12 3v12"/><path d="M7 10l5 5 5-5"/><path d="M4 21h16"/>',
   undo: '<path d="M9 14L4 9l5-5"/><path d="M4 9h11a5 5 0 0 1 0 10h-3"/>',
@@ -18,6 +18,9 @@ const PATHS: Record<string, string> = {
   sun: '<circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M2 12h2M20 12h2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4"/>',
   moon: '<path d="M20 14A8 8 0 1 1 10 4a6 6 0 0 0 10 10z"/>',
   compass: '<circle cx="12" cy="12" r="9"/><path d="M15.5 8.5l-2 5-5 2 2-5z"/>',
+  alert: '<path d="M12 3l10 18H2z"/><path d="M12 10v5M12 18v.5"/>',
+  build: '<path d="M4 20h16"/><path d="M6 20v-6h5v6M13 20V9h5v11"/><path d="M8.5 14V8l2-3"/>',
+  check: '<path d="M5 12.5l4.5 4.5L19 7.5"/>',
   chevronLeft: '<path d="M15 6l-6 6 6 6"/>',
   chevronRight: '<path d="M9 6l6 6-6 6"/>',
 };

@@ -297,7 +297,7 @@ export async function exportTestZip(p: Project, out: BuildOutput): Promise<Uint8
     '- The strips butt together flat, with the seam gap you expect.',
     '- The joints go together: pins slide in, magnets attract (see the assembly map for poles), puzzle tabs fit.',
     '- Kato roadbed drops into the seat snugly and sits level across the seam, and rail joiners line up.',
-    '- If the seat is too tight or too loose, adjust "Seat fit tolerance" (Fit tab); for joints, adjust their clearance (Print tab).',
+    '- If the seat is too tight or too loose, adjust "Seat fit tolerance" (Fit tab); for joints, adjust their clearance (Finalize tab).',
     '',
     ...out.hardware.map((h) => `Hardware: ${h.qty} × ${h.item}`),
     ...out.warnings.map((w) => `Warning: ${w}`),

@@ -24,7 +24,11 @@ All notable changes to Track Landscape Generator. Versions follow [Semantic Vers
   - Play/Pause, Reverse and the view options ("See through terrain", "Follow train") sit at the top of the 3D view, with the route-ahead status beside them; Space starts and stops the train.
 - **Tunnel clearance check** (Preview tab): works out how far each locomotive and car swings in and out on the curves inside every tunnel and compares it with the bore. Tight sections show red on the 2D plan and in 3D, cars turn red while they're in one, and a button widens the bores just enough. Thin tunnel roofs and trains too tall for the bore are reported as well.
 
+- **Warnings** in the top bar: a count of everything the app flags (track overlaps and open ends, pieces you don't own, scenery problems, deep road cuts, tunnels too tight for the train, failed previews, tiles that don't fit the printer). Click it for the list; each entry takes you to where to fix it.
+- **Build tiles** in the top bar, from any tab, with a dot showing whether the tiles are up to date. **Auto** rebuilds after changes, at most once every 10 s to 5 min (remembered in this browser).
+
 ### Changed
+- The Print tab is now called **Finalize**.
 - The Track tab's piece palette lists the parts in your inventory first. Other parts are grouped below and dimmed.
 - Placing a piece you don't own (or own too few of) shows a warning straight away.
 - Project files are now schema version 2. Older files open and are upgraded automatically.

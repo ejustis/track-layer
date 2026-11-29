@@ -35,7 +35,7 @@ type Nodes = (Node | null)[];
 
 export type TabId = 'project' | 'board' | 'terrain' | 'track' | 'scenery' | 'fit' | 'preview' | 'print' | 'export';
 
-const TABS: [TabId, string][] = [['project', 'Project'], ['board', 'Board'], ['terrain', 'Terrain'], ['track', 'Track'], ['scenery', 'Scenery'], ['fit', 'Fit'], ['preview', 'Preview'], ['print', 'Print'], ['export', 'Export']];
+const TABS: [TabId, string][] = [['project', 'Project'], ['board', 'Board'], ['terrain', 'Terrain'], ['track', 'Track'], ['scenery', 'Scenery'], ['fit', 'Fit'], ['preview', 'Preview'], ['print', 'Finalize'], ['export', 'Export']];
 
 export class Panels {
   tab: TabId = 'project';
@@ -745,13 +745,13 @@ export class Panels {
       selRow('Template paper', this.paper, [['a4', 'A4'], ['letter', 'US Letter']], (v) => { this.paper = v; }),
     ];
     if (!app.build) {
-      out.push(el('div', { class: 'warn' }, 'Build the tiles first (Print tab).'), el('div', { class: 'btns' }, btn('Build all tiles', () => { app.runBuild(); this.show('print'); }, 'primary')));
+      out.push(el('div', { class: 'warn' }, 'Build the tiles first (Finalize tab).'), el('div', { class: 'btns' }, btn('Build all tiles', () => { app.runBuild(); this.show('print'); }, 'primary')));
       out.push(el('div', { class: 'btns' }, btn('Download parts list only', () => download('parts-list.csv', partsList(p, null), 'text/csv'))));
       return out;
     }
     const b = app.build;
     if (b.testFit) {
-      out.push(el('div', { class: 'warn' }, `The current build is a test fit of ${b.testFit.a} and ${b.testFit.b}. Build all tiles (Print tab) to export the full set.`),
+      out.push(el('div', { class: 'warn' }, `The current build is a test fit of ${b.testFit.a} and ${b.testFit.b}. Build all tiles (Finalize tab) to export the full set.`),
         el('div', { class: 'btns' }, btn('Download test strips (.zip)', async () => download(`test-fit-${b.testFit!.a}-${b.testFit!.b}.zip`, await exportTestZip(p, b), 'application/zip'), 'primary'),
           btn('Build all tiles', () => { app.runBuild(); this.show('print'); })));
       return out;

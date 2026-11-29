@@ -58,6 +58,12 @@ export class App {
   /** Tiles picked for a test fit (highlighted in the 2D view). */
   testPair: [string, string] | null = null;
   status = '';
+  /** Rebuild the tiles automatically, at most once every `every` seconds, after changes (a UI preference). */
+  autoBuild: { on: boolean; every: number } = loadAutoBuild();
+  /** True when the inputs have changed since the last full build (or there hasn't been one). */
+  buildStale = true;
+  private inputVersion = 0;
+  private autoTimer: number | undefined;
   /** Bumped when a different project is loaded or started (not on undo/redo). */
   projectSerial = 0;
   private listeners: Listener[] = [];
@@ -120,6 +126,9 @@ export class App {
       if (['layout', 'board', 'terrain', 'terrain-edit', 'models', 'settings', 'project', 'areas'].includes(k)) {
         // results are stale once inputs change
         if (this.build) { this.build = null; this.pending.add('build'); }
+        this.inputVersion++;
+        if (!this.buildStale) { this.buildStale = true; this.pending.add('build'); }
+        this.scheduleAutoBuild();
       }
       if (['layout', 'board', 'terrain', 'terrain-edit', 'settings', 'project', 'areas'].includes(k) || (k === 'models' && this.project.models.placed.some((m) => m.flatten))) {
         if (this.preview) { this.lastTiling = this.preview.tiling; this.preview = null; this.terrainVersion++; }
@@ -319,7 +328,28 @@ export class App {
     }
   }
 
+  /** Turn automatic rebuilding on or off, or change how often it may run (saved in this browser). */
+  setAutoBuild(on: boolean, every = this.autoBuild.every) {
+    this.autoBuild = { on, every: Math.max(5, Math.min(3600, every)) };
+    try { localStorage.setItem('tlg.autoBuild', JSON.stringify(this.autoBuild)); } catch { /* storage blocked */ }
+    clearTimeout(this.autoTimer); this.autoTimer = undefined;
+    this.scheduleAutoBuild();
+    this.changed(['build']);
+  }
+
+  /** With auto rebuild on, build once the timer runs out if anything changed (not mid-stroke or mid-build). */
+  private scheduleAutoBuild() {
+    if (!this.autoBuild.on || this.autoTimer !== undefined) return;
+    this.autoTimer = window.setTimeout(() => {
+      this.autoTimer = undefined;
+      if (!this.autoBuild.on || !this.buildStale) return;
+      if (this.buildState.running || this.stroke || !this.wasm) { this.scheduleAutoBuild(); return; }
+      void this.runBuild();
+    }, this.autoBuild.every * 1000);
+  }
+
   async runBuild(onlyTiles?: string[]) {
+    const startVersion = this.inputVersion;
     this.buildState = { running: true, msg: 'Starting…', frac: 0 };
     this.changed(['build']);
     const t0 = performance.now();
@@ -329,10 +359,12 @@ export class App {
       this.lastTiling = this.build.tiling;
       this.terrainVersion++;
       this.buildState = { running: false, msg: `Built ${this.build.parts.length} parts in ${((performance.now() - t0) / 1000).toFixed(1)} s`, frac: 1 };
+      if (!onlyTiles) this.buildStale = this.inputVersion !== startVersion;
     } catch (e) {
       this.buildState = { running: false, msg: '', frac: 0, error: (e as Error).message };
     }
     this.changed(['build', 'preview']);
+    if (this.buildStale) this.scheduleAutoBuild(); // changes arrived while building
   }
 
   /** Build just the strips either side of the seam between two tiles, for a quick fit print. */
@@ -353,4 +385,12 @@ export class App {
   cancelBuild() { this.client.cancel(); this.buildState = { running: false, msg: 'Cancelled', frac: 0 }; this.changed(['build']); }
 
   boardSize() { const b = boardBounds(this.board); return { w: b.maxX - b.minX, l: b.maxY - b.minY }; }
+}
+
+function loadAutoBuild(): { on: boolean; every: number } {
+  try {
+    const v = JSON.parse(localStorage.getItem('tlg.autoBuild') ?? 'null');
+    if (v && typeof v.on === 'boolean' && typeof v.every === 'number') return v;
+  } catch { /* storage blocked or bad value */ }
+  return { on: false, every: 30 };
 }

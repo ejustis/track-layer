@@ -11,7 +11,7 @@ export const STAGE_INFO: Record<string, string> = {
   scenery: 'Plan the whole map. Draw roads as curves (drag as you click to bend them), sketch ponds and woods freehand, mark out buildings and fields, and import STL, 3MF or OBJ models. Pick a kind for each; buildings, roads and water can level the ground under them.',
   fit: 'Set how the track bed sits in the ground and drop tunnels on the track. The preview shows cuts, banks and tunnels as you go.',
   preview: 'Run a train round the layout in 3D. Throw the turnouts to see where it goes, and the tunnel check shows whether your train fits through every tunnel.',
-  print: 'Enter your printer’s bed size, choose joints and fixings, print a test strip of two tiles, then build all the tiles.',
+  print: 'Finalize the print: enter your printer’s bed size, choose joints and fixings, print a test strip of two tiles, then build all the tiles. Build tiles in the top bar does the same from any tab.',
   export: 'Download every tile, the assembly map, the drilling template and the parts list as one zip.',
 };
 

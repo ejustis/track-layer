@@ -633,7 +633,7 @@ export class Editor2D {
   }
 
   /** Layout checks only change with the track, board or settings. */
-  private checks() {
+  checks() {
     const app = this.app;
     if (!this.chk || this.chk.version !== app.layoutVersion) {
       this.chk = { version: app.layoutVersion, result: time('checkLayout', () => checkLayout(app.cat, app.project.layout, app.project.inventory, app.board.rings, app.project.board.trackMargin)) };

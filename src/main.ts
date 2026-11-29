@@ -13,6 +13,7 @@ import { openChangelog } from './ui/changelog';
 import { APP_VERSION } from './version';
 import { TrainSim } from './sim/sim';
 import { routeText } from './ui/preview-panel';
+import { collectWarnings, Warning } from './ui/warnings';
 
 const app = new App();
 (window as any).app = app; // handy for debugging in the console
@@ -170,6 +171,66 @@ document.getElementById('project-actions')!.append(
   el('button', { class: 'primary save', onclick: () => download(`${app.project.name.replace(/[^\w.-]+/g, '_')}.landscape`, app.saveFile()) }, icon('save', 16), 'Save'),
 );
 document.getElementById('theme-slot')!.append(themePicker());
+
+// build tiles + auto rebuild (top bar)
+const buildBox = el('div', { class: 'build-actions', id: 'build-actions' });
+document.getElementById('project-actions')!.after(buildBox);
+const intervals: [number, string][] = [[10, '10 s'], [30, '30 s'], [60, '1 min'], [120, '2 min'], [300, '5 min']];
+const renderBuildBox = () => {
+  const bs = app.buildState, running = bs.running;
+  const state = running ? '' : !app.build || app.build.testFit ? (app.buildStale ? 'Not built yet' : '') : app.buildStale ? 'Out of date' : 'Up to date';
+  const every = el('select', { 'aria-label': 'Rebuild at most every', title: 'Rebuild at most every…', disabled: !app.autoBuild.on },
+    ...intervals.map(([v, l]) => el('option', { value: String(v), selected: v === app.autoBuild.every }, l))) as HTMLSelectElement;
+  every.onchange = () => app.setAutoBuild(true, parseFloat(every.value));
+  buildBox.replaceChildren(
+    el('button', { class: `build-btn ${running ? 'busy' : 'primary'}`, title: running ? 'Building the tiles. Click to cancel.' : `Build every tile${state ? ` (${state.toLowerCase()})` : ''}`,
+      onclick: () => (running ? app.cancelBuild() : void app.runBuild()) },
+      icon('build', 16), running ? `Building ${Math.round(bs.frac * 100)}%` : 'Build tiles',
+      !running && state ? el('span', { class: `build-state ${app.buildStale ? 'stale' : 'fresh'}`, title: state, 'aria-label': state }) : null),
+    el('div', { class: 'seg auto-build' },
+      el('button', { 'aria-pressed': String(app.autoBuild.on), class: app.autoBuild.on ? 'active' : '', title: 'Rebuild the tiles automatically after changes', onclick: () => app.setAutoBuild(!app.autoBuild.on) }, 'Auto'),
+      every),
+  );
+};
+renderBuildBox();
+app.on((k) => { if (k.has('build') || k.has('project') || k.has('layout') || k.has('areas') || k.has('models') || k.has('settings') || k.has('terrain') || k.has('board')) renderBuildBox(); });
+
+// warnings: a count in the top bar; click for the list, each linking to where to fix it
+const warnBtn = el('button', { class: 'warn-btn', type: 'button', 'aria-haspopup': 'dialog', 'aria-expanded': 'false' });
+const warnPop = el('div', { class: 'warn-pop', role: 'dialog', 'aria-label': 'Warnings', hidden: true });
+document.getElementById('tour-btn')!.before(warnBtn);
+document.body.append(warnPop);
+let warnings: Warning[] = [];
+const closeWarn = () => { warnPop.hidden = true; warnBtn.setAttribute('aria-expanded', 'false'); };
+const renderWarnPop = () => {
+  if (!warnings.length) { warnPop.replaceChildren(el('div', { class: 'warn-empty' }, icon('check', 16), 'No warnings')); return; }
+  const groups = [...new Set(warnings.map((w) => w.group))];
+  warnPop.replaceChildren(...groups.flatMap((g) => [el('div', { class: 'warn-group' }, g),
+    ...warnings.filter((w) => w.group === g).map((w) => el('button', { class: `warn-item ${w.level}`, type: 'button', onclick: () => {
+      closeWarn(); panels.show(w.tab); if (w.select) app.select(w.select);
+    } }, el('span', { class: 'warn-dot' }), w.text))]));
+};
+const renderWarnBtn = () => {
+  warnings = collectWarnings(app, editor, sim);
+  const bad = warnings.filter((w) => w.level === 'bad').length, n = warnings.length;
+  warnBtn.className = `warn-btn ${bad ? 'has-bad' : n ? 'has-warn' : 'none'}`;
+  warnBtn.title = n ? `${n} warning${n === 1 ? '' : 's'}${bad ? ` (${bad} serious)` : ''}. Click to see them.` : 'No warnings';
+  warnBtn.replaceChildren(icon(n ? 'alert' : 'check', 16), el('span', { class: 'warn-count' }, String(n)));
+  if (!warnPop.hidden) renderWarnPop();
+};
+warnBtn.onclick = (e) => {
+  e.stopPropagation();
+  if (!warnPop.hidden) { closeWarn(); return; }
+  renderWarnPop();
+  const r = warnBtn.getBoundingClientRect();
+  warnPop.style.top = `${r.bottom + 8}px`;
+  warnPop.style.right = `${Math.max(8, window.innerWidth - r.right)}px`;
+  warnPop.hidden = false; warnBtn.setAttribute('aria-expanded', 'true');
+};
+document.addEventListener('click', (e) => { if (!warnPop.hidden && !warnPop.contains(e.target as Node)) closeWarn(); });
+document.addEventListener('keydown', (e) => { if (e.key === 'Escape' && !warnPop.hidden) closeWarn(); });
+let warnRaf = 0;
+app.on(() => { if (!warnRaf) warnRaf = requestAnimationFrame(() => { warnRaf = 0; renderWarnBtn(); }); });
 const brandSub = document.getElementById('brand-sub')!;
 app.on((k) => { if (k.has('project')) brandSub.textContent = `${app.project.name} · ${app.project.scale} scale`; });
 
