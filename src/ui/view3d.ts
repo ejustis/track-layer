@@ -12,7 +12,7 @@ import { unpackMesh } from '../project/store';
 import { transformPoint } from './modelutil';
 import type { Part } from '../pipeline/build';
 import { sample, HeightGrid } from '../terrain/heightgrid';
-import { AREA_KINDS, AreaKind, corridor as roadCorridor, offsetPolyline, centroid, roadLine } from '../scenery/areas';
+import { AREA_KINDS, AreaKind, corridor as roadCorridor, offsetPolyline, centroid, roadLine, areaPath } from '../scenery/areas';
 import type { Vec2 } from '../core';
 import type { TrainSim } from '../sim/sim';
 import type { VehiclePose } from '../sim/train';
@@ -303,25 +303,26 @@ export class View3D {
           continue;
         }
         // polygon: triangulate, subdivide and drape
-        const contour = a.pts.map(([x, y]) => new THREE.Vector2(x, y));
+        const outline = areaPath(a);
+        const contour = outline.map(([x, y]) => new THREE.Vector2(x, y));
         const tris = THREE.ShapeUtils.triangulateShape(contour, []);
         const pos: number[] = [];
         const maxEdge = Math.max(4, grid.cell * 3);
-        for (const t of tris) subdivide(a.pts[t[0]], a.pts[t[1]], a.pts[t[2]], maxEdge, (p, q, r) => {
+        for (const t of tris) subdivide(outline[t[0]], outline[t[1]], outline[t[2]], maxEdge, (p, q, r) => {
           for (const v of [p, q, r]) pos.push(v[0], v[1], sample(grid, v[0], v[1]) + (a.kind === 'water' ? 0.2 : 0.35));
         });
         const geo = new THREE.BufferGeometry(); geo.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3)); geo.computeVertexNormals();
         const surf = new THREE.Mesh(geo, mat(colorOf(a.kind), a.kind === 'water' ? 0.8 : a.kind === 'foliage' ? 0.9 : 0.85));
         surf.userData = { kind: 'area', id: a.id, name: a.name }; g.add(surf);
         if (a.kind === 'building') {
-          const c = centroid(a.pts);
+          const c = centroid(outline);
           const shape = new THREE.Shape(contour);
           const h = 20 * k160;
           const block = new THREE.Mesh(new THREE.ExtrudeGeometry(shape, { depth: h, bevelEnabled: false }), new THREE.MeshStandardMaterial({ color: colorOf('building'), transparent: true, opacity: 0.35, roughness: 0.8, depthWrite: false }));
           block.position.z = sample(grid, c[0], c[1]);
           block.userData = { kind: 'area', id: a.id, name: a.name }; g.add(block);
         }
-        if (a.kind === 'foliage') scatterTrees(a.pts, 18 * k160, grid, k160, trees, (a.id.charCodeAt(a.id.length - 1) * 7919) % 100000);
+        if (a.kind === 'foliage') scatterTrees(outline, 18 * k160, grid, k160, trees, (a.id.charCodeAt(a.id.length - 1) * 7919) % 100000);
       }
       if (trees.length) {
         const n = Math.min(trees.length, 4000);

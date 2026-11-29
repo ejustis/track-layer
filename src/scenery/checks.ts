@@ -1,7 +1,7 @@
 import { Vec2, pointInPolygon, distToSegment, polygonArea } from '../core';
 import type { WorldPiece } from '../track/layout';
 import { sampleSeg } from '../track/geometry';
-import { Area, AreaKind, AREA_KINDS, areaOutline, areaSize, projectOnPolyline, corridor, roadLine } from './areas';
+import { Area, AreaKind, AREA_KINDS, areaOutline, areaSize, projectOnPolyline, corridor, roadLine, areaPath } from './areas';
 
 export interface AreaIssue { area: string; level: 'bad' | 'warn' | 'info'; text: string }
 
@@ -57,7 +57,7 @@ export function areaIssues(areas: Area[], wps: WorldPiece[], board: Vec2[][], ro
   }
   const buildings = areas.filter((a) => a.kind === 'building' && a.pts.length >= 3);
   for (let i = 0; i < buildings.length; i++) for (let j = i + 1; j < buildings.length; j++) {
-    if (polygonsOverlap(buildings[i].pts, buildings[j].pts)) out.push({ area: buildings[j].id, level: 'bad', text: `${buildings[i].name} and ${buildings[j].name} overlap` });
+    if (polygonsOverlap(areaPath(buildings[i]), areaPath(buildings[j]))) out.push({ area: buildings[j].id, level: 'bad', text: `${buildings[i].name} and ${buildings[j].name} overlap` });
   }
   return out;
 }

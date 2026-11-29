@@ -12,12 +12,12 @@ import { readMeshFile } from '../geometry/io';
 import { manifoldFromTriMesh } from '../geometry/mesh';
 import { decodeHeightmapFile } from '../terrain/imports';
 import { packFloats, packMesh } from '../project/store';
-import { uid, Vec3, dist, distToSegment, Vec2, pointInPolygon } from '../core';
-import { areaOutline } from '../scenery/areas';
+import { uid, Vec3, dist, distToSegment, Vec2 } from '../core';
+import { AREA_KINDS, AreaKind } from '../scenery/areas';
 import type { PlacedModel, ModelShape, JointStyle, FixingStyle } from '../project/types';
 import { sample } from '../terrain/heightgrid';
 import { levelsFor, defaultFit, defaultBankBlend, TunnelObject } from '../terrain/fit';
-import { localBounds, worldCorners } from './modelutil';
+import { localBounds, worldCorners, pruneLibrary } from './modelutil';
 import { sampleSeg } from '../track/geometry';
 import { icon, IconName } from './icons';
 import { Tour, STAGE_INFO } from './guide';
@@ -415,8 +415,9 @@ export class Panels {
   private sceneryTab(): Nodes {
     return sceneryTab({
       app: this.app, ed: this.ed, render: () => this.render(),
-      placeBox: (name, size, pos, rot) => this.addModel({ shape: 'box', name, size, pos, rot }),
-      models: () => this.modelsSection(),
+      placeBox: (name: string, size: Vec3, pos: Vec2, rot: number, kind: AreaKind) => this.addModel({ shape: 'box', name, size, pos, rot, kind }),
+      importModel: () => this.importModel(),
+      modelForm: (m: PlacedModel) => this.modelForm(m),
     });
   }
 
@@ -495,31 +496,14 @@ export class Panels {
       b.running ? btn('Cancel', () => this.app.cancelBuild()) : null);
   }
 
-  // ---------------- Models (part of the Scenery tab) ----------------
-  private modelsSection(): Nodes {
-    const app = this.app, p = app.project, ratio = app.cat.ratio;
-    const inArea = (m: PlacedModel) => p.areas.find((a) => a.pts.length >= 2 && pointInPolygon([m.pos[0], m.pos[1]], areaOutline(a, ratio)))?.name;
-    const out: Nodes = [h3('Models'),
-      hint('Buildings and other models printed with the terrain. Import your own, add a simple shape, or use "Place a model here" on a planned area.'),
-      el('div', { class: 'btns' }, btn('Import STL / 3MF / OBJ…', () => this.importModel(), 'primary'),
-        ...(['box', 'cylinder', 'wedge'] as ModelShape[]).map((s) => btn(`+ ${s}`, () => this.addModel({ shape: s, name: s })))),
-      el('div', { class: 'list' }, ...p.models.library.map((m) => el('div', { class: 'item' }, el('strong', {}, m.name), el('div', { class: 'muted' }, `${m.tris} triangles${m.repaired ? ` · ${m.repaired}` : ''}`),
-        el('div', { class: 'btns' }, btn('Place', () => this.addModel({ asset: m.asset, name: m.name })), btn('Remove', () => app.edit(['models'], (q) => { q.models.library = q.models.library.filter((x) => x.id !== m.id); q.models.placed = q.models.placed.filter((x) => x.asset !== m.asset); })))))),
-      p.models.placed.length ? el('div', { class: 'area-group' }, `Placed (${p.models.placed.length})`) : null,
-      el('div', { class: 'list' }, ...p.models.placed.map((m) => { const where = inArea(m); return el('div', { class: `item ${app.selection?.kind === 'model' && app.selection.id === m.id ? 'selected' : ''}`, onclick: () => app.select({ kind: 'model', id: m.id }) },
-        `${m.name} · ${m.mode === 'add' ? 'additive' : 'subtractive'}${m.separate ? ' · separate part' : ''}${where ? ` · on ${where}` : ''}`); })),
-    ];
-    const m = app.selection?.kind === 'model' ? p.models.placed.find((x) => x.id === (app.selection as any).id) : undefined;
-    if (m) out.push(...this.modelForm(m));
-    return out;
-  }
-
-  private addModel(o: { shape?: ModelShape; asset?: string; name: string; size?: Vec3; pos?: Vec2; rot?: number }) {
+  // ---------------- Models (listed in the Scenery tab) ----------------
+  private addModel(o: { shape?: ModelShape; asset?: string; name: string; size?: Vec3; pos?: Vec2; rot?: number; kind?: AreaKind }) {
     const app = this.app;
     const { w, l } = app.boardSize();
     const m: PlacedModel = {
       id: uid('mdl'), name: o.name, asset: o.asset, shape: o.shape, size: o.size ?? [40, 30, 20], pos: [o.pos?.[0] ?? w / 2, o.pos?.[1] ?? l / 2, 0], rot: [0, 0, o.rot ?? 0], scale: [1, 1, 1],
       mode: 'add', extendBase: true, sink: 0, separate: false, clearance: null, depthLimit: app.project.print.minFloor, protectTrack: true, hullFallback: false,
+      kind: o.kind ?? 'other',
     };
     m.pos[2] = this.groundUnder(m);
     app.edit(['models'], (q) => q.models.placed.push(m));
@@ -554,8 +538,11 @@ export class Panels {
     const vec = (label: string, v: Vec3, apply: (q: PlacedModel, i: number, val: number) => void, unit: string) =>
       el('div', { class: 'row' }, el('label', {}, `${label} (${unit})`), el('div', { style: 'display:grid;grid-template-columns:repeat(3,1fr);gap:3px' },
         ...v.map((val, i) => { const n = el('input', { type: 'number', value: String(+val.toFixed(2)), step: 'any', title: 'xyz'[i] }) as HTMLInputElement; n.onchange = () => set((q) => apply(q, i, parseFloat(n.value))); return n; })));
+    const kinds = (Object.keys(AREA_KINDS) as AreaKind[]).filter((k) => AREA_KINDS[k].shape === 'polygon');
     const out: Nodes = [h3(`Selected model: ${m.name}`),
       textRow('Name', m.name, (v) => set((q) => { q.name = v; })),
+      selRow<AreaKind>('Kind', m.kind ?? 'other', kinds.map((k) => [k, AREA_KINDS[k].label]), (v) => set((q) => { q.kind = v; q.flatten = AREA_KINDS[v].flatten || undefined; })),
+      chkRow('Level the ground under it', !!m.flatten, (v) => set((q) => { q.flatten = v || undefined; }), 'Flattens the terrain under its footprint to the height of its base, easing into the ground around it.'),
       selRow('Mode', m.mode, [['add', 'Additive (joined to terrain)'], ['sub', 'Subtractive (cut out)']], (v) => set((q) => { q.mode = v; })),
       vec('Position', m.pos, (q, i, v) => { q.pos[i] = v; }, 'mm'),
       vec('Rotation', m.rot, (q, i, v) => { q.rot[i] = v; }, '°'),
@@ -590,7 +577,7 @@ export class Panels {
       chkRow('Protect the track', m.protectTrack, (v) => set((q) => { q.protectTrack = v; }), 'When on, the model can never block the track or the train clearance.'),
       m.asset ? chkRow('Use convex hull if not watertight', m.hullFallback, (v) => set((q) => { q.hullFallback = v; })) : null,
       el('div', { class: 'btns' }, btn('Duplicate', () => { const c = { ...structuredClone(m), id: uid('mdl'), pos: [m.pos[0] + 20, m.pos[1] + 20, m.pos[2]] as Vec3 }; app.edit(['models'], (q) => q.models.placed.push(c)); app.select({ kind: 'model', id: c.id }); }),
-        btn('Delete', () => { app.edit(['models'], (q) => { q.models.placed = q.models.placed.filter((x) => x.id !== m.id); }); app.select(null); })),
+        btn('Delete', () => { app.edit(['models'], (q) => { q.models.placed = q.models.placed.filter((x) => x.id !== m.id); pruneLibrary(q); }); app.select(null); })),
     );
     return out;
   }

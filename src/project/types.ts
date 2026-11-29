@@ -6,7 +6,7 @@ import type { FitParams, TunnelObject } from '../terrain/fit';
 import type { Printer } from '../pipeline/tiling';
 import type { ParametricBoardSpec, Board } from '../board/board';
 import type { Vec3 } from '../core';
-import type { Area } from '../scenery/areas';
+import type { Area, AreaKind } from '../scenery/areas';
 import type { PreviewSettings } from '../sim/train';
 
 export type JointStyle = 'none' | 'pins' | 'puzzle' | 'magnets';
@@ -83,6 +83,10 @@ export interface PlacedModel {
   depthLimit: number;       // subtractive: stop this far above the tile floor
   protectTrack: boolean;
   hullFallback: boolean;
+  /** Scenery kind it's listed and coloured as (default Other). */
+  kind?: AreaKind;
+  /** Level the ground under its footprint to its base. */
+  flatten?: boolean;
 }
 
 export interface LibraryModel { id: string; name: string; asset: string; tris: number; repaired?: string }

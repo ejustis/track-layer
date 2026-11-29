@@ -1,5 +1,6 @@
 import type { App } from './state';
-import type { PlacedModel } from '../project/types';
+import type { PlacedModel, Project } from '../project/types';
+import type { Area } from '../scenery/areas';
 import type { Vec2, Vec3 } from '../core';
 import { unpackMesh } from '../project/store';
 import { boundsOf } from '../geometry/mesh';
@@ -45,4 +46,24 @@ export function hull(pts: Vec2[]): Vec2[] {
   for (const q of p) { while (lower.length >= 2 && cross(lower[lower.length - 2], lower[lower.length - 1], q) <= 0) lower.pop(); lower.push(q); }
   for (const q of p.reverse()) { while (upper.length >= 2 && cross(upper[upper.length - 2], upper[upper.length - 1], q) <= 0) upper.pop(); upper.push(q); }
   return [...lower.slice(0, -1), ...upper.slice(0, -1)];
+}
+
+/**
+ * Models set to level the ground become polygon areas for the terrain fit: their footprint,
+ * flattened to the height of the model's base.
+ */
+export function modelAreas(app: App): Area[] {
+  const out: Area[] = [];
+  for (const m of app.project.models.placed) {
+    if (!m.flatten) continue;
+    const fp = modelFootprint(app, m), c = worldCorners(app, m);
+    if (!fp || fp.length < 3 || !c) continue;
+    out.push({ id: `model:${m.id}`, name: m.name, kind: m.kind ?? 'other', shape: 'polygon', pts: fp, flatten: true, level: Math.min(...c.map((p) => p[2])) });
+  }
+  return out;
+}
+
+/** Drop imported meshes that no placed model uses any more. */
+export function pruneLibrary(p: Project) {
+  p.models.library = p.models.library.filter((l) => p.models.placed.some((m) => m.asset === l.asset));
 }

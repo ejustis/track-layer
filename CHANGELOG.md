@@ -7,10 +7,12 @@ All notable changes to Track Landscape Generator. Versions follow [Semantic Vers
 ### Added
 - App version in the header. Click it to see this changelog.
 - Saved versions of a project (Project tab → Versions). Save a named version, compare it with your current work, restore it (Undo brings your work back), or delete it. Saved versions go into the `.landscape` file and autosave.
-- **Scenery** tab for planning the whole map, and placing models on it (the Models tab is now part of Scenery). Mark out buildings, roads, foliage, water, fields and other areas on the 2D plan: drag a rectangle, click corners, or click along a road.
+- **Scenery** tab for planning the whole map. It replaces the Models tab: import STL / 3MF / OBJ models straight into the scenery, listed as Other until you pick a kind (Building, Water, …); a model can also level the ground under its footprint. Mark out buildings, roads, foliage, water, fields and other areas on the 2D plan: drag a rectangle, click corners, or click along a road.
   - Roads come in 1-lane (25 mm) and 2-lane (45 mm) N-scale widths, with optional sidewalks on either or both sides.
   - Buildings, roads and water level the printed terrain under them. Banks beside them follow the Fit tab's bank angle, so big height differences become slopes rather than cliffs.
   - Roads balance cutting through rises against building up over dips, with a steepest grade you can set per road (8% by default); the Scenery tab warns when a road needs deep cuts or fills.
+  - Roads are Bézier curves: click along the road, dragging as you click to bend it, then reshape it with the handles (Alt-drag moves one side; double-click a point to make it a sharp corner or smooth again). A road can never bend tighter than its own width allows.
+  - Water and woods are organic shapes: sketch the outline freehand, or click points for a smooth curve through them. Any area can be switched between curved and straight-sided.
   - Road bends are rounded to a radius wider than the road and its sidewalks, so the road surface no longer creases or folds at sharp corners; the points you click become control points the road curves inside.
   - Roads that cross the track become level crossings, ramping down to the rails at their grade; the track bed and shoulders always stay as fitted, and the track's own cut banks no longer slice through nearby roads or plots.
   - Areas appear in 3D (roads with sidewalks, building blocks, trees), on the assembly map with a colour key, and in a scenery plan in the PDF.

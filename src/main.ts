@@ -22,6 +22,7 @@ const v3host = document.getElementById('view3d')!;
 const editor = new Editor2D(app, v2host);
 const view3d = new View3D(app, v3host);
 (window as any).view3d = view3d;
+(window as any).editor = editor;
 const sim = new TrainSim(app);
 view3d.sim = sim;
 view3d.vehicleTight = (p) => sim.vehicleTight(p);

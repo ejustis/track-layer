@@ -14,6 +14,7 @@ import type { TriMesh } from '../geometry/mesh';
 import { boardBounds } from '../board/board';
 import type { Tiling } from '../pipeline/tiling';
 import { uid } from '../core';
+import { modelAreas } from './modelutil';
 import { time, timeAsync } from '../perf';
 
 /** 'terrain-edit' = a brush stroke: the cached base terrain stays, only the edited cells change. */
@@ -120,7 +121,7 @@ export class App {
         // results are stale once inputs change
         if (this.build) { this.build = null; this.pending.add('build'); }
       }
-      if (['layout', 'board', 'terrain', 'terrain-edit', 'settings', 'project', 'areas'].includes(k)) {
+      if (['layout', 'board', 'terrain', 'terrain-edit', 'settings', 'project', 'areas'].includes(k) || (k === 'models' && this.project.models.placed.some((m) => m.flatten))) {
         if (this.preview) { this.lastTiling = this.preview.tiling; this.preview = null; this.terrainVersion++; }
         this.pending.add('preview');
         previewStale = true;
@@ -291,7 +292,7 @@ export class App {
     // previews use the editing resolution; builds use full resolution
     const t = previewOnly ? this.terrain : time('full-resolution terrain', () => projectTerrain(p, this.assets, this.board));
     return {
-      scale: p.scale, layout: p.layout, tunnels: p.tunnels, areas: p.areas, board: this.board.rings, boardHoles: this.board.holes,
+      scale: p.scale, layout: p.layout, tunnels: p.tunnels, areas: [...p.areas, ...modelAreas(this)], board: this.board.rings, boardHoles: this.board.holes,
       terrain: { ...t, h: new Float32Array(t.h) }, fit: p.fit, printer: p.printer, print: p.print, joints: p.joints,
       fixing: p.fixing, lids: p.lids, models: previewOnly ? [] : p.models.placed, meshes: previewOnly ? {} : this.meshes(), previewOnly, onlyTiles,
     };

@@ -1,7 +1,7 @@
 import type { Vec2 } from '../core';
 import { HeightGrid, cloneGrid, sample } from '../terrain/heightgrid';
 import { distanceField } from '../terrain/distance';
-import { Area, WATER_DROP, corridor, offsetPolyline, polylineLength, projectOnPolyline, roadLine } from './areas';
+import { Area, WATER_DROP, corridor, offsetPolyline, polylineLength, projectOnPolyline, roadLine, areaPath } from './areas';
 
 /**
  * Where the track is, so roads can meet it at a level crossing: road stations within `halfWidth` of a
@@ -64,7 +64,7 @@ function median(v: number[]): number {
 
 /** Level the ground inside a polygon; outside it, banks at the bank angle lead back to the natural ground. */
 function flattenPolygon(g: HeightGrid, ref: HeightGrid, a: Area, blend: number, tanB: number, span: number) {
-  const poly = a.pts;
+  const poly = areaPath(a);
   if (poly.length < 3) return;
   const pad = bankReach(span, tanB, blend) + g.cell;
   const w = window(g, poly, pad);

@@ -1,4 +1,5 @@
 import type { Vec2 } from '../core';
+import { Handle, bezierPath, resample, radius3, limitCurvature } from './curves';
 
 /** Scenery area kinds that can be marked out on the map. */
 export type AreaKind = 'building' | 'road' | 'foliage' | 'water' | 'field' | 'other';
@@ -13,7 +14,12 @@ export interface Area {
   name: string;
   kind: AreaKind;
   shape: 'polygon' | 'path';
+  /** Control points (corners, or points the curve passes through). */
   pts: Vec2[];
+  /** Draw a smooth Bézier curve through the points instead of straight lines. */
+  curve?: boolean;
+  /** Bézier handles per point when curved (null or missing = automatic, smooth). */
+  handles?: Handle[];
   /** Roads: number of lanes, which sets the default carriageway width. */
   lanes?: 1 | 2;
   /** Paths: carriageway width (sidewalks not included). */
@@ -34,18 +40,20 @@ export interface KindInfo {
   label: string;
   shape: 'polygon' | 'path';
   flatten: boolean;
+  /** New areas of this kind are smooth curves (roads, water, woods) rather than straight-sided. */
+  curve: boolean;
   /** CSS token and fallback colour used in both views. */
   token: string;
   color: string;
 }
 
 export const AREA_KINDS: Record<AreaKind, KindInfo> = {
-  building: { label: 'Building', shape: 'polygon', flatten: true, token: '--area-building', color: '#b5654a' },
-  road: { label: 'Road', shape: 'path', flatten: true, token: '--area-road', color: '#5b5f66' },
-  foliage: { label: 'Foliage', shape: 'polygon', flatten: false, token: '--area-foliage', color: '#3f8a3a' },
-  water: { label: 'Water', shape: 'polygon', flatten: true, token: '--area-water', color: '#3b7fc4' },
-  field: { label: 'Field', shape: 'polygon', flatten: false, token: '--area-field', color: '#c9a640' },
-  other: { label: 'Other', shape: 'polygon', flatten: false, token: '--area-other', color: '#8a6fb3' },
+  building: { label: 'Building', shape: 'polygon', flatten: true, curve: false, token: '--area-building', color: '#b5654a' },
+  road: { label: 'Road', shape: 'path', flatten: true, curve: true, token: '--area-road', color: '#5b5f66' },
+  foliage: { label: 'Foliage', shape: 'polygon', flatten: false, curve: true, token: '--area-foliage', color: '#3f8a3a' },
+  water: { label: 'Water', shape: 'polygon', flatten: true, curve: true, token: '--area-water', color: '#3b7fc4' },
+  field: { label: 'Field', shape: 'polygon', flatten: false, curve: false, token: '--area-field', color: '#c9a640' },
+  other: { label: 'Other', shape: 'polygon', flatten: false, curve: false, token: '--area-other', color: '#8a6fb3' },
 };
 
 /** N-scale road sizes (shoulders included); other scales are scaled by 160 / ratio. */
@@ -70,21 +78,35 @@ export function corridor(a: Area, ratio = 160): { left: number; right: number; r
   return { road, sidewalk: sw, left: road / 2 + (s === 'left' || s === 'both' ? sw : 0), right: road / 2 + (s === 'right' || s === 'both' ? sw : 0) };
 }
 
-/** Polyline offset by `d` to the left (negative = right), with mitred joins (limited at sharp turns). */
+/**
+ * Polyline offset by `d` to the left (negative = right). The direction at each point is taken over a
+ * stretch of |d| / 2 either side of it, not from its two neighbouring segments, so a bend sharper
+ * than the offset (or a near-cusp in a curve) can't throw a spike out; a bend whose inner edge would
+ * run backwards holds that edge still instead of folding it over itself.
+ */
 export function offsetPolyline(pts: Vec2[], d: number): Vec2[] {
   const n = pts.length;
   if (n < 2) return pts.map((p) => [p[0], p[1]] as Vec2);
-  const normal = (a: Vec2, b: Vec2): Vec2 => { const L = Math.hypot(b[0] - a[0], b[1] - a[1]) || 1; return [-(b[1] - a[1]) / L, (b[0] - a[0]) / L]; };
+  const cum = [0];
+  for (let i = 1; i < n; i++) cum.push(cum[i - 1] + Math.hypot(pts[i][0] - pts[i - 1][0], pts[i][1] - pts[i - 1][1]));
+  const total = cum[n - 1];
+  /** Point at arc length s (clamped to the ends). */
+  const at = (s: number): Vec2 => {
+    if (s <= 0) return pts[0];
+    if (s >= total) return pts[n - 1];
+    let lo = 0, hi = n - 1;
+    while (hi - lo > 1) { const m = (lo + hi) >> 1; if (cum[m] <= s) lo = m; else hi = m; }
+    const t = (s - cum[lo]) / (cum[hi] - cum[lo] || 1);
+    return [pts[lo][0] + (pts[hi][0] - pts[lo][0]) * t, pts[lo][1] + (pts[hi][1] - pts[lo][1]) * t];
+  };
+  const w = Math.max(Math.abs(d) / 2, 1e-3);
   const out = pts.map((p, i) => {
-    const n0 = i > 0 ? normal(pts[i - 1], p) : null, n1 = i < n - 1 ? normal(p, pts[i + 1]) : null;
-    let m: Vec2 = n0 && n1 ? [n0[0] + n1[0], n0[1] + n1[1]] : (n0 ?? n1)!;
-    const L = Math.hypot(m[0], m[1]) || 1; m = [m[0] / L, m[1] / L];
-    const ref = n1 ?? n0!;
-    const cos = Math.max(0.35, m[0] * ref[0] + m[1] * ref[1]); // mitre limit ≈ 2.9 × d
-    return [p[0] + (m[0] * d) / cos, p[1] + (m[1] * d) / cos] as Vec2;
+    let a = at(cum[i] - w), b = at(cum[i] + w);
+    if (Math.hypot(b[0] - a[0], b[1] - a[1]) < 1e-9) { a = pts[Math.max(0, i - 1)]; b = pts[Math.min(n - 1, i + 1)]; }
+    const tx = b[0] - a[0], ty = b[1] - a[1], L = Math.hypot(tx, ty) || 1;
+    return [p[0] - (ty / L) * d, p[1] + (tx / L) * d] as Vec2;
   });
-  // Where a bend is too tight for the offset (inner radius below zero), the edge would run backwards
-  // and fold over itself; hold it at the last point instead until the line has turned past.
+  // where a bend is too tight for the offset, the edge would run backwards: hold it still instead
   for (let i = 1; i < n; i++) {
     const tx = pts[i][0] - pts[i - 1][0], ty = pts[i][1] - pts[i - 1][1];
     if ((out[i][0] - out[i - 1][0]) * tx + (out[i][1] - out[i - 1][1]) * ty < 0) out[i] = [out[i - 1][0], out[i - 1][1]];
@@ -125,19 +147,43 @@ export function roundCorners(pts: Vec2[], radius: number, maxStep = 6): Vec2[] {
 }
 
 /**
+ * The line an area follows: its control points joined by straight lines, or the Bézier curve
+ * through them when it's curved. Closed for polygons (the first point isn't repeated).
+ */
+export function areaPath(a: Area): Vec2[] {
+  const closed = a.shape === 'polygon';
+  if (!a.curve || a.pts.length < (closed ? 3 : 2)) return a.pts;
+  if (!closed && a.pts.length === 2 && !a.handles?.some(Boolean)) return a.pts; // a straight line either way
+  return bezierPath(a.pts, a.handles, closed);
+}
+
+/**
  * A road's centre line with its corners rounded, so that neither edge (nor a sidewalk's) can fold
  * back on itself: each bend's radius exceeds the widest half of the corridor. Every part of the app
  * builds road geometry from this line; `pts` are only the control points the user drags.
  */
 export function roadLine(a: Area, ratio = 160): Vec2[] {
-  if (a.shape !== 'path' || a.pts.length < 3) return a.pts;
-  const c = corridor(a, ratio);
-  return roundCorners(a.pts, 1.25 * Math.max(c.left, c.right) + 1);
+  const line = areaPath(a);
+  if (a.shape !== 'path' || line.length < 3) return line;
+  const c = corridor(a, ratio), rMin = 1.25 * Math.max(c.left, c.right) + 1;
+  const key = `${rMin}:${a.curve ? 1 : 0}:${JSON.stringify(a.pts)}:${JSON.stringify(a.handles ?? null)}`;
+  const hit = roadLineCache.get(key);
+  if (hit) return hit;
+  // corners become arcs; then anything a curve bends tighter than the road allows (a handle dragged
+  // back on itself, say) is eased out until it fits, sampled finely enough to tell
+  let out = roundCorners(line, rMin);
+  const h = Math.min(3, rMin / 4);
+  const fine = resample(out, h);
+  if (fine.some((q, i) => i > 0 && i + 1 < fine.length && radius3(fine[i - 1], q, fine[i + 1]) < rMin * 0.98)) out = limitCurvature(fine, rMin);
+  if (roadLineCache.size > 64) roadLineCache.clear();
+  roadLineCache.set(key, out);
+  return out;
 }
+const roadLineCache = new Map<string, Vec2[]>();
 
 /** Outline of an area as a polygon (a road's outline includes its sidewalks). */
 export function areaOutline(a: Area, ratio = 160): Vec2[] {
-  if (a.shape === 'polygon') return a.pts;
+  if (a.shape === 'polygon') return areaPath(a);
   const c = corridor(a, ratio), line = roadLine(a, ratio);
   return [...offsetPolyline(line, c.left), ...offsetPolyline(line, -c.right).reverse()];
 }
@@ -157,7 +203,7 @@ export function signedArea(poly: Vec2[]): number {
 
 /** Ground covered, mm². */
 export function areaSize(a: Area, ratio = 160): number {
-  if (a.shape === 'polygon') return Math.abs(signedArea(a.pts));
+  if (a.shape === 'polygon') return Math.abs(signedArea(areaPath(a)));
   const c = corridor(a, ratio);
   return polylineLength(roadLine(a, ratio)) * (c.left + c.right);
 }
@@ -175,7 +221,7 @@ export function centroid(pts: Vec2[]): Vec2 {
 
 /** Where to put a label: the centroid for polygons, the middle of the centre line for roads. */
 export function labelPoint(a: Area): Vec2 {
-  if (a.shape === 'polygon') return centroid(a.pts);
+  if (a.shape === 'polygon') return centroid(areaPath(a));
   const line = roadLine(a);
   const half = polylineLength(line) / 2;
   let s = 0;
@@ -191,8 +237,20 @@ export function labelPoint(a: Area): Vec2 {
 export function newArea(id: string, kind: AreaKind, pts: Vec2[], ratio: number, count: number, lanes: 1 | 2 = 2): Area {
   const k = AREA_KINDS[kind];
   const a: Area = { id, kind, name: `${k.label} ${count}`, shape: k.shape, pts, flatten: k.flatten };
+  if (k.curve) a.curve = true;
   if (kind === 'road') { a.lanes = lanes; a.width = laneWidth(lanes, ratio); a.sidewalks = 'none'; a.sidewalkWidth = sidewalkDefault(ratio); }
   return a;
+}
+
+/** Indices of the points `dedupe` keeps (so per-point data like handles can follow). */
+export function dedupeIndices(pts: Vec2[], tol = 1): number[] {
+  const keep: number[] = [];
+  for (let i = 0; i < pts.length; i++) {
+    const last = keep.length ? pts[keep[keep.length - 1]] : null;
+    if (!last || Math.hypot(pts[i][0] - last[0], pts[i][1] - last[1]) >= tol) keep.push(i);
+  }
+  if (keep.length > 2 && Math.hypot(pts[keep[0]][0] - pts[keep[keep.length - 1]][0], pts[keep[0]][1] - pts[keep[keep.length - 1]][1]) < tol) keep.pop();
+  return keep;
 }
 
 /** Drop consecutive points closer than `tol` (a double-click adds the same point twice). */

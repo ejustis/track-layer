@@ -1,5 +1,5 @@
 import { zip, strToU8 } from 'fflate';
-import { AREA_KINDS, corridor, offsetPolyline, labelPoint, polylineLength, areaSize, roadLine } from '../scenery/areas';
+import { AREA_KINDS, corridor, offsetPolyline, labelPoint, polylineLength, areaSize, roadLine, areaPath } from '../scenery/areas';
 import { jsPDF } from 'jspdf';
 import type { Project } from '../project/types';
 import type { BuildOutput, Part } from '../pipeline/build';
@@ -84,7 +84,7 @@ export function drawAssemblyMap(ctx: CanvasRenderingContext2D | OffscreenCanvasR
       ctx.strokeStyle = col; ctx.lineWidth = Math.max(1, c.road * s);
       ctx.beginPath(); rl.forEach(([x, y], i) => (i ? ctx.lineTo(X(x), Y(y)) : ctx.moveTo(X(x), Y(y)))); ctx.stroke();
     } else {
-      poly(a.pts); ctx.globalAlpha = 0.45; ctx.fillStyle = col; ctx.fill(); ctx.globalAlpha = 1;
+      poly(areaPath(a)); ctx.globalAlpha = 0.45; ctx.fillStyle = col; ctx.fill(); ctx.globalAlpha = 1;
       ctx.strokeStyle = col; ctx.lineWidth = 1.5; ctx.stroke();
     }
   }
