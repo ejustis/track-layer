@@ -1,6 +1,6 @@
 import type { App } from './state';
 import type { TrainSim } from '../sim/sim';
-import { el, h3, hint, numRow, chkRow, btn } from './forms';
+import { el, h3, hint, numRow, btn } from './forms';
 import { defaultPreview, trainLength, PreviewSettings, TrainSettings } from '../sim/train';
 
 type Nodes = (Node | null)[];
@@ -33,16 +33,10 @@ export function previewTab(h: PreviewHost): Nodes {
   const setP = (fn: (q: PreviewSettings) => void, refit = false) => { app.edit(['sim'], (p) => fn(p.preview ??= defaultPreview(ratio)), false); if (refit) sim.refit(); };
   const setT = (fn: (q: TrainSettings) => void) => setP((q) => fn(q.train), true);
   const net = sim.ensure();
-  const st = routeText(app, sim);
-  const sel = app.selection?.kind === 'piece' ? (app.selection as { id: string }).id : null;
   const t = ps.train;
   const out: Nodes = [
     h3('Train'),
-    el('div', { class: 'btns' },
-      btn(sim.playing ? 'Pause' : 'Play', () => { sim.setPlaying(!sim.playing); h.render(); }, 'primary'),
-      btn('Reverse', () => { sim.reverse(); h.render(); }),
-      btn(sel ? 'Put train on selected piece' : 'Put train back on the track', () => { sim.placeOn(sel); h.render(); }, '', 'Select a piece in the 2D plan first to choose where the train starts')),
-    el('div', { class: st.level, role: 'status' }, st.text),
+    hint('Play, Reverse and the view options are at the top of the 3D view. Space starts and stops the train.'),
     numRow('Speed', t.speedKmh, (v) => setT((q) => { q.speedKmh = Math.min(300, Math.max(5, v)); }), { unit: 'scale km/h' }),
     numRow('Cars', t.carCount, (v) => setT((q) => { q.carCount = Math.min(30, Math.max(0, Math.round(v))); }), {}),
     numRow('Locomotive length', t.locoLength, (v) => setT((q) => { q.locoLength = Math.max(20, v); }), { unit: 'mm' }),
@@ -53,9 +47,6 @@ export function previewTab(h: PreviewHost): Nodes {
     numRow('Coupler gap', t.gap, (v) => setT((q) => { q.gap = Math.max(0, v); }), { unit: 'mm' }),
     el('div', { class: 'muted' }, `Train length ${(trainLength(t) / 10).toFixed(1)} cm (${((trainLength(t) * ratio) / 1000).toFixed(0)} scale m)`),
     el('div', { class: 'btns' }, btn('Reset to defaults', () => setP((q) => { q.train = defaultPreview(ratio).train; }, true))),
-    h3('View'),
-    chkRow('See through the terrain', ps.xray, (v) => setP((q) => { q.xray = v; }), 'Shows the train inside tunnels.'),
-    chkRow('Follow the train', ps.chase, (v) => setP((q) => { q.chase = v; })),
     h3('Turnouts'),
   ];
   if (!net || !net.turnouts.length) out.push(el('div', { class: 'muted' }, 'This layout has no turnouts.'));

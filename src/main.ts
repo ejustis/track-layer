@@ -48,7 +48,27 @@ const applySection = () => {
 };
 secAxis.onchange = applySection; secPos.oninput = applySection; secOn.onchange = applySection;
 const seg = (...kids: (Node | null)[]) => el('div', { class: 'seg' }, ...kids);
+/** Preview tab: train controls and view toggles, shown first in the 3D toolbar. */
+const previewBar = (): Node[] => {
+  const ps = app.project.preview;
+  const sel = app.selection?.kind === 'piece' ? app.selection.id : null;
+  const setView = (fn: (q: NonNullable<typeof ps>) => void) => app.edit(['sim'], (p) => { if (p.preview) fn(p.preview); }, false);
+  const st = routeText(app, sim);
+  return [
+    seg(
+      btn(sim.playing ? 'Pause' : 'Play', () => sim.setPlaying(!sim.playing), 'primary', 'Start or stop the train (Space)'),
+      btn('Reverse', () => sim.reverse()),
+      btn(sel ? 'Put on selected piece' : 'Put back on the track', () => sim.placeOn(sel), '', 'Select a piece in the 2D plan first to choose where the train starts'),
+    ),
+    seg(
+      btn('See through terrain', () => setView((q) => { q.xray = !q.xray; }), ps?.xray ? 'active' : '', 'Show the train inside tunnels'),
+      btn('Follow train', () => setView((q) => { q.chase = !q.chase; }), ps?.chase ? 'active' : '', 'Camera follows the locomotive'),
+    ),
+    el('div', { class: `seg preview-status ${st.level}`, role: 'status' }, st.text),
+  ];
+};
 const renderTb3 = () => {
+  if (view3d.previewMode) { tb3.replaceChildren(...previewBar()); return; }
   tb3.replaceChildren(
     seg(...tools.map(([t, l]) => btn(l, () => { view3d.tool = t; view3d.clearPicks(); read3.textContent = view3d.toolHint(); renderTb3(); }, view3d.tool === t ? 'active' : ''))),
     seg(
@@ -109,19 +129,27 @@ app.on((k) => { if (k.has('build') && app.build && mode === '2d' && !app.buildSt
 
 // panels
 const panels = new Panels(app, editor, view3d, document.getElementById('tabs')!, document.getElementById('panel')!);
-sim.onChange = () => { if (panels.tab === 'preview') panels.render(); };
+sim.onChange = () => { if (panels.tab === 'preview') panels.render(); renderTb3(); };
 sim.onMove = () => {
-  const s = document.querySelector<HTMLElement>('#panel [role=status]');
-  if (!s || panels.tab !== 'preview') return;
+  const s = tb3.querySelector<HTMLElement>('[role=status]');
+  if (!s || !view3d.previewMode) return;
   const r = routeText(app, sim);
-  s.textContent = r.text; s.className = r.level;
+  s.textContent = r.text; s.className = `seg preview-status ${r.level}`;
 };
 panels.onTabShown = (t) => {
   const on = t === 'preview';
   if (on) setMode('3d');
   view3d.setPreview(on);
+  renderTb3();
 };
+app.on((k) => { if (view3d.previewMode && (k.has('sim') || k.has('selection') || k.has('layout') || k.has('project'))) renderTb3(); });
+window.addEventListener('keydown', (e) => {
+  const tag = (e.target as HTMLElement)?.tagName;
+  if (e.code !== 'Space' || !view3d.previewMode || mode !== '3d' || tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || tag === 'BUTTON') return;
+  e.preventDefault(); sim.setPlaying(!sim.playing);
+});
 view3d.setPreview(panels.tab === 'preview');
+renderTb3();
 if (panels.tab === 'preview') setMode('3d');
 
 // sidebar: drag to resize, [ to collapse to an icon rail; picking a tab on the rail opens it

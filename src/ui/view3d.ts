@@ -425,7 +425,8 @@ export class View3D {
   rebuildTrain() {
     const g = this.groups.train, sim = this.sim;
     if (!sim || !this.previewMode) { g.visible = false; return; }
-    const t = sim.settings.train, key = JSON.stringify(t);
+    // rebuild when the make-up changes, or when the train couldn't be placed last time (no track yet)
+    const t = sim.settings.train, poses = sim.poses(), key = `${JSON.stringify(t)}:${poses.length}`;
     if (key !== this.trainKey) {
       for (const c of [...g.children]) { g.remove(c); c.traverse((o) => { (o as THREE.Mesh).geometry?.dispose(); }); }
       const k = 160 / this.app.cat.ratio, floor = 3 * k;
@@ -445,7 +446,7 @@ export class View3D {
         }
         return grp;
       };
-      sim.poses().forEach((p) => g.add(mk(p.vehicle.length, p.vehicle.loco)));
+      poses.forEach((p) => g.add(mk(p.vehicle.length, p.vehicle.loco)));
       this.trainKey = key;
     }
     this.placeTrain();
