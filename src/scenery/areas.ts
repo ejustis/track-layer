@@ -21,6 +21,8 @@ export interface Area {
   /** Roads: sidewalks beside the carriageway, left/right relative to the direction the road was drawn. */
   sidewalks?: Sidewalks;
   sidewalkWidth?: number;
+  /** Roads: steepest grade in percent (default 8). */
+  grade?: number;
   /** Level the terrain under the area so models sit flat (roads follow a smoothed grade). */
   flatten: boolean;
   /** Fixed height for the flattened ground (mm above the board); undefined = automatic. */

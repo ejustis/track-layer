@@ -1,6 +1,6 @@
 import { describe, it, expect } from 'vitest';
-import { makeGrid, sample } from '../src/terrain/heightgrid';
-import { applyAreas, roadProfile, ROAD_MAX_GRADE } from '../src/scenery/flatten';
+import { makeGrid, sample, slopeAt } from '../src/terrain/heightgrid';
+import { applyAreas, roadProfile, roadEarthworks, ROAD_MAX_GRADE } from '../src/scenery/flatten';
 import { Area, newArea, corridor, areaOutline, areaSize, projectOnPolyline, offsetPolyline } from '../src/scenery/areas';
 import { areaIssues, polygonsOverlap, coverage } from '../src/scenery/checks';
 import { fitTerrain, defaultFit, levelsFor } from '../src/terrain/fit';
@@ -72,6 +72,79 @@ describe('area flattening', () => {
     const r = fitTerrain(N, g, track, fit, [], [area]);
     expect(sample(r.grid, 300, 150)).toBeCloseTo(lv.formation, 0);
     expect(sample(r.grid, 300, 250)).toBeCloseTo(40, 0); // the plot away from the track keeps its level
+  });
+});
+
+describe('roads over big height changes', () => {
+  /** A 60 mm ridge running north-south across an east-west road. */
+  const ridge = () => { const g = makeGrid(600, 300, 1); for (let j = 0; j < g.ny; j++) for (let i = 0; i < g.nx; i++) g.h[j * g.nx + i] = 10 + 60 * Math.exp(-(((i * g.cell - 300) / 90) ** 2)); return g; };
+  const steepest = (g: ReturnType<typeof makeGrid>, pts: [number, number][]) => Math.max(...pts.map(([x, y]) => slopeAt(g, x, y)));
+  it('keeps the banks beside a road no steeper than the bank angle', () => {
+    const g = ridge();
+    const out = applyAreas(g, [newArea('r', 'road', [[20, 150], [580, 150]], 160, 1, 2)], 30, 160, 40);
+    const across: [number, number][] = [];
+    for (const x of [200, 250, 300, 350, 400]) for (let y = 60; y <= 240; y += 0.5) across.push([x, y]);
+    expect(steepest(out, across)).toBeLessThan(40 + 2);
+  });
+  it('balances cut and fill instead of trailing the ground', () => {
+    const g = ridge();
+    const road = newArea('r', 'road', [[20, 150], [580, 150]], 160, 1, 2);
+    const w = roadEarthworks(g, road);
+    expect(w.cut).toBeGreaterThan(5); expect(w.fill).toBeGreaterThan(5);
+    expect(Math.abs(w.cut - w.fill)).toBeLessThan(0.35 * Math.max(w.cut, w.fill));
+    expect(Math.max(w.cut, w.fill)).toBeLessThan(35);
+  });
+  it('follows the ground more closely with a steeper grade', () => {
+    const g = ridge();
+    const road = newArea('r', 'road', [[20, 150], [580, 150]], 160, 1, 2);
+    const gentle = roadEarthworks(g, road), steep = roadEarthworks(g, { ...road, grade: 25 });
+    expect(steep.cut).toBeLessThan(gentle.cut * 0.6);
+    // the ridge's own sides are at most ~57%: a road allowed that steep hugs the ground
+    expect(roadEarthworks(g, { ...road, grade: 60 }).cut).toBeLessThan(3);
+    const prof = roadProfile(g, { ...road, grade: 25 }, 1);
+    for (let k = 1; k < prof.z.length; k++) expect(Math.abs(prof.z[k] - prof.z[k - 1]) / (prof.s[k] - prof.s[k - 1])).toBeLessThanOrEqual(0.25 + 1e-9);
+  });
+  it('slopes the end of a road that stops inside a hill instead of leaving a wall', () => {
+    const g = ridge();
+    const out = applyAreas(g, [newArea('s', 'road', [[20, 150], [300, 150]], 160, 1, 2)], 30, 160, 40);
+    const along: [number, number][] = [];
+    for (let x = 300; x <= 380; x += 0.5) along.push([x, 150]);
+    expect(steepest(out, along)).toBeLessThan(40 + 2);
+  });
+  it('banks a building plot on a hillside at the bank angle', () => {
+    const g = ridge();
+    const out = applyAreas(g, [newArea('b', 'building', rect(240, 120, 300, 180), 160, 1)], 30, 160, 40);
+    const pts: [number, number][] = [];
+    for (let x = 150; x <= 400; x += 1) pts.push([x, 150]);
+    expect(steepest(out, pts)).toBeLessThan(40 + 2);
+  });
+});
+
+describe('roads and the track fit', () => {
+  const fit = defaultFit(N), lv = levelsFor(N, fit);
+  /** High plateau (60 mm) with an east-west track along y = 100. */
+  const plateau = () => makeGrid(700, 400, 2, 0, 0, 60);
+  const track = () => worldPieces(N, { pieces: [placeAt(N, 'S248', { x: 100, y: 100, h: 0 }), placeAt(N, 'S248', { x: 348, y: 100, h: 0 })] });
+  it("keeps a road level where the track's cut bank would reach it", () => {
+    // the cut is ~48 mm deep, so its bank reaches well past 100 mm; the road runs 110 mm away
+    const road = newArea('r', 'road', [[120, 210], [560, 210]], 160, 1, 2);
+    const r = fitTerrain(N, plateau(), track(), fit, [], [road]);
+    const across = [-20, -10, 0, 10, 20].map((d) => sample(r.grid, 340, 210 + d));
+    for (const v of across) expect(v).toBeCloseTo(across[2], 1);
+    expect(sample(r.grid, 340, 100)).toBeCloseTo(lv.formation, 1); // the track bed is untouched
+  });
+  it('brings a crossing road down to the track as a level crossing', () => {
+    const road = newArea('x', 'road', [[340, 380], [340, 20]], 160, 1, 2);
+    const r = fitTerrain(N, plateau(), track(), fit, [], [road]);
+    expect(sample(r.grid, 340, 100)).toBeCloseTo(lv.formation, 1);
+    // the road climbs away from the rails no steeper than its grade (allow a cell of rounding)
+    for (let y = 130; y < 360; y += 10) expect(Math.abs(sample(r.grid, 340, y + 10) - sample(r.grid, 340, y)) / 10).toBeLessThan(0.08 + 0.02);
+  });
+  it('does not pull a road over a tunnel down to the rails', () => {
+    const road = newArea('o', 'road', [[340, 380], [340, 20]], 160, 1, 2);
+    const tunnels = [{ id: 't', x: 340, y: 100, rot: 0, length: 300, width: 120 }];
+    const r = fitTerrain(N, plateau(), track(), fit, tunnels, [road]);
+    expect(sample(r.grid, 340, 100)).toBeGreaterThanOrEqual(lv.boreTop + fit.roofMin - 0.5);
   });
 });
 

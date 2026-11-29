@@ -12,7 +12,8 @@ import { readMeshFile } from '../geometry/io';
 import { manifoldFromTriMesh } from '../geometry/mesh';
 import { decodeHeightmapFile } from '../terrain/imports';
 import { packFloats, packMesh } from '../project/store';
-import { uid, Vec3, dist, distToSegment, Vec2 } from '../core';
+import { uid, Vec3, dist, distToSegment, Vec2, pointInPolygon } from '../core';
+import { areaOutline } from '../scenery/areas';
 import type { PlacedModel, ModelShape, JointStyle, FixingStyle } from '../project/types';
 import { sample } from '../terrain/heightgrid';
 import { levelsFor, defaultFit, defaultBankBlend, TunnelObject } from '../terrain/fit';
@@ -32,9 +33,9 @@ import type { FitMode } from '../terrain/heightgrid';
 
 type Nodes = (Node | null)[];
 
-export type TabId = 'project' | 'board' | 'terrain' | 'track' | 'scenery' | 'fit' | 'models' | 'preview' | 'print' | 'export';
+export type TabId = 'project' | 'board' | 'terrain' | 'track' | 'scenery' | 'fit' | 'preview' | 'print' | 'export';
 
-const TABS: [TabId, string][] = [['project', 'Project'], ['board', 'Board'], ['terrain', 'Terrain'], ['track', 'Track'], ['scenery', 'Scenery'], ['fit', 'Fit'], ['models', 'Models'], ['preview', 'Preview'], ['print', 'Print'], ['export', 'Export']];
+const TABS: [TabId, string][] = [['project', 'Project'], ['board', 'Board'], ['terrain', 'Terrain'], ['track', 'Track'], ['scenery', 'Scenery'], ['fit', 'Fit'], ['preview', 'Preview'], ['print', 'Print'], ['export', 'Export']];
 
 export class Panels {
   tab: TabId = 'project';
@@ -59,8 +60,8 @@ export class Panels {
     app.on((k) => {
       const relevant: Record<TabId, string[]> = {
         project: ['project', 'snapshots'], board: ['board', 'project'], terrain: ['terrain', 'project'],
-        track: ['layout', 'selection', 'project', 'settings'], scenery: ['areas', 'selection', 'project', 'layout', 'board'], fit: ['settings', 'preview', 'build', 'project', 'selection'],
-        models: ['models', 'selection', 'project'], preview: ['sim', 'layout', 'project', 'selection', 'preview', 'settings'], print: ['build', 'settings', 'project', 'selection'], export: ['build', 'project'],
+        track: ['layout', 'selection', 'project', 'settings'], scenery: ['areas', 'models', 'selection', 'project', 'layout', 'board', 'terrain'], fit: ['settings', 'preview', 'build', 'project', 'selection'],
+        preview: ['sim', 'layout', 'project', 'selection', 'preview', 'settings'], print: ['build', 'settings', 'project', 'selection'], export: ['build', 'project'],
       };
       if (this.app.projectSerial !== this.serial) { this.resume(); return; }
       if (relevant[this.tab].some((r) => k.has(r as any))) this.render();
@@ -90,6 +91,7 @@ export class Panels {
   /** Open the current project where the user left it: a new project starts on Project with its guide. */
   resume() {
     this.serial = this.app.projectSerial;
+    if (this.guide.tab === 'models') this.guide.tab = 'scenery'; // the Models tab is now part of Scenery
     const t = this.guide.tab as TabId;
     this.show(TABS.some(([id]) => id === t) ? t : 'project');
   }
@@ -134,7 +136,7 @@ export class Panels {
 
   render() {
     const scroll = this.panelEl.scrollTop;
-    const fn = { project: this.projectTab, board: this.boardTab, terrain: this.terrainTab, track: this.trackTab, scenery: this.sceneryTab, fit: this.fitTab, models: this.modelsTab, preview: this.previewTab, print: this.printTab, export: this.exportTab }[this.tab];
+    const fn = { project: this.projectTab, board: this.boardTab, terrain: this.terrainTab, track: this.trackTab, scenery: this.sceneryTab, fit: this.fitTab, preview: this.previewTab, print: this.printTab, export: this.exportTab }[this.tab];
     this.panelEl.replaceChildren(...cards(fn.call(this).filter(Boolean) as Node[]));
     this.panelEl.scrollTop = scroll;
   }
@@ -413,7 +415,8 @@ export class Panels {
   private sceneryTab(): Nodes {
     return sceneryTab({
       app: this.app, ed: this.ed, render: () => this.render(),
-      placeBox: (name, size, pos, rot) => { this.addModel({ shape: 'box', name, size, pos, rot }); this.show('models'); },
+      placeBox: (name, size, pos, rot) => this.addModel({ shape: 'box', name, size, pos, rot }),
+      models: () => this.modelsSection(),
     });
   }
 
@@ -492,17 +495,19 @@ export class Panels {
       b.running ? btn('Cancel', () => this.app.cancelBuild()) : null);
   }
 
-  // ---------------- Models ----------------
-  private modelsTab(): Nodes {
-    const app = this.app, p = app.project;
-    const out: Nodes = [h3('Model library'),
+  // ---------------- Models (part of the Scenery tab) ----------------
+  private modelsSection(): Nodes {
+    const app = this.app, p = app.project, ratio = app.cat.ratio;
+    const inArea = (m: PlacedModel) => p.areas.find((a) => a.pts.length >= 2 && pointInPolygon([m.pos[0], m.pos[1]], areaOutline(a, ratio)))?.name;
+    const out: Nodes = [h3('Models'),
+      hint('Buildings and other models printed with the terrain. Import your own, add a simple shape, or use "Place a model here" on a planned area.'),
       el('div', { class: 'btns' }, btn('Import STL / 3MF / OBJ…', () => this.importModel(), 'primary'),
         ...(['box', 'cylinder', 'wedge'] as ModelShape[]).map((s) => btn(`+ ${s}`, () => this.addModel({ shape: s, name: s })))),
       el('div', { class: 'list' }, ...p.models.library.map((m) => el('div', { class: 'item' }, el('strong', {}, m.name), el('div', { class: 'muted' }, `${m.tris} triangles${m.repaired ? ` · ${m.repaired}` : ''}`),
         el('div', { class: 'btns' }, btn('Place', () => this.addModel({ asset: m.asset, name: m.name })), btn('Remove', () => app.edit(['models'], (q) => { q.models.library = q.models.library.filter((x) => x.id !== m.id); q.models.placed = q.models.placed.filter((x) => x.asset !== m.asset); })))))),
-      h3('Placed'),
-      el('div', { class: 'list' }, ...p.models.placed.map((m) => el('div', { class: `item ${app.selection?.kind === 'model' && app.selection.id === m.id ? 'selected' : ''}`, onclick: () => app.select({ kind: 'model', id: m.id }) },
-        `${m.name} · ${m.mode === 'add' ? 'additive' : 'subtractive'}${m.separate ? ' · separate part' : ''}`))),
+      p.models.placed.length ? el('div', { class: 'area-group' }, `Placed (${p.models.placed.length})`) : null,
+      el('div', { class: 'list' }, ...p.models.placed.map((m) => { const where = inArea(m); return el('div', { class: `item ${app.selection?.kind === 'model' && app.selection.id === m.id ? 'selected' : ''}`, onclick: () => app.select({ kind: 'model', id: m.id }) },
+        `${m.name} · ${m.mode === 'add' ? 'additive' : 'subtractive'}${m.separate ? ' · separate part' : ''}${where ? ` · on ${where}` : ''}`); })),
     ];
     const m = app.selection?.kind === 'model' ? p.models.placed.find((x) => x.id === (app.selection as any).id) : undefined;
     if (m) out.push(...this.modelForm(m));
@@ -549,7 +554,7 @@ export class Panels {
     const vec = (label: string, v: Vec3, apply: (q: PlacedModel, i: number, val: number) => void, unit: string) =>
       el('div', { class: 'row' }, el('label', {}, `${label} (${unit})`), el('div', { style: 'display:grid;grid-template-columns:repeat(3,1fr);gap:3px' },
         ...v.map((val, i) => { const n = el('input', { type: 'number', value: String(+val.toFixed(2)), step: 'any', title: 'xyz'[i] }) as HTMLInputElement; n.onchange = () => set((q) => apply(q, i, parseFloat(n.value))); return n; })));
-    const out: Nodes = [h3(`Selected: ${m.name}`),
+    const out: Nodes = [h3(`Selected model: ${m.name}`),
       textRow('Name', m.name, (v) => set((q) => { q.name = v; })),
       selRow('Mode', m.mode, [['add', 'Additive (joined to terrain)'], ['sub', 'Subtractive (cut out)']], (v) => set((q) => { q.mode = v; })),
       vec('Position', m.pos, (q, i, v) => { q.pos[i] = v; }, 'mm'),

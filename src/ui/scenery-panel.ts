@@ -3,6 +3,7 @@ import type { Editor2D } from './editor2d';
 import { el, h3, hint, numRow, textRow, selRow, chkRow, btn } from './forms';
 import { Area, AreaKind, AREA_KINDS, Sidewalks, areaSize, areaOutline, laneWidth, sidewalkDefault, corridor, polylineLength } from '../scenery/areas';
 import { coverage, kindOrder } from '../scenery/checks';
+import { roadEarthworks, ROAD_MAX_GRADE } from '../scenery/flatten';
 import { uid, Vec2, Vec3 } from '../core';
 
 type Nodes = (Node | null)[];
@@ -13,6 +14,8 @@ export interface SceneryHost {
   render: () => void;
   /** Place a box model with this footprint (Models tab). */
   placeBox: (name: string, size: Vec3, pos: Vec2, rotDeg: number) => void;
+  /** The Models section (library, placed models, selected model). */
+  models: () => Nodes;
 }
 
 const swatch = (k: AreaKind) => el('span', { class: 'kind-swatch', style: `background: var(${AREA_KINDS[k].token}, ${AREA_KINDS[k].color})` });
@@ -71,13 +74,16 @@ export function sceneryTab(h: SceneryHost): Nodes {
           el('strong', {}, a.name), el('div', { class: 'muted' }, a.shape === 'path'
             ? `${(polylineLength(a.pts) / 10).toFixed(0)} cm long · ${(corridor(a, ratio).left + corridor(a, ratio).right).toFixed(0)} mm wide${a.flatten ? ' · graded' : ''}`
             : `${sizeText(areaSize(a, ratio), ratio)}${a.flatten ? ' · flattened' : ''}`),
-          worst && worst.level !== 'info' ? el('div', { class: `issue ${worst.level}` }, worst.text) : null);
+          worst && worst.level !== 'info' ? el('div', { class: `issue ${worst.level}` }, worst.text) : null,
+          a.shape === 'path' && earthworksBig(roadEarthworks(app.terrain, a), ratio) ? el('div', { class: 'issue warn' }, deepText(a, roadEarthworks(app.terrain, a))) : null);
       })));
   }
   if (sel) out.push(...areaForm(h, sel));
+  out.push(...h.models());
 
   // checks
-  const shown = issues.filter((x) => x.level !== 'info' || x.text.includes('level crossing'));
+  const deep = areas.filter((a) => a.shape === 'path').map((a) => ({ a, ew: roadEarthworks(app.terrain, a) })).filter((x) => earthworksBig(x.ew, ratio));
+  const shown = [...issues.filter((x) => x.level !== 'info' || x.text.includes('level crossing')), ...deep.map((x) => ({ area: x.a.id, level: 'warn' as const, text: deepText(x.a, x.ew) }))];
   if (areas.length) {
     out.push(h3('Checks'),
       shown.length ? el('ul', {}, ...shown.map((x) => el('li', { class: `issue ${x.level}` }, x.text))) : el('div', { class: 'good' }, 'No problems with the planned areas'));
@@ -96,6 +102,12 @@ export function sceneryTab(h: SceneryHost): Nodes {
   return out;
 }
 
+const deepText = (a: Area, ew: { cut: number; fill: number }) =>
+  `${a.name} ${ew.cut >= ew.fill ? `cuts ${ew.cut.toFixed(0)} mm into the ground` : `is built up ${ew.fill.toFixed(0)} mm above the ground`} at its deepest. A steeper grade (now ${a.grade ?? ROAD_MAX_GRADE * 100}%) or a route round the hill keeps the banks smaller.`;
+
+/** A road whose bed is more than ~15 mm (N) below or above the ground needs big banks. */
+const earthworksBig = (ew: { cut: number; fill: number }, ratio: number) => Math.max(ew.cut, ew.fill) > 15 * (160 / ratio);
+
 function areaForm(h: SceneryHost, a: Area): Nodes {
   const { app, ed } = h, ratio = app.cat.ratio;
   const set = (fn: (q: Area) => void) => app.edit(['areas'], (p) => { const x = p.areas.find((y) => y.id === a.id); if (x) fn(x); });
@@ -105,7 +117,7 @@ function areaForm(h: SceneryHost, a: Area): Nodes {
   const notes = el('textarea', { class: 'notes', placeholder: 'Models to place, colours, ideas…' }, a.notes ?? '') as HTMLTextAreaElement;
   notes.onchange = () => set((q) => { q.notes = notes.value || undefined; });
   const out: Nodes = [
-    h3(`Selected: ${a.name}`),
+    h3(`Selected area: ${a.name}`),
     textRow('Name', a.name, (v) => set((q) => { q.name = v || q.name; })),
     selRow<AreaKind>('Kind', a.kind, sameShape.map((k) => [k, AREA_KINDS[k].label]), (v) => set((q) => { q.kind = v; q.flatten = AREA_KINDS[v].flatten; })),
   ];
@@ -117,8 +129,13 @@ function areaForm(h: SceneryHost, a: Area): Nodes {
       selRow<Sidewalks>('Sidewalks', a.sidewalks ?? 'none', [['none', 'None'], ['left', 'Left side'], ['right', 'Right side'], ['both', 'Both sides']], (v) => set((q) => { q.sidewalks = v; q.sidewalkWidth ??= sidewalkDefault(ratio); }),
         'Left and right as you look along the direction the road was drawn.'),
       a.sidewalks && a.sidewalks !== 'none' ? numRow('Sidewalk width', a.sidewalkWidth ?? sidewalkDefault(ratio), (v) => set((q) => { q.sidewalkWidth = Math.max(1, v); }), { unit: 'mm' }) : null,
-      chkRow('Grade the ground', a.flatten, (v) => set((q) => { q.flatten = v; }), 'Levels a smooth road bed (6% steepest) that eases into the terrain.'),
+      chkRow('Grade the ground', a.flatten, (v) => set((q) => { q.flatten = v; }), 'Gives the road a smooth bed, level across its width, with banks at the Fit tab’s bank angle either side.'),
     );
+    if (a.flatten && a.level === undefined) {
+      const ew = roadEarthworks(app.terrain, a);
+      out.push(numRow('Steepest grade', a.grade ?? ROAD_MAX_GRADE * 100, (v) => set((q) => { q.grade = Math.min(60, Math.max(1, v)); }), { unit: '%', hint: 'Real roads rarely go over 8–10%. A steeper grade follows hills more closely; a gentler one cuts deeper into rises and builds up over dips.' }),
+        el('div', { class: earthworksBig(ew, ratio) ? 'warn' : 'muted' }, `Cuts up to ${ew.cut.toFixed(0)} mm into the ground and builds up to ${ew.fill.toFixed(0)} mm above it.`));
+    }
   } else {
     out.push(chkRow('Flatten the ground', a.flatten, (v) => set((q) => { q.flatten = v; }), a.kind === 'water' ? `Lowers the surface ${2} mm below the ground around it.` : 'Gives models a level base; the edges ease into the terrain.'));
   }
