@@ -602,9 +602,14 @@ export class View3D {
       const fp = modelFootprint(app, m); if (!fp || fp.length < 3) continue;
       items.push({ name: m.name, kind: m.kind ?? 'other', loop: fp, at: centroid(fp) });
     }
-    const w = 1.2 * k;
+    // roads are dark grey, which barely shows on pale printed tiles: their markers are wider and in a
+    // bright road-sign amber instead
+    const roadMarker = css.getPropertyValue('--marker-road').trim() || '#f5a300';
+    const markColour = (kind: AreaKind) => (kind === 'road' ? roadMarker : colour(kind));
+    const width = (kind: AreaKind) => (kind === 'road' ? 2.2 : 1.2) * k;
     for (const it of items) {
       const loop = densify([...it.loop, it.loop[0]], 3);
+      const w = width(it.kind);
       const L = offsetPolyline(loop, w / 2), R = offsetPolyline(loop, -w / 2);
       const pos: number[] = [], idx: number[] = [];
       loop.forEach((_, i) => {
@@ -612,11 +617,11 @@ export class View3D {
         if (i) { const q = (i - 1) * 2; idx.push(q, q + 1, q + 3, q, q + 3, q + 2); }
       });
       const geo = new THREE.BufferGeometry(); geo.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3)); geo.setIndex(idx);
-      const mesh = new THREE.Mesh(geo, new THREE.MeshBasicMaterial({ color: new THREE.Color(colour(it.kind)), side: THREE.DoubleSide, polygonOffset: true, polygonOffsetFactor: -4, polygonOffsetUnits: -4 }));
+      const mesh = new THREE.Mesh(geo, new THREE.MeshBasicMaterial({ color: new THREE.Color(markColour(it.kind)), side: THREE.DoubleSide, polygonOffset: true, polygonOffsetFactor: -4, polygonOffsetUnits: -4 }));
       mesh.renderOrder = 3;
       g.add(mesh);
       const d = document.createElement('div');
-      d.className = 'label3d scenery'; d.textContent = it.name; d.style.borderColor = colour(it.kind);
+      d.className = 'label3d scenery'; d.textContent = it.name; d.style.borderColor = markColour(it.kind);
       (d as any).world = new THREE.Vector3(it.at[0], it.at[1], sample(grid, it.at[0], it.at[1]) + 4 * k);
       this.labelHost.appendChild(d); this.markerLabels.push(d);
     }
