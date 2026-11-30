@@ -29,7 +29,7 @@ describe('area flattening', () => {
     const g = ramp();
     const fixed = applyAreas(g, [{ ...newArea('b', 'building', rect(100, 100, 160, 140), 160, 1), level: 3 }], 10);
     expect(sample(fixed, 130, 120)).toBeCloseTo(3, 5);
-    const w = applyAreas(g, [newArea('w', 'water', rect(100, 100, 160, 140), 160, 1)], 10);
+    const w = applyAreas(g, [{ ...newArea('w', 'water', rect(100, 100, 160, 140), 160, 1), inset: 0 }], 10); // (inset 0: a flat bed at the water surface)
     expect(sample(w, 130, 120)).toBeCloseTo(5 + 130 * 0.1 - 2, 0);
   });
   it('skips areas that do not flatten', () => {

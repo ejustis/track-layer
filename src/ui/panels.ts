@@ -1,11 +1,13 @@
 import type { App } from './state';
 import type { Editor2D } from './editor2d';
 import type { View3D } from './view3d';
+import { askConfirm, askText, showMessage } from './dialogs';
 import { el, h3, hint, numRow, textRow, selRow, chkRow, sliderRow, btn, pickFile, download } from './forms';
 import { parseInventory, Scale, TurnoutDef } from '../catalog/catalog';
 import { checkLayout, worldPieces, SectionMode } from '../track/layout';
 import { autoLoop, hybridFill, Template, Candidate } from '../track/solver';
 import { defaultProject } from '../project/defaults';
+import { DEMOS } from '../project/demos';
 import type { CornerStyle } from '../board/board';
 import { boardFromSVG, boardFromDXF, boardFromMesh } from '../board/import';
 import { readMeshFile } from '../geometry/io';
@@ -16,7 +18,7 @@ import { uid, Vec3, dist, distToSegment, Vec2 } from '../core';
 import { AREA_KINDS, AreaKind } from '../scenery/areas';
 import type { PlacedModel, ModelShape, JointStyle, FixingStyle } from '../project/types';
 import { sample } from '../terrain/heightgrid';
-import { levelsFor, defaultFit, defaultBankBlend, TunnelObject } from '../terrain/fit';
+import { levelsFor, defaultFit, defaultBankBlend, bridgeSettings, TunnelObject, BridgeObject } from '../terrain/fit';
 import { localBounds, worldCorners, pruneLibrary } from './modelutil';
 import { sampleSeg } from '../track/geometry';
 import { icon, IconName } from './icons';
@@ -147,24 +149,46 @@ export class Panels {
     return [
       h3('Project'),
       textRow('Name', p.name, (v) => app.edit(['project'], (q) => { q.name = v; })),
-      selRow<Scale>('Scale', p.scale, [['N', 'N (1:160)'], ['HO', 'HO (1:87)']], (v) => {
+      selRow<Scale>('Scale', p.scale, [['N', 'N (1:160)'], ['HO', 'HO (1:87)']], async (v) => {
         if (v === p.scale) return;
-        if (p.layout.pieces.length && !confirm('Changing scale starts a new layout (track pieces are scale specific). Continue?')) { this.render(); return; }
+        if (p.layout.pieces.length && !(await askConfirm('Changing scale starts a new layout: track pieces are specific to a scale, so the current track is removed.', { ok: `Switch to ${v}`, danger: true }))) { this.render(); return; }
         const d = defaultProject(v);
         app.edit(['project', 'layout', 'settings', 'board', 'terrain'], (q) => { q.scale = v; q.layout = { pieces: [] }; q.inventory = d.inventory; q.fit = defaultFit(app.cat); q.fit = d.fit; q.print.cell = d.print.cell; });
       }),
       el('div', { class: 'btns' },
-        btn('New project', () => { if (confirm('Start a new project? Unsaved changes are kept only in autosave until you save a file.')) app.replaceProject(defaultProject(p.scale), new Map()); }),
+        btn('New project', async () => { if (await askConfirm(`Start a new project? This replaces "${p.name}"; save it (or save a version) first if you want to keep it.`, { ok: 'New project', danger: true })) app.replaceProject(defaultProject(p.scale), new Map()); }),
         btn('Open .landscape…', async () => {
           const f = await pickFile('.landscape,.zip'); if (!f) return;
-          try { app.openFile(new Uint8Array(await f.arrayBuffer())); app.setStatus(`Opened ${f.name}`); } catch (e) { alert((e as Error).message); }
+          try { app.openFile(new Uint8Array(await f.arrayBuffer())); app.setStatus(`Opened ${f.name}`); } catch (e) { void showMessage((e as Error).message, 'Could not open the file'); }
         }),
         btn('Save .landscape', () => download(`${p.name.replace(/[^\w.-]+/g, '_')}.landscape`, app.saveFile()), 'primary'),
       ),
       hint('A .landscape file is a zip holding the settings, layout, imported models, heightmap and saved versions. Your work is also autosaved in this browser.'),
+      ...this.demosCard(),
       ...this.versionsCard(),
       h3('Keyboard'),
       el('div', { class: 'muted' }, 'R rotate · Shift+R rotate back · F flip / swap hand · Delete remove · Ctrl+Z undo · Ctrl+Y redo · Esc stop placing. Middle- or right-drag pans, scroll zooms.'),
+    ];
+  }
+
+  /** Demo layouts: finished projects to explore (each replaces the current project). */
+  private demosCard(): Nodes {
+    const app = this.app, p = app.project;
+    const open = (d: typeof DEMOS[number]) => {
+      app.replaceProject(d.make(), new Map());
+      app.setStatus(`Opened the ${d.name} demo. The fit preview shows the terrain, tunnels and bridges; Build tiles on the Finalize tab to see the printed parts.`);
+      this.show('fit');
+    };
+    // Nothing to lose: open straight away; otherwise ask (in the page: see dialogs.ts)
+    const empty = !p.layout.pieces.length && !p.areas.length && !p.models.placed.length && !p.tunnels.length && !(p.bridges ?? []).length;
+    const pick = async (d: typeof DEMOS[number]) => {
+      if (empty || await askConfirm(`Open the "${d.name}" demo? It replaces "${p.name}"; save it (or save a version) first if you want to keep it.`, { ok: 'Open demo' })) open(d);
+    };
+    return [
+      h3('Demo layouts'),
+      hint('Finished example projects: board, terrain, track, scenery, tunnels and bridges. Open one to see what the app makes, then change anything.'),
+      el('div', { class: 'list' }, ...DEMOS.map((d) => el('div', { class: 'item', onclick: () => pick(d) },
+        el('strong', {}, d.name), el('span', { class: 'tag' }, d.scale), el('div', { class: 'muted' }, d.blurb)))),
     ];
   }
 
@@ -186,10 +210,10 @@ export class Panels {
         el('div', { class: 'muted' }, `${fmt(s.createdAt)} · app v${s.appVersion}`),
         diff ? el('div', { class: 'muted' }, 'Changes since this version:') : null, diff,
         el('div', { class: 'btns' },
-          btn('Restore', () => { if (confirm(`Restore "${s.name}"? Your current work is saved as a version first, and Undo brings it back.`)) { app.restoreSnapshot(s.id); app.setStatus(`Restored "${s.name}"`); } }),
+          btn('Restore', async () => { if (await askConfirm(`Restore "${s.name}"? Your current work is saved as a version first, and Undo brings it back.`, { ok: 'Restore' })) { app.restoreSnapshot(s.id); app.setStatus(`Restored "${s.name}"`); } }),
           btn(this.compareId === s.id ? 'Hide changes' : 'Compare', () => { this.compareId = this.compareId === s.id ? null : s.id; this.render(); }),
-          btn('Rename', () => { const n = prompt('Version name', s.name); if (n?.trim()) app.renameSnapshot(s.id, n.trim()); }),
-          btn('Delete', () => { if (confirm(`Delete the saved version "${s.name}"? This can't be undone.`)) app.deleteSnapshot(s.id); })));
+          btn('Rename', async () => { const n = await askText('Version name', s.name, { ok: 'Rename' }); if (n?.trim()) app.renameSnapshot(s.id, n.trim()); }),
+          btn('Delete', async () => { if (await askConfirm(`Delete the saved version "${s.name}"? This can't be undone.`, { ok: 'Delete', danger: true })) app.deleteSnapshot(s.id); })));
     });
     return [
       h3('Versions'),
@@ -260,7 +284,7 @@ export class Panels {
       app.project.board.mode = 'imported';
       app.changed(['board']);
       app.project.board.imported = keep ?? this.pendingBoard;
-    } catch (e) { alert(`Could not read the board: ${(e as Error).message}`); }
+    } catch (e) { void showMessage((e as Error).message, 'Could not read the board'); }
   }
 
   // ---------------- Terrain ----------------
@@ -318,7 +342,7 @@ export class Panels {
       const vertical = geo ? Math.min(120, Math.max(20, ((geo.max - geo.min) * 1000) / this.app.cat.ratio)) : 60;
       this.app.edit(['terrain'], (q) => { q.terrain.heightmap = { asset: id, name: f.name, width: img.width, height: img.height, fit: 'stretch', vertical, base: q.fit.formationHeight * 0.75, geo }; q.terrain.source = 'heightmap'; q.terrain.editsAsset = undefined; });
       this.app.setStatus(`Loaded ${f.name} (${img.bitDepth}-bit)`);
-    } catch (e) { alert((e as Error).message); }
+    } catch (e) { void showMessage((e as Error).message, 'Could not load the file'); }
   }
 
   // ---------------- Track ----------------
@@ -373,7 +397,7 @@ export class Panels {
       out.push(h3(`Selected: ${sel.piece}`),
         el('div', { class: 'btns' }, btn('Rotate (R)', () => this.ed.rotate()), btn(def.kind === 'turnout' ? 'Swap hand (F)' : 'Flip (F)', () => this.ed.flip()), btn('Delete', () => this.ed.deleteSelection())),
         chkRow('Pinned (kept by auto-fill)', !!sel.pinned, (v) => app.edit(['layout'], (q) => { q.layout.pieces.find((x) => x.id === sel.id)!.pinned = v; })),
-        selRow<SectionMode>('Section', sel.section ?? 'auto', [['auto', 'Auto'], ['tunnel', 'Force tunnel'], ['cut', 'Force open cut']], (v) => app.edit(['layout'], (q) => { q.layout.pieces.find((x) => x.id === sel.id)!.section = v; })),
+        selRow<SectionMode>('Section', sel.section ?? 'auto', [['auto', 'Auto'], ['tunnel', 'Force tunnel'], ['cut', 'Force open cut'], ['bridge', 'Force bridge']], (v) => app.edit(['layout'], (q) => { q.layout.pieces.find((x) => x.id === sel.id)!.section = v; })),
         def.kind === 'turnout' ? el('div', { class: 'muted' }, `Motor on the ${(def as TurnoutDef).motorSide === 'L' ? 'left' : 'right'}; a wire hole is added under it.`) : null);
     }
     // checks
@@ -403,7 +427,7 @@ export class Panels {
           app.edit(['layout'], (q) => { q.layout = { pieces: r.layout.pieces.map((x) => ({ ...x })) }; });
           app.setStatus(`Filled ${r.filled} gap(s)${r.unfilled ? `, ${r.unfilled} could not be filled from your inventory` : ''}`);
         }),
-        btn('Clear layout', () => { if (confirm('Remove all track?')) app.edit(['layout'], (q) => { q.layout = { pieces: [] }; }); }),
+        btn('Clear layout', async () => { if (await askConfirm('Remove all the track? Undo brings it back.', { ok: 'Remove all track', danger: true })) app.edit(['layout'], (q) => { q.layout = { pieces: [] }; }); }),
       ),
       hint('Loops use only pieces you own and must fit inside the board margin. Hybrid keeps pinned pieces and fills between open ends.'));
     if (this.candidates.length) out.push(el('div', { class: 'list' }, ...this.candidates.map((c) => el('div', { class: 'item', onclick: () => app.edit(['layout'], (q) => { q.layout = { pieces: c.layout.pieces.map((x) => ({ ...x, pinned: false })) }; }) },
@@ -451,6 +475,8 @@ export class Panels {
       numRow('Clearance margin', f.clearanceMargin, (v) => set((q) => { q.clearanceMargin = v; }), { unit: 'mm' }),
       numRow('Shortest tunnel', f.minTunnel, (v) => set((q) => { q.minTunnel = v; }), { unit: 'mm', hint: 'Shorter tunnels become cuts.' }),
       numRow('Shortest cut between tunnels', f.minCut, (v) => set((q) => { q.minCut = v; }), { unit: 'mm', hint: 'Shorter gaps join the tunnels.' }),
+      ...this.bridgeCard(),
+      h3('Tunnel lids'),
       selRow('Tunnel lid', lids.mode, [['removable', 'Removable (lift-off lid)'], ['solid', 'One solid piece']], (v) => app.edit(['settings'], (q) => { q.lids.mode = v; })),
     ];
     if (lids.mode === 'removable') out.push(
@@ -464,8 +490,8 @@ export class Panels {
       hint(`The preview flattens the track bed, decides tunnels vs cuts and lays out the tiles, at ${app.previewCell} mm resolution. Tunnels show brown in the 2D view.`),
       app.previewState.error ? el('div', { class: 'bad' }, app.previewState.error) : null);
     if (app.preview) {
-      const runs = app.preview.fit.runs;
-      out.push(el('div', { class: 'muted' }, `${runs.length} tunnel(s)${runs.length ? `: ${runs.map((r) => `${r.length.toFixed(0)} mm`).join(', ')}` : ''} · ${app.preview.tiling.tiles.length} tiles`));
+      const runs = app.preview.fit.runs, brs = app.preview.fit.bridges ?? [];
+      out.push(el('div', { class: 'muted' }, `${runs.length} tunnel(s)${runs.length ? `: ${runs.map((r) => `${r.length.toFixed(0)} mm`).join(', ')}` : ''} · ${brs.length} bridge(s)${brs.length ? `: ${brs.map((b) => `${b.length.toFixed(0)} mm${b.water ? ' over water' : ''}${b.piers.length ? ` on ${b.piers.length} pier(s)` : ''}`).join(', ')}` : ''} · ${app.preview.tiling.tiles.length} tiles`));
     }
     out.push(this.progressEl());
     return out;
@@ -486,6 +512,39 @@ export class Panels {
         el('div', { class: 'btns' }, btn('Delete tunnel', () => { app.edit(['settings'], (p) => { p.tunnels = p.tunnels.filter((x) => x.id !== t.id); }); app.select(null); })),
       );
     }
+    return out;
+  }
+
+  /** Bridges: placed bridge objects and the deck settings. */
+  private bridgeCard(): Nodes {
+    const app = this.app, f = app.project.fit, bs = bridgeSettings(app.cat, f), lv = levelsFor(app.cat, f);
+    const set = (fn: (q: typeof f) => void) => app.edit(['settings'], (q) => fn(q.fit));
+    const list = app.project.bridges ?? [];
+    const out: Nodes = [
+      h3('Bridges'),
+      el('div', { class: 'btns' }, btn('Add bridge…', () => this.ed.setTool('bridge'), this.ed.tool === 'bridge' ? 'active primary' : 'primary')),
+      hint('Track over a river or lake becomes a bridge by itself. Add a bridge to carry the track over dry ground (a gully or a valley): the ground under it is cut away below the deck. Drag to move, R to turn, Delete to remove. A piece can also be set to "Force bridge" on the Track tab.'),
+    ];
+    if (!list.length) out.push(el('div', { class: 'muted' }, 'No bridge objects yet.'));
+    else out.push(el('div', { class: 'list' }, ...list.map((b, i) => el('div', { class: `item ${app.selection?.kind === 'bridge' && app.selection.id === b.id ? 'selected' : ''}`, onclick: () => app.select({ kind: 'bridge', id: b.id }) },
+      `Bridge ${i + 1}: ${b.length.toFixed(0)} × ${b.width.toFixed(0)} mm`))));
+    const b = app.selection?.kind === 'bridge' ? list.find((x) => x.id === (app.selection as { id: string }).id) : undefined;
+    if (b) {
+      const setB = (fn: (q: BridgeObject) => void) => app.edit(['settings'], (p) => { const x = p.bridges.find((y) => y.id === b.id); if (x) fn(x); });
+      out.push(
+        numRow('Length (along the track)', b.length, (v) => setB((q) => { q.length = Math.max(20, v); }), { unit: 'mm' }),
+        numRow('Width', b.width, (v) => setB((q) => { q.width = Math.max(2 * lv.deckHalfWidth, v); }), { unit: 'mm', hint: 'Track inside the rectangle is carried on the deck.' }),
+        numRow('Rotation', b.rot, (v) => setB((q) => { q.rot = v; }), { unit: '°' }),
+        el('div', { class: 'btns' }, btn('Delete bridge', () => { app.edit(['settings'], (p) => { p.bridges = p.bridges.filter((x) => x.id !== b.id); }); app.select(null); })),
+      );
+    }
+    out.push(
+      numRow('Deck thickness', bs.deck, (v) => set((q) => { q.bridgeDeck = Math.min(20, Math.max(1.5, v)); }), { unit: 'mm', hint: 'The printed deck the roadbed sits on. It rests in a pocket in the ground at each end.' }),
+      numRow('Clearance under the deck', bs.clearance, (v) => set((q) => { q.bridgeClearance = Math.min(80, Math.max(0, v)); }), { unit: 'mm', hint: 'Water and ground under a bridge stay at least this far below the deck.' }),
+      numRow('Longest span', bs.span, (v) => set((q) => { q.bridgeSpan = Math.max(40, v); }), { unit: 'mm', hint: 'Longer bridges stand on piers, printed with the tiles; the deck splits over each pier.' }),
+      el('div', { class: 'muted' }, `Deck ${(2 * lv.deckHalfWidth).toFixed(0)} mm wide, underside ${lv.deckBottom.toFixed(1)} mm above the board; water under it at most ${lv.underDeck.toFixed(1)} mm.`),
+    );
+    if (lv.underDeck < 2) out.push(el('div', { class: 'warn' }, 'There is almost no room under the deck: raise "Ground level at the track", or make the deck thinner or the clearance smaller.'));
     return out;
   }
 
@@ -529,7 +588,7 @@ export class Panels {
       app.assets.set(asset, packMesh(tm));
       app.edit(['models'], (q) => q.models.library.push({ id: uid('lib'), name: f.name.replace(/\.[^.]+$/, ''), asset, tris: tm.indices.length / 3, repaired }));
       this.addModel({ asset, name: f.name.replace(/\.[^.]+$/, '') });
-    } catch (e) { alert((e as Error).message); }
+    } catch (e) { void showMessage((e as Error).message, 'Could not load the file'); }
   }
 
   private modelForm(m: PlacedModel): Nodes {
@@ -588,7 +647,7 @@ export class Panels {
     for (const wp of worldPieces(cat, app.project.layout)) for (const s of wp.paths) for (const q of sampleSeg(s, 2)) {
       const d = Math.hypot(q.x - m.pos[0], q.y - m.pos[1]); if (d < bd) { bd = d; best = q; }
     }
-    if (!best) { alert('No track placed yet'); return; }
+    if (!best) { void showMessage('Place some track first.', 'No track yet'); return; }
     const nx = -Math.sin((best.h * Math.PI) / 180), ny = Math.cos((best.h * Math.PI) / 180);
     const side = Math.sign((m.pos[0] - best.x) * nx + (m.pos[1] - best.y) * ny) || 1;
     const lv = levelsFor(cat, app.project.fit);
@@ -683,7 +742,13 @@ export class Panels {
     out.push(...this.testFitSection());
     out.push(h3('Build'), el('div', { class: 'btns' },
       btn(app.buildState.running ? 'Building…' : 'Build all tiles', () => app.runBuild(), 'primary'),
-      app.preview ? btn('Build one tile…', () => { const id = prompt(`Tile id (${app.preview!.tiling.tiles.map((t) => t.id).join(', ')})`); if (id) app.runBuild([id.trim().toUpperCase()]); }) : null),
+      app.preview ? btn('Build one tile…', async () => {
+        const ids = app.preview!.tiling.tiles.map((t) => t.id);
+        const id = (await askText(`Which tile? (${ids.join(', ')})`, '', { ok: 'Build' }))?.trim().toUpperCase();
+        if (!id) return;
+        if (!ids.includes(id)) { void showMessage(`There's no tile ${id}. The tiles are ${ids.join(', ')}.`); return; }
+        app.runBuild([id]);
+      }) : null),
       this.progressEl());
     const b = app.build;
     if (b) {
@@ -760,7 +825,7 @@ export class Panels {
       btn('Download everything (.zip)', async () => {
         app.setStatus('Packing zip…');
         try { const z = await exportZip(p, app.board, b, app.assets, this.paper); download(`${p.name.replace(/[^\w.-]+/g, '_')}.zip`, z, 'application/zip'); app.setStatus('Zip ready'); }
-        catch (e) { alert((e as Error).message); }
+        catch (e) { void showMessage((e as Error).message, 'Could not make the zip'); }
       }, 'primary'),
       btn('Parts list (.csv)', () => download('parts-list.csv', partsList(p, b), 'text/csv'))),
       hint('The zip holds one file per tile, lid and separate part, the assembly map (PNG and PDF), the drilling template if needed, the parts and hardware list, and the project file.'),

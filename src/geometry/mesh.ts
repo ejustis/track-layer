@@ -81,7 +81,7 @@ export function corridor(wasm: ManifoldToplevel, lines: Vec2[][], hw: number, jo
     }
     for (let k = 1; k + 1 < line.length; k++) polys.push(disc(line[k], hw, jointSegs));
   }
-  if (!polys.length) return new wasm.CrossSection([], 'Positive');
+  if (!polys.length) return new wasm.CrossSection([[]], 'Positive'); // (an empty list of polygons isn't accepted; an empty polygon is)
   return new wasm.CrossSection(polys, 'Positive');
 }
 

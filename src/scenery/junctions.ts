@@ -1,5 +1,5 @@
 import type { Vec2 } from '../core';
-import { Area, roadLine, projectOnPolyline, polylineLength, corridor } from './areas';
+import { Area, roadLine, projectOnPolyline, polylineLength, corridor, isRoad } from './areas';
 
 /**
  * Where roads meet. Found from geometry, so they follow the roads as they're edited:
@@ -52,7 +52,7 @@ let cache: { key: string; value: Junction[] } | null = null;
 
 /** All junctions between the roads among `areas`. */
 export function roadJunctions(areas: Area[], ratio = 160): Junction[] {
-  const roads = areas.filter((a) => a.shape === 'path' && a.pts.length >= 2);
+  const roads = areas.filter((a) => isRoad(a) && a.pts.length >= 2);
   const key = `${ratio}:${JSON.stringify(roads.map((a) => [a.id, a.pts, a.handles ?? null, a.curve ?? false, a.width, a.sidewalks, a.sidewalkWidth, a.lanes]))}`;
   if (cache?.key === key) return cache.value;
   const lines = roads.map((a) => roadLine(a, ratio));
@@ -101,7 +101,7 @@ export function roadJunctions(areas: Area[], ratio = 160): Junction[] {
 export function nearestOnRoads(areas: Area[], p: Vec2, maxDist: number, ratio = 160, exclude?: string): Vec2 | null {
   let best: Vec2 | null = null, bd = maxDist;
   for (const a of areas) {
-    if (a.shape !== 'path' || a.pts.length < 2 || a.id === exclude) continue;
+    if (!isRoad(a) || a.pts.length < 2 || a.id === exclude) continue;
     const line = roadLine(a, ratio);
     for (let k = 0; k + 1 < line.length; k++) {
       const u = line[k], v = line[k + 1], dx = v[0] - u[0], dy = v[1] - u[1], L2 = dx * dx + dy * dy;

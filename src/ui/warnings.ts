@@ -32,7 +32,7 @@ function earthworkWarnings(app: App): Warning[] {
   if (earthCache?.key === key) return earthCache.list;
   const limit = 15 * (160 / app.cat.ratio), list: Warning[] = [];
   for (const a of app.project.areas) {
-    if (a.shape !== 'path') continue;
+    if (a.shape !== 'path' || a.kind === 'river') continue;
     const ew = roadEarthworks(app.terrain, a);
     if (Math.max(ew.cut, ew.fill) > limit) {
       list.push({ level: 'warn', group: 'Scenery', tab: 'scenery', select: { kind: 'area', id: a.id },

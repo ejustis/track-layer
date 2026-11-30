@@ -27,7 +27,8 @@ function signedDist(p: Vec2, poly: Vec2[]): number {
 
 /**
  * Problems with the planned areas: buildings or water on the track, foliage over it, areas past the
- * board edge, overlapping buildings. Roads crossing the track are level crossings, reported as info.
+ * board edge, overlapping buildings. Roads crossing the track are level crossings, and water under the
+ * track is bridged; both are reported as info.
  */
 export function areaIssues(areas: Area[], wps: WorldPiece[], board: Vec2[][], roadbedWidth: number, ratio: number): AreaIssue[] {
   const out: AreaIssue[] = [];
@@ -47,12 +48,23 @@ export function areaIssues(areas: Area[], wps: WorldPiece[], board: Vec2[][], ro
     } else onTrack = track.some((p) => signedDist(p, outline) < half);
     if (onTrack) {
       if (a.kind === 'road') out.push({ area: a.id, level: 'info', text: `${a.name} crosses the track (level crossing)` });
-      else if (a.kind === 'building' || a.kind === 'water') out.push({ area: a.id, level: 'bad', text: `${a.name} overlaps the track` });
+      else if (a.kind === 'water' || a.kind === 'river') out.push({ area: a.id, level: 'info', text: `${a.name} crosses the track (the track becomes a bridge)` });
+      else if (a.kind === 'building') out.push({ area: a.id, level: 'bad', text: `${a.name} overlaps the track` });
       else out.push({ area: a.id, level: 'warn', text: `${a.name} reaches over the track; keep scenery clear of the trains` });
     }
     // board
     if (outer && outline.some((p) => !pointInPolygon(p, outer) || holes.some((h) => pointInPolygon(p, h)))) {
       out.push({ area: a.id, level: 'warn', text: `${a.name} extends past the board edge` });
+    }
+  }
+  // roads over water get a bridge (worked out in the fit; reported here so the plan says so)
+  for (const r of areas.filter((x) => x.shape === 'path' && x.kind === 'road' && x.pts.length >= 2)) {
+    const line = roadLine(r, ratio);
+    for (const w of areas.filter((x) => (x.kind === 'river' && x.pts.length >= 2) || (x.kind === 'water' && x.pts.length >= 3))) {
+      const crosses = w.kind === 'river'
+        ? (() => { const wl = roadLine(w, ratio), half = corridor(w, ratio).road / 2; return line.some(([x, y]) => { const pr = projectOnPolyline(wl, x, y); return pr.beyond <= 0 && Math.abs(pr.lateral) <= half; }); })()
+        : line.some((p) => pointInPolygon(p, areaPath(w))) || polygonsOverlap(areaOutline(r, ratio), areaPath(w));
+      if (crosses) out.push({ area: r.id, level: 'info', text: `${r.name} crosses ${w.name} on a bridge` });
     }
   }
   const buildings = areas.filter((a) => a.kind === 'building' && a.pts.length >= 3);

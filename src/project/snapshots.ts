@@ -40,6 +40,7 @@ export function compareProjects(from: Project, to: Project): string[] {
   const nd = (label: string, a: number, b: number) => { if (a !== b) out.push(`${label}: ${a} → ${b}`); };
   nd('Placed models', from.models.placed.length, to.models.placed.length);
   nd('Tunnels', from.tunnels.length, to.tunnels.length);
+  nd('Bridges', from.bridges?.length ?? 0, to.bridges?.length ?? 0);
   const bs = (p: Project) => p.board.mode === 'parametric' ? `${p.board.spec.width} × ${p.board.spec.length} mm` : (p.board.imported?.name ?? 'imported');
   if (bs(from) !== bs(to)) out.push(`Board: ${bs(from)} → ${bs(to)}`);
   if (from.scale !== to.scale) out.push(`Scale: ${from.scale} → ${to.scale}`);

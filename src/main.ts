@@ -98,6 +98,7 @@ const renderTb2 = () => tb2.replaceChildren(
     btn('Select', () => { editor.setTool('select'); renderTb2(); }, editor.tool === 'select' ? 'active' : ''),
     btn('Measure', () => { editor.setTool('measure'); renderTb2(); }, editor.tool === 'measure' ? 'active' : ''),
     btn('Add tunnel', () => { editor.setTool('tunnel'); renderTb2(); }, editor.tool === 'tunnel' ? 'active' : '', 'Click on the track to drop a tunnel'),
+    btn('Add bridge', () => { editor.setTool('bridge'); renderTb2(); }, editor.tool === 'bridge' ? 'active' : '', 'Click on the track to drop a bridge (track over rivers and lakes becomes a bridge by itself)'),
     btn('Draw area', () => { editor.armArea(editor.areaKind); renderTb2(); }, editor.tool === 'area' ? 'active' : '', 'Mark out buildings, roads, foliage and more (pick the kind on the Scenery tab)'),
   ),
   seg(

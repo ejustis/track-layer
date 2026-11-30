@@ -12,10 +12,11 @@ import { unpackMesh } from '../project/store';
 import { transformPoint, modelFootprint } from './modelutil';
 import type { Part } from '../pipeline/build';
 import { sample, HeightGrid } from '../terrain/heightgrid';
-import { AREA_KINDS, AreaKind, corridor as roadCorridor, offsetPolyline, centroid, roadLine, areaPath, projectOnPolyline, areaOutline, labelPoint } from '../scenery/areas';
+import { AREA_KINDS, AreaKind, corridor as roadCorridor, offsetPolyline, centroid, roadLine, areaPath, projectOnPolyline, areaOutline, labelPoint, isRoad, isRiver } from '../scenery/areas';
 import type { Vec2 } from '../core';
 import type { TrainSim } from '../sim/sim';
 import { roadJunctions } from '../scenery/junctions';
+import { riverOf, waterLevelsCached } from '../scenery/flatten';
 import type { VehiclePose } from '../sim/train';
 import { segPoseAt, segLength } from '../track/geometry';
 
@@ -31,6 +32,7 @@ const MAT = {
   sub: new THREE.MeshStandardMaterial({ color: 0xe76f51, roughness: 0.7, transparent: true, opacity: 0.45 }),
   board: new THREE.MeshStandardMaterial({ color: 0x6b4f3a, roughness: 0.9 }),
   bad: new THREE.MeshBasicMaterial({ color: 0xff2020 }),
+  bridge: new THREE.MeshStandardMaterial({ color: 0x8d939e, roughness: 0.75, side: THREE.DoubleSide }),
 };
 
 export class View3D {
@@ -47,7 +49,7 @@ export class View3D {
   section: { on: boolean; axis: 'x' | 'y'; at: number } = { on: false, axis: 'x', at: 0 };
   scaleUnits = false;
   onReadout: (s: string) => void = () => {};
-  private groups = { terrain: new THREE.Group(), track: new THREE.Group(), models: new THREE.Group(), parts: new THREE.Group(), overlay: new THREE.Group(), board: new THREE.Group(), areas: new THREE.Group(), routes: new THREE.Group(), train: new THREE.Group(), markers: new THREE.Group() };
+  private groups = { terrain: new THREE.Group(), track: new THREE.Group(), models: new THREE.Group(), parts: new THREE.Group(), overlay: new THREE.Group(), board: new THREE.Group(), areas: new THREE.Group(), routes: new THREE.Group(), train: new THREE.Group(), markers: new THREE.Group(), bridges: new THREE.Group() };
   private plane = new THREE.Plane(new THREE.Vector3(-1, 0, 0), 0);
   private ray = new THREE.Raycaster();
   private picks: { p: THREE.Vector3; normal?: THREE.Vector3; obj?: THREE.Object3D }[] = [];
@@ -89,6 +91,7 @@ export class View3D {
     app.on((k) => {
       if (k.has('terrain') || k.has('terrain-edit') || k.has('board') || k.has('preview') || k.has('project')) this.rebuildTerrain();
       if (k.has('layout') || k.has('project') || k.has('settings')) this.rebuildTrack();
+      if (k.has('preview') || k.has('layout') || k.has('project') || k.has('settings') || k.has('build')) this.rebuildBridges();
       if (k.has('models') || k.has('project')) this.rebuildModels();
       if (this.previewMode && (k.has('sim') || k.has('layout') || k.has('project') || k.has('settings') || k.has('preview'))) { this.applyXray(); this.rebuildRoutes(); this.rebuildTrain(); }
       if (k.has('areas') || k.has('project') || k.has('preview') || k.has('terrain') || k.has('terrain-edit') || k.has('board')) this.rebuildAreas();
@@ -123,7 +126,7 @@ export class View3D {
   setVisible(v: boolean) {
     this.visible = v;
     if (v && this.dirty) {
-      this.rebuildTerrain(); this.rebuildTrack(); this.rebuildModels(); this.rebuildParts(); this.rebuildOverlay(); this.rebuildAreas();
+      this.rebuildTerrain(); this.rebuildTrack(); this.rebuildBridges(); this.rebuildModels(); this.rebuildParts(); this.rebuildOverlay(); this.rebuildAreas();
       this.dirty = false;
       if (!this.framed) this.frame();
     }
@@ -269,6 +272,61 @@ export class View3D {
     }
   }
 
+  /** Bridge decks (with parapets) and piers from the fit preview, where the printed decks will go. */
+  rebuildBridges() {
+    if (!this.visible) { this.dirty = true; return; }
+    const g = this.groups.bridges; this.clear(g);
+    const fit = this.app.preview?.fit ?? this.app.build?.fit;
+    g.visible = !(this.showTiles && this.app.build);
+    // road bridge decks: the slab under the road over the span, and its parapets
+    for (const rb of fit?.roadBridges ?? []) {
+      for (let k = 1; k < rb.line.length; k++) {
+        const a = rb.line[k - 1], c = rb.line[k], L = Math.hypot(c[0] - a[0], c[1] - a[1]); if (L < 1e-6) continue;
+        const nx = -(c[1] - a[1]) / L, ny = (c[0] - a[0]) / L;
+        const quad = (o0: number, o1: number, b0: number, b1: number) => {
+          const pos: number[] = [];
+          for (const [p, z] of [[a, rb.top[k - 1]], [c, rb.top[k]]] as [Vec2, number][]) for (const o of [o0, o1]) for (const dz of [b0, b1]) pos.push(p[0] + nx * o, p[1] + ny * o, z + dz);
+          const geo = new THREE.BufferGeometry(); geo.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3));
+          // a box between the two ends: 8 corners (end a: 0–3, end c: 4–7)
+          geo.setIndex([0, 1, 3, 0, 3, 2, 4, 6, 7, 4, 7, 5, 0, 4, 5, 0, 5, 1, 2, 3, 7, 2, 7, 6, 0, 2, 6, 0, 6, 4, 1, 5, 7, 1, 7, 3]);
+          geo.computeVertexNormals();
+          const m = new THREE.Mesh(geo, MAT.bridge); m.userData = { kind: 'bridge' }; g.add(m);
+        };
+        quad(-rb.right, rb.left, -rb.deck, -0.05);
+        quad(rb.left - rb.parapet, rb.left, 0, rb.parapetHeight);
+        quad(-rb.right, -rb.right + rb.parapet, 0, rb.parapetHeight);
+      }
+      for (const q of rb.piers) {
+        const h = Math.max(0.5, q.top - rb.deck);
+        const m = new THREE.Mesh(new THREE.BoxGeometry(rb.pierThickness, rb.left + rb.right + 2, h), MAT.bridge);
+        const off = (rb.left - rb.right) / 2, nx = -Math.sin((q.h * Math.PI) / 180), ny = Math.cos((q.h * Math.PI) / 180);
+        m.position.set(q.x + nx * off, q.y + ny * off, h / 2); m.rotation.z = (q.h * Math.PI) / 180; m.userData = { kind: 'bridge' }; g.add(m);
+      }
+    }
+    if (!fit?.bridges?.length) return;
+    const lv = fit.levels, hw = lv.deckHalfWidth, ho = this.app.cat.scale === 'HO';
+    const parapet = ho ? 2.4 : 1.6, wallH = ho ? 5 : 3, pier = ho ? 24 : 16;
+    const slab = (line: Vec2[], left: number, right: number, z0: number, z1: number) => {
+      const L = offsetPolyline(line, left), R = offsetPolyline(line, right);
+      const shape = new THREE.Shape([...R, ...L.reverse()].map(([x, y]) => new THREE.Vector2(x, y)));
+      const geo = new THREE.ExtrudeGeometry(shape, { depth: z1 - z0, bevelEnabled: false });
+      const m = new THREE.Mesh(geo, MAT.bridge); m.position.z = z0; m.userData = { kind: 'bridge' }; g.add(m);
+    };
+    for (const b of fit.bridges) {
+      for (const line of b.deck) {
+        if (line.length < 2) continue;
+        slab(line, hw, -hw, lv.deckBottom, lv.roadbedBottom);
+        slab(line, hw, hw - parapet, lv.roadbedBottom, lv.roadbedBottom + wallH);
+        slab(line, -(hw - parapet), -hw, lv.roadbedBottom, lv.roadbedBottom + wallH);
+      }
+      for (const q of b.piers) {
+        const h = Math.max(0.5, lv.deckBottom);
+        const m = new THREE.Mesh(new THREE.BoxGeometry(pier, 2 * hw + 2, h), MAT.bridge);
+        m.position.set(q.x, q.y, h / 2); m.rotation.z = (q.h * Math.PI) / 180; m.userData = { kind: 'bridge' }; g.add(m);
+      }
+    }
+  }
+
   /**
    * Scenery areas draped on the (fitted) terrain: coloured ground for every kind, road ribbons with
    * sidewalks, translucent blocks on building plots and scattered low-poly trees in foliage.
@@ -292,9 +350,10 @@ export class View3D {
           const c = roadCorridor(a, ratio);
           const center = densify(roadLine(a, ratio), 4);
           // other roads' carriageways: a sidewalk stops where it would run across one
-          const others = areas.filter((o) => o.shape === 'path' && o.id !== a.id && o.pts.length >= 2).map((o) => ({ line: roadLine(o, ratio), half: roadCorridor(o, ratio).road / 2 }));
+          const others = areas.filter((o) => isRoad(o) && o.id !== a.id && o.pts.length >= 2).map((o) => ({ line: roadLine(o, ratio), half: roadCorridor(o, ratio).road / 2 }));
           const onOtherRoad = (x: number, y: number) => others.some((o) => { const pr = projectOnPolyline(o.line, x, y); return pr.beyond < 0.5 && Math.abs(pr.lateral) < o.half; });
-          const strip = (o0: number, o1: number, lift: number, color: THREE.Color, skipOnRoads = false) => {
+          // (surface: a fixed height per centre point instead of draping on the ground, for water)
+          const strip = (o0: number, o1: number, lift: number, color: THREE.Color, skipOnRoads = false, surface?: number[]) => {
             // three vertices across (both edges and the middle), each draped on the ground a cell inside
             // the edge, so the surface follows the level bed rather than dipping towards the banks
             const inset = Math.min(grid.cell * 1.5, Math.abs(o0 - o1) / 4), dir = Math.sign(o0 - o1) || 1;
@@ -303,26 +362,53 @@ export class View3D {
             const pos: number[] = [], idx: number[] = [];
             const skip = center.map((_, i) => skipOnRoads && others.length > 0 && (onOtherRoad(L[i][0], L[i][1]) || onOtherRoad(R[i][0], R[i][1])));
             center.forEach((_, i) => {
-              pos.push(L[i][0], L[i][1], sample(grid, Ls[i][0], Ls[i][1]) + lift, M[i][0], M[i][1], sample(grid, M[i][0], M[i][1]) + lift, R[i][0], R[i][1], sample(grid, Rs[i][0], Rs[i][1]) + lift);
+              if (surface && Number.isFinite(surface[i])) { const z = surface[i] + lift; pos.push(L[i][0], L[i][1], z, M[i][0], M[i][1], z, R[i][0], R[i][1], z); }
+              else pos.push(L[i][0], L[i][1], sample(grid, Ls[i][0], Ls[i][1]) + lift, M[i][0], M[i][1], sample(grid, M[i][0], M[i][1]) + lift, R[i][0], R[i][1], sample(grid, Rs[i][0], Rs[i][1]) + lift);
               if (i && !skip[i] && !skip[i - 1]) { const b = (i - 1) * 3; idx.push(b, b + 1, b + 4, b, b + 4, b + 3, b + 1, b + 2, b + 5, b + 1, b + 5, b + 4); }
             });
             const geo = new THREE.BufferGeometry(); geo.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3)); geo.setIndex(idx); geo.computeVertexNormals();
             const m = new THREE.Mesh(geo, mat(color)); m.userData = { kind: 'area', id: a.id, name: a.name }; g.add(m);
           };
-          strip(c.road / 2, -c.road / 2, 0.3, colorOf('road'));
+          if (isRiver(a)) {
+            // the water at its surface level (the bed below may be dished: see the river's inset)
+            const prof = riverOf(app.terrain, areas, a, ratio, app.waterCaps);
+            let acc = 0;
+            const surface = center.map((q, i) => { if (i) acc += Math.hypot(q[0] - center[i - 1][0], q[1] - center[i - 1][1]); return interpProfile(prof, acc); });
+            strip(c.road / 2, -c.road / 2, 0.2, colorOf('river'), false, surface);
+            // waterfalls: a white curtain from the lip down to the pool below
+            for (const f of riverOf(app.terrain, areas, a, ratio, app.waterCaps).falls) {
+              const nx = -Math.sin(f.heading) * c.road / 2, ny = Math.cos(f.heading) * c.road / 2;
+              const top = f.top + 0.4, bot = f.bottom + 0.2;
+              const geo = new THREE.BufferGeometry();
+              geo.setAttribute('position', new THREE.Float32BufferAttribute([f.at[0] + nx, f.at[1] + ny, top, f.at[0] - nx, f.at[1] - ny, top, f.at[0] - nx, f.at[1] - ny, bot, f.at[0] + nx, f.at[1] + ny, bot], 3));
+              geo.setIndex([0, 1, 2, 0, 2, 3]); geo.computeVertexNormals();
+              const m = new THREE.Mesh(geo, new THREE.MeshStandardMaterial({ color: 0xf4f8ff, roughness: 0.4, transparent: true, opacity: 0.85, side: THREE.DoubleSide }));
+              m.userData = { kind: 'area', id: a.id, name: `${a.name} falls` }; g.add(m);
+            }
+            continue;
+          }
+          // over a bridge the road runs on its deck, not on the ground below
+          const rbs = (app.preview?.fit.roadBridges ?? []).filter((r) => r.road === a.id);
+          const deckTop = rbs.length ? center.map((q) => {
+            for (const rb of rbs) { const pr = projectOnPolyline(rb.line, q[0], q[1]); if (pr.beyond <= 0 && pr.d2 < 1) { let acc = 0; const cum = rb.line.map((p, i) => (i ? (acc += Math.hypot(p[0] - rb.line[i - 1][0], p[1] - rb.line[i - 1][1])) : 0)); return interpProfile({ s: cum, z: rb.top }, pr.s); } }
+            return NaN;
+          }) : undefined;
+          strip(c.road / 2, -c.road / 2, 0.3, colorOf('road'), false, deckTop);
           const s = a.sidewalks ?? 'none', sw = colorOf('sidewalk'), curb = 0.6 * k160;
-          if (s === 'left' || s === 'both') strip(c.road / 2 + c.sidewalk, c.road / 2, curb, sw, true);
-          if (s === 'right' || s === 'both') strip(-c.road / 2, -c.road / 2 - c.sidewalk, curb, sw, true);
+          if (s === 'left' || s === 'both') strip(c.road / 2 + c.sidewalk, c.road / 2, curb, sw, true, deckTop);
+          if (s === 'right' || s === 'both') strip(-c.road / 2, -c.road / 2 - c.sidewalk, curb, sw, true, deckTop);
           continue;
         }
         // polygon: triangulate, subdivide and drape
         const outline = areaPath(a);
+        // a lake's water is drawn flat at its level (its bed below may be dished: see its inset)
+        const lakeLevel = a.kind === 'water' && a.flatten ? waterLevelsCached(app.terrain, areas, ratio, Math.max(2, app.terrain.cell), app.waterCaps).lakes.find((l) => l.id === a.id)?.level : undefined;
         const contour = outline.map(([x, y]) => new THREE.Vector2(x, y));
         const tris = THREE.ShapeUtils.triangulateShape(contour, []);
         const pos: number[] = [];
         const maxEdge = Math.max(4, grid.cell * 3);
         for (const t of tris) subdivide(outline[t[0]], outline[t[1]], outline[t[2]], maxEdge, (p, q, r) => {
-          for (const v of [p, q, r]) pos.push(v[0], v[1], sample(grid, v[0], v[1]) + (a.kind === 'water' ? 0.2 : 0.35));
+          for (const v of [p, q, r]) pos.push(v[0], v[1], lakeLevel !== undefined ? lakeLevel + 0.2 : sample(grid, v[0], v[1]) + (a.kind === 'water' ? 0.2 : 0.35));
         });
         const geo = new THREE.BufferGeometry(); geo.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3)); geo.computeVertexNormals();
         const surf = new THREE.Mesh(geo, mat(colorOf(a.kind), a.kind === 'water' ? 0.8 : a.kind === 'foliage' ? 0.9 : 0.85));
@@ -339,7 +425,7 @@ export class View3D {
       }
       // pave each junction: a disc reaching the corners where the roads' edges meet, which neither road's
       // own surface covers
-      const roadsHere = areas.filter((r) => r.shape === 'path' && r.pts.length >= 2);
+      const roadsHere = areas.filter((r) => isRoad(r) && r.pts.length >= 2);
       for (const j of roadJunctions(roadsHere, ratio)) {
         const half = (id: string) => { const r = roadsHere.find((x) => x.id === id); return r ? roadCorridor(r, ratio).road / 2 : 0; };
         let R: number, c: Vec2 = j.at;
@@ -558,17 +644,18 @@ export class View3D {
     this.groups.terrain.visible = !(this.showTiles && b);
     this.groups.models.visible = !(this.showTiles && b);
     this.groups.areas.visible = !(this.showTiles && b);
+    this.groups.bridges.visible = !(this.showTiles && b);
     this.groups.track.visible = true;
     if (!b || !this.showTiles) return;
     const { w, l } = this.app.boardSize();
     for (const p of b.parts) {
-      if (!['tile', 'lid', 'layer', 'model', 'test'].includes(p.kind)) continue;
-      const mesh = this.meshFromTri(p.mesh, p.kind === 'lid' ? MAT.lid : p.kind === 'model' || (p.kind === 'test' && p.tile === b.testFit?.b) ? MAT.part : MAT.tile);
+      if (!['tile', 'lid', 'layer', 'model', 'test', 'bridge'].includes(p.kind)) continue;
+      const mesh = this.meshFromTri(p.mesh, p.kind === 'bridge' ? MAT.bridge : p.kind === 'lid' ? MAT.lid : p.kind === 'model' || (p.kind === 'test' && p.tile === b.testFit?.b) ? MAT.part : MAT.tile);
       mesh.position.set(-p.offset[0], -p.offset[1], -p.offset[2]);
       if (this.explode) {
         const cx = (p.world.min[0] + p.world.max[0]) / 2 - w / 2, cy = (p.world.min[1] + p.world.max[1]) / 2 - l / 2;
         mesh.position.x += cx * this.explode * 0.15; mesh.position.y += cy * this.explode * 0.15;
-        if (p.kind === 'lid') mesh.position.z += this.explode * 30;
+        if (p.kind === 'lid' || p.kind === 'bridge') mesh.position.z += this.explode * 30;
       }
       mesh.userData = { kind: 'part', part: p };
       g.add(mesh);
@@ -920,4 +1007,14 @@ function scatterTrees(poly: Vec2[], spacing: number, grid: HeightGrid, k: number
     if (!inPoly(px, py)) continue;
     out.push({ x: px, y: py, z: sample(grid, px, py), h: (14 + rnd() * 14) * k });
   }
+}
+
+/** Height of a river profile at distance `at` along its centre line. */
+function interpProfile(p: { s: number[]; z: number[] }, at: number): number {
+  const { s, z } = p;
+  if (at <= s[0]) return z[0];
+  if (at >= s[s.length - 1]) return z[z.length - 1];
+  let lo = 0, hi = s.length - 1;
+  while (hi - lo > 1) { const m = (lo + hi) >> 1; if (s[m] <= at) lo = m; else hi = m; }
+  return z[lo] + ((z[hi] - z[lo]) * (at - s[lo])) / (s[hi] - s[lo] || 1);
 }

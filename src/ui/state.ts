@@ -14,6 +14,9 @@ import type { TriMesh } from '../geometry/mesh';
 import { boardBounds } from '../board/board';
 import type { Tiling } from '../pipeline/tiling';
 import { uid } from '../core';
+import { bridgeCaps } from '../terrain/fit';
+import { worldPieces } from '../track/layout';
+import type { TrackPins } from '../scenery/flatten';
 import { modelAreas } from './modelutil';
 import { time, timeAsync } from '../perf';
 
@@ -24,6 +27,7 @@ export type Selection =
   | { kind: 'piece'; id: string }
   | { kind: 'model'; id: string }
   | { kind: 'tunnel'; id: string }
+  | { kind: 'bridge'; id: string }
   | { kind: 'area'; id: string }
   | { kind: 'part'; name: string }
   | null;
@@ -83,6 +87,13 @@ export class App {
   constructor(p?: Project) { this.project = p ?? defaultProject('N'); }
 
   get cat(): Catalog { return getCatalog(this.project.scale); }
+
+  private capsCache: { v: number; caps: TrackPins } | null = null;
+  /** Where the track bridges water (river levels stay under the decks), for the 2D/3D markers. */
+  get waterCaps(): TrackPins {
+    if (this.capsCache?.v !== this.layoutVersion) this.capsCache = { v: this.layoutVersion, caps: bridgeCaps(this.cat, worldPieces(this.cat, this.project.layout), this.project.fit, this.project.tunnels) };
+    return this.capsCache.caps;
+  }
 
   get board(): Board {
     if (!this.boardCache) this.boardCache = projectBoard(this.project, this.wasm ?? undefined);
@@ -301,7 +312,7 @@ export class App {
     // previews use the editing resolution; builds use full resolution
     const t = previewOnly ? this.terrain : time('full-resolution terrain', () => projectTerrain(p, this.assets, this.board));
     return {
-      scale: p.scale, layout: p.layout, tunnels: p.tunnels, areas: [...p.areas, ...modelAreas(this)], board: this.board.rings, boardHoles: this.board.holes,
+      scale: p.scale, layout: p.layout, tunnels: p.tunnels, bridges: p.bridges, areas: [...p.areas, ...modelAreas(this)], board: this.board.rings, boardHoles: this.board.holes,
       terrain: { ...t, h: new Float32Array(t.h) }, fit: p.fit, printer: p.printer, print: p.print, joints: p.joints,
       fixing: p.fixing, lids: p.lids, models: previewOnly ? [] : p.models.placed, meshes: previewOnly ? {} : this.meshes(), previewOnly, onlyTiles,
     };

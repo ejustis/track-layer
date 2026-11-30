@@ -5,7 +5,7 @@
   --accent: #2463eb; --accent-ink: #ffffff; --accent-soft: #e8eefd; --accent-2: #0e9384;
   --warn: #b45309; --bad: #b91c1c; --good: #15803d;
   --canvas: #eaeef4; --grid: rgba(29,36,51,0.05); --field: #ffffff;
-  --seam: #3653a8; --track: #4b5160; --track-bad: #c0392b; --tunnel: #8b5a2b; --tunnel-ink: #4a2f14;
+  --seam: #3653a8; --track: #4b5160; --track-bad: #c0392b; --tunnel: #8b5a2b; --tunnel-ink: #4a2f14; --bridge: #9aa1ad; --bridge-ink: #3d4350;
   --measure: #0a8288; --model-add: #2a9d8f; --model-sub: #e76f51; --open-end: #e67e22;
   --shadow: 0 1px 2px rgba(29,36,51,0.05); --shadow-lg: 0 4px 14px rgba(29,36,51,0.10);
   --radius: 12px; --font-head: system-ui, -apple-system, "Segoe UI", sans-serif;
@@ -23,7 +23,7 @@
   --accent: #6b9bff; --accent-ink: #0b1020; --accent-soft: #1c2740; --accent-2: #2dd4bf;
   --warn: #f59e0b; --bad: #f87171; --good: #4ade80;
   --canvas: #12161c; --grid: rgba(255,255,255,0.04); --field: #10141a;
-  --seam: #9db6ff; --track: #b9bdc6; --track-bad: #f87171; --tunnel: #d39a62; --tunnel-ink: #f1d3b0;
+  --seam: #9db6ff; --track: #b9bdc6; --track-bad: #f87171; --tunnel: #d39a62; --tunnel-ink: #f1d3b0; --bridge: #6b7280; --bridge-ink: #d5d9e0;
   --measure: #5eead4; --model-add: #3cc5b4; --model-sub: #f28b6e; --open-end: #f5a35c;
   --shadow: 0 1px 2px rgba(0,0,0,0.4); --shadow-lg: 0 6px 18px rgba(0,0,0,0.45);
   color-scheme: dark;
@@ -33,7 +33,7 @@
   --accent: #3d7a3a; --accent-ink: #ffffff; --accent-soft: #e2e8d2; --accent-2: #b8862b;
   --warn: #a15c07; --bad: #a8261b; --good: #3d7a3a;
   --canvas: #ddd2b8; --grid: rgba(80,64,36,0.09); --field: #fffaf0;
-  --seam: #8a6420; --track: #4a4743; --track-bad: #b3261e; --tunnel: #8b5a2b; --tunnel-ink: #4a2f14;
+  --seam: #8a6420; --track: #4a4743; --track-bad: #b3261e; --tunnel: #8b5a2b; --tunnel-ink: #4a2f14; --bridge: #9aa1ad; --bridge-ink: #3d4350;
   --measure: #0f7c80; --model-add: #2a8a7e; --model-sub: #c75a3c; --open-end: #d9731a;
   --shadow: 0 1px 0 rgba(80,64,36,0.08); --shadow-lg: 0 4px 14px rgba(80,64,36,0.16);
   --font-head: Rockwell, "Roboto Slab", "Courier New", serif;
@@ -302,3 +302,13 @@ textarea.notes { width: 100%; min-height: 48px; resize: vertical; font: inherit;
   .warn-btn { padding: 0 8px; }
 }
 .label3d.scenery { border-width: 2px; font-weight: 600; }
+
+/* in-page dialogs (see dialogs.ts) */
+.app-dialog-backdrop { position: fixed; inset: 0; z-index: 2000; background: rgba(20,16,10,0.45); display: flex; align-items: center; justify-content: center; padding: 16px; }
+.app-dialog { width: min(420px, 100%); background: var(--panel); color: var(--ink); border: 1px solid var(--line); border-radius: 14px; box-shadow: 0 18px 48px rgba(0,0,0,0.28); padding: 16px 18px; display: flex; flex-direction: column; gap: 10px; animation: tour-in .16s ease-out; }
+.app-dialog h3 { margin: 0; }
+.app-dialog p { margin: 0; line-height: 1.45; }
+.app-dialog input[type="text"] { width: 100%; box-sizing: border-box; }
+.app-dialog .btns { justify-content: flex-end; }
+button.danger { background: var(--track-bad, #c0392b); border-color: var(--track-bad, #c0392b); color: #fff; font-weight: 600; }
+button.danger:hover { filter: brightness(1.08); }

@@ -2,7 +2,7 @@ import type { Vec2 } from '../core';
 import { Handle, bezierPath, resample, radius3, limitCurvature } from './curves';
 
 /** Scenery area kinds that can be marked out on the map. */
-export type AreaKind = 'building' | 'road' | 'foliage' | 'water' | 'field' | 'other';
+export type AreaKind = 'building' | 'road' | 'river' | 'foliage' | 'water' | 'field' | 'other';
 export type Sidewalks = 'none' | 'left' | 'right' | 'both';
 
 /**
@@ -29,10 +29,30 @@ export interface Area {
   sidewalkWidth?: number;
   /** Roads: steepest grade in percent (default 8). */
   grade?: number;
+  /** Rivers: how far the water surface sits below the banks (mm; default RIVER_DROP scaled). */
+  depth?: number;
+  /** Rivers: turn steep stretches into waterfalls (default on). */
+  falls?: boolean;
+  /** Rivers: a stretch steeper than this (percent) becomes a waterfall (default 25). */
+  fallGrade?: number;
+  /** Rivers: how it meets the lake or river it flows into: easing down to its level (default), or a waterfall at the shore. */
+  mouth?: 'ease' | 'falls';
   /** Level the terrain under the area so models sit flat (roads follow a smoothed grade). */
   flatten: boolean;
-  /** Fixed height for the flattened ground (mm above the board); undefined = automatic. */
+  /** Fixed height for the flattened ground (mm above the board); undefined = automatic. Roads, rivers
+   *  and lakes use `inset` instead (older projects may still have a level on them). */
   level?: number;
+  /**
+   * Roads, rivers and lakes: how far the feature is sunk into the ground (mm), so a printed road
+   * plate, resin water or models can go in. A road's whole surface drops this far, with straight
+   * sides. A river's or lake's bed is dished, deepest (this far below its banks) in the middle and
+   * rising to the water's edge; the water surface stays where it was, as the line to pour resin to.
+   */
+  inset?: number;
+  /** Rivers and lakes: the bed's shape across: a shallow shelf by the banks with a drop-off into the deep middle (default), or an even bowl. */
+  bedShape?: 'shelf' | 'bowl';
+  /** Rivers and lakes: texture the bed like natural erosion (scour streaks along a river's flow, ripples on a lake bed); on unless false. */
+  erosion?: boolean;
   notes?: string;
 }
 
@@ -50,6 +70,7 @@ export interface KindInfo {
 export const AREA_KINDS: Record<AreaKind, KindInfo> = {
   building: { label: 'Building', shape: 'polygon', flatten: true, curve: false, token: '--area-building', color: '#b5654a' },
   road: { label: 'Road', shape: 'path', flatten: true, curve: true, token: '--area-road', color: '#5b5f66' },
+  river: { label: 'River', shape: 'path', flatten: true, curve: true, token: '--area-water', color: '#3b7fc4' },
   foliage: { label: 'Foliage', shape: 'polygon', flatten: false, curve: true, token: '--area-foliage', color: '#3f8a3a' },
   water: { label: 'Water', shape: 'polygon', flatten: true, curve: true, token: '--area-water', color: '#3b7fc4' },
   field: { label: 'Field', shape: 'polygon', flatten: false, curve: false, token: '--area-field', color: '#c9a640' },
@@ -61,19 +82,91 @@ export const ROAD_LANE_WIDTH_N: Record<1 | 2, number> = { 1: 25, 2: 45 };
 export const SIDEWALK_WIDTH_N = 10;
 /** Water surfaces sit this far below the surrounding ground by default. */
 export const WATER_DROP = 2;
+/** N-scale river width and how far its water sits below the banks (other scales are scaled). */
+export const RIVER_WIDTH_N = 30;
+export const RIVER_DROP_N = 3;
 
 export const scaleFactor = (ratio: number) => 160 / ratio;
 export const laneWidth = (lanes: 1 | 2, ratio: number) => Math.round(ROAD_LANE_WIDTH_N[lanes] * scaleFactor(ratio));
 export const sidewalkDefault = (ratio: number) => Math.round(SIDEWALK_WIDTH_N * scaleFactor(ratio));
+export const riverWidthDefault = (ratio: number) => Math.round(RIVER_WIDTH_N * scaleFactor(ratio));
+export const riverDepth = (a: Area, ratio = 160) => a.depth ?? Math.round(RIVER_DROP_N * scaleFactor(ratio) * 10) / 10;
+/** N-scale smallest drop shown as a waterfall (other scales are scaled); smaller ones stay rapids. */
+export const RIVER_FALL_MIN_N = 4;
+export const riverFallMin = (ratio = 160) => Math.round(RIVER_FALL_MIN_N * scaleFactor(ratio) * 10) / 10;
+export const riverFallGrade = (a: Area) => (a.fallGrade ?? 25) / 100;
+
+/** Kinds that are sunk into the ground by an inset (rather than set to a level). */
+export const hasInset = (a: Area) => a.kind === 'road' || a.kind === 'river' || a.kind === 'water';
+/** Water is inset by default this share of its width (a 34 mm river: 12 mm), up to WATER_INSET_MAX_N (scaled). */
+export const WATER_INSET_SHARE = 0.35;
+export const WATER_INSET_MAX_N = 20;
+
+/** Width of a water feature: a river's, or twice the largest circle that fits in a lake (its narrow width). */
+export function waterWidth(a: Area, ratio = 160): number {
+  if (a.shape === 'path') return corridor(a, ratio).road;
+  const poly = areaPath(a);
+  if (poly.length < 3) return 0;
+  let x0 = Infinity, x1 = -Infinity, y0 = Infinity, y1 = -Infinity;
+  for (const [x, y] of poly) { x0 = Math.min(x0, x); x1 = Math.max(x1, x); y0 = Math.min(y0, y); y1 = Math.max(y1, y); }
+  const n = 40;
+  let best = 0;
+  for (let j = 0; j <= n; j++) for (let i = 0; i <= n; i++) {
+    const x = x0 + ((x1 - x0) * i) / n, y = y0 + ((y1 - y0) * j) / n;
+    let inside = false, d = Infinity;
+    for (let p = 0, q = poly.length - 1; p < poly.length; q = p++) {
+      const a0 = poly[p], b0 = poly[q];
+      if ((a0[1] > y) !== (b0[1] > y) && x < ((b0[0] - a0[0]) * (y - a0[1])) / (b0[1] - a0[1]) + a0[0]) inside = !inside;
+      const dx = b0[0] - a0[0], dy = b0[1] - a0[1], L2 = dx * dx + dy * dy;
+      const t = L2 ? Math.max(0, Math.min(1, ((x - a0[0]) * dx + (y - a0[1]) * dy) / L2)) : 0;
+      d = Math.min(d, Math.hypot(x - a0[0] - dx * t, y - a0[1] - dy * t));
+    }
+    if (inside) best = Math.max(best, d);
+  }
+  return 2 * best;
+}
+
+/** The inset a feature gets when none is set: water by its width, roads none. */
+export function defaultInset(a: Area, ratio = 160): number {
+  if (a.kind !== 'river' && a.kind !== 'water') return 0;
+  return Math.round(Math.min(WATER_INSET_MAX_N * scaleFactor(ratio), WATER_INSET_SHARE * waterWidth(a, ratio)) * 10) / 10;
+}
+export const insetOf = (a: Area, ratio = 160) => (hasInset(a) ? Math.max(0, a.inset ?? defaultInset(a, ratio)) : 0);
+/**
+ * Shape of a dished bed across its width: 0 at the water's edge, 1 at the deepest point, for `u`
+ * from 0 (at the edge) to 1 (in the middle). A rounded bottom (1 − (1 − u)²), not a V.
+ */
+export const dishShape = (u: number) => { const c = u <= 0 ? 0 : u >= 1 ? 1 : u; return c * (2 - c); };
+
+/** Shelf by the banks: this share of the way in from the edge, this share of the full depth. */
+export const BED_SHELF_WIDTH = 0.4, BED_SHELF_DEPTH = 0.22;
+/**
+ * Depth of a water feature's bed across it (0 at the edge, 1 at the deepest), for `u` from 0 at the
+ * edge to 1 in the middle. 'shelf': a shallow margin that slopes gently out from the bank, then a
+ * drop-off (steepest at its top) into a rounded deep channel, as real rivers and ponds have. 'bowl':
+ * one even rounded bowl.
+ */
+export function bedProfile(u: number, shape: 'shelf' | 'bowl' = 'shelf'): number {
+  if (shape === 'bowl') return dishShape(u);
+  const shelf = BED_SHELF_DEPTH * dishShape(u / BED_SHELF_WIDTH);
+  return shelf + (1 - BED_SHELF_DEPTH) * dishShape((u - BED_SHELF_WIDTH) / (1 - BED_SHELF_WIDTH));
+}
+
+/** A road (a path area that's a road, not a river). */
+export const isRoad = (a: Area) => a.shape === 'path' && a.kind !== 'river';
+/** A river (a path area of water). */
+export const isRiver = (a: Area) => a.shape === 'path' && a.kind === 'river';
+/** Any water: a river, or a lake / pond outline. */
+export const isWater = (a: Area) => a.kind === 'water' || a.kind === 'river';
 
 /** Carriageway width of a path area. */
 export function roadWidth(a: Area, ratio = 160): number {
-  return a.width ?? laneWidth(a.lanes ?? 2, ratio);
+  return a.width ?? (a.kind === 'river' ? riverWidthDefault(ratio) : laneWidth(a.lanes ?? 2, ratio));
 }
 
 /** Corridor half-widths either side of a road's centre line (left = to the left of the drawing direction). */
 export function corridor(a: Area, ratio = 160): { left: number; right: number; road: number; sidewalk: number } {
-  const road = roadWidth(a, ratio), sw = a.sidewalks && a.sidewalks !== 'none' ? (a.sidewalkWidth ?? sidewalkDefault(ratio)) : 0;
+  const road = roadWidth(a, ratio), sw = a.kind !== 'river' && a.sidewalks && a.sidewalks !== 'none' ? (a.sidewalkWidth ?? sidewalkDefault(ratio)) : 0;
   const s = a.sidewalks ?? 'none';
   return { road, sidewalk: sw, left: road / 2 + (s === 'left' || s === 'both' ? sw : 0), right: road / 2 + (s === 'right' || s === 'both' ? sw : 0) };
 }
@@ -239,6 +332,7 @@ export function newArea(id: string, kind: AreaKind, pts: Vec2[], ratio: number, 
   const a: Area = { id, kind, name: `${k.label} ${count}`, shape: k.shape, pts, flatten: k.flatten };
   if (k.curve) a.curve = true;
   if (kind === 'road') { a.lanes = lanes; a.width = laneWidth(lanes, ratio); a.sidewalks = 'none'; a.sidewalkWidth = sidewalkDefault(ratio); }
+  if (kind === 'river') a.width = riverWidthDefault(ratio);
   return a;
 }
 

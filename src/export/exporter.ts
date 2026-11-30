@@ -1,10 +1,12 @@
+import { riverOf } from '../scenery/flatten';
 import { zip, strToU8 } from 'fflate';
 import { AREA_KINDS, corridor, offsetPolyline, labelPoint, polylineLength, areaSize, roadLine, areaPath } from '../scenery/areas';
 import { jsPDF } from 'jspdf';
 import type { Project } from '../project/types';
 import type { BuildOutput, Part } from '../pipeline/build';
 import { getCatalog, piecesOwned, partsForPiece } from '../catalog/catalog';
-import { inventoryReport } from '../track/layout';
+import { inventoryReport, worldPieces } from '../track/layout';
+import { bridgeCaps } from '../terrain/fit';
 import { writeSTL, write3MF } from '../geometry/io';
 import { bbox, Polygon, Vec2 } from '../core';
 import type { Board } from '../board/board';
@@ -74,7 +76,8 @@ export function drawAssemblyMap(ctx: CanvasRenderingContext2D | OffscreenCanvasR
   // scenery areas: plots, then every road's sidewalk band, then every carriageway on top, so roads
   // that meet merge into one surface
   const ratioM = getCatalog(p.scale).ratio;
-  const roadsM = (p.areas ?? []).filter((a) => a.shape === 'path' && a.pts.length >= 2);
+  const roadsM = (p.areas ?? []).filter((a) => a.shape === 'path' && a.kind !== 'river' && a.pts.length >= 2);
+  const riversM = (p.areas ?? []).filter((a) => a.kind === 'river' && a.pts.length >= 2);
   for (const a of p.areas ?? []) {
     if (a.shape !== 'polygon' || a.pts.length < 3) continue;
     const col = AREA_KINDS[a.kind].color;
@@ -82,6 +85,19 @@ export function drawAssemblyMap(ctx: CanvasRenderingContext2D | OffscreenCanvasR
     ctx.strokeStyle = col; ctx.lineWidth = 1.5; ctx.stroke();
   }
   const strokeLine = (pts: Vec2[]) => { ctx.beginPath(); pts.forEach(([x, y], i) => (i ? ctx.lineTo(X(x), Y(y)) : ctx.moveTo(X(x), Y(y)))); ctx.stroke(); };
+  ctx.lineCap = 'round';
+  for (const a of riversM) { ctx.strokeStyle = AREA_KINDS[a.kind].color; ctx.lineWidth = Math.max(1, corridor(a, ratioM).road * s); strokeLine(roadLine(a, ratioM)); }
+  // waterfalls: a white bar across the river at the lip (worked out on the fitted ground, where the
+  // river's bed already has its steps)
+  const capsM = bridgeCaps(getCatalog(p.scale), worldPieces(getCatalog(p.scale), p.layout), p.fit, p.tunnels);
+  for (const a of riversM) {
+    const half = corridor(a, ratioM).road / 2 + 1;
+    for (const f of riverOf(out.fittedGrid, p.areas ?? [], a, ratioM, capsM).falls) {
+      const nx = -Math.sin(f.heading) * half, ny = Math.cos(f.heading) * half;
+      ctx.strokeStyle = '#ffffff'; ctx.lineWidth = Math.max(2, 3 * s);
+      strokeLine([[f.at[0] + nx, f.at[1] + ny], [f.at[0] - nx, f.at[1] - ny]]);
+    }
+  }
   ctx.lineCap = 'butt'; ctx.lineJoin = 'round';
   for (const a of roadsM) {
     const c = corridor(a, ratioM);
@@ -101,6 +117,16 @@ export function drawAssemblyMap(ctx: CanvasRenderingContext2D | OffscreenCanvasR
   // track
   ctx.strokeStyle = '#333'; ctx.lineWidth = Math.max(1.5, getCatalog(p.scale).constants.roadbedWidth * s * 0.35);
   for (const line of out.fit.centrelines) { ctx.beginPath(); line.forEach(([x, y], i) => (i ? ctx.lineTo(X(x), Y(y)) : ctx.moveTo(X(x), Y(y)))); ctx.stroke(); }
+  // bridges: the deck in grey under the track line, piers as dark bars
+  const lvM = out.fit.levels;
+  for (const br of out.fit.bridges ?? []) {
+    ctx.strokeStyle = '#6b7280'; ctx.lineWidth = Math.max(2, 2 * lvM.deckHalfWidth * s); ctx.lineCap = 'butt';
+    for (const line of br.deck) strokeLine(line);
+    ctx.fillStyle = '#374151';
+    for (const q of br.piers) { const w = Math.max(3, 2 * lvM.deckHalfWidth * s + 4); ctx.save(); ctx.translate(X(q.x), Y(q.y)); ctx.rotate((-q.h * Math.PI) / 180); ctx.fillRect(-2, -w / 2, 4, w); ctx.restore(); }
+  }
+  ctx.strokeStyle = '#333'; ctx.lineWidth = Math.max(1.5, getCatalog(p.scale).constants.roadbedWidth * s * 0.35);
+  for (const line of out.fit.bridgeLines ?? []) strokeLine(line);
   ctx.setLineDash([6, 5]); ctx.strokeStyle = '#a0522d';
   for (const line of out.fit.tunnelLines) { ctx.beginPath(); line.forEach(([x, y], i) => (i ? ctx.lineTo(X(x), Y(y)) : ctx.moveTo(X(x), Y(y)))); ctx.stroke(); }
   ctx.setLineDash([]);
@@ -156,7 +182,7 @@ export function drawAssemblyMap(ctx: CanvasRenderingContext2D | OffscreenCanvasR
   ctx.textAlign = 'left'; ctx.font = `${Math.max(11, Math.round(18 * o.width / 2400))}px sans-serif`;
   const legend = [
     `${p.name} · ${p.scale} · ${out.tiling.tiles.length} tiles · board ${Math.round(bb.maxX - bb.minX)} × ${Math.round(bb.maxY - bb.minY)} mm`,
-    'Dashed brown = tunnel. Dots at seams = joints. Red N / blue S = magnet pole facing out of that tile. Orange crosses = board fixings.',
+    'Dashed brown = tunnel. Grey band = bridge deck (dark bars = piers). White bar across a river = waterfall. Dots at seams = joints. Red N / blue S = magnet pole facing out of that tile. Orange crosses = board fixings.',
   ];
   const kinds = [...new Set((p.areas ?? []).map((a) => a.kind))];
   if (kinds.length) {
@@ -199,7 +225,7 @@ export function assemblyPDF(dataURL: string, w: number, h: number, p: Project, o
     const ratio = getCatalog(p.scale).ratio;
     y += 4; doc.setFontSize(12); line('Scenery plan'); doc.setFontSize(9);
     for (const a of p.areas) {
-      const size = a.shape === 'path' ? `${(polylineLength(roadLine(a, ratio)) / 10).toFixed(0)} cm road, ${(corridor(a, ratio).left + corridor(a, ratio).right).toFixed(0)} mm wide` : `${(areaSize(a, ratio) / 100).toFixed(0)} cm²`;
+      const size = a.shape === 'path' ? `${(polylineLength(roadLine(a, ratio)) / 10).toFixed(0)} cm ${a.kind === 'river' ? 'river' : 'road'}, ${(corridor(a, ratio).left + corridor(a, ratio).right).toFixed(0)} mm wide` : `${(areaSize(a, ratio) / 100).toFixed(0)} cm²`;
       line(`${AREA_KINDS[a.kind].label}: ${a.name} (${size}${a.flatten ? ', levelled' : ''})${a.notes ? ` - ${a.notes.replace(/\s+/g, ' ')}` : ''}`);
     }
   }
@@ -265,7 +291,7 @@ export function drillingTemplatePDF(p: Project, board: Board, out: BuildOutput, 
 export async function exportZip(p: Project, board: Board, out: BuildOutput, assets: Assets, paper: 'a4' | 'letter' = 'a4'): Promise<Uint8Array> {
   const files: Record<string, Uint8Array> = {};
   const safe = (s: string) => s.replace(/[^A-Za-z0-9._-]+/g, '_');
-  const folder = (part: Part) => (part.kind === 'tile' || part.kind === 'layer' ? 'tiles' : part.kind === 'lid' ? 'lids' : part.kind === 'template' ? 'drill-template' : 'parts');
+  const folder = (part: Part) => (part.kind === 'tile' || part.kind === 'layer' ? 'tiles' : part.kind === 'lid' ? 'lids' : part.kind === 'template' ? 'drill-template' : part.kind === 'bridge' ? 'bridges' : 'parts');
   for (const part of out.parts) {
     const name = `${folder(part)}/${safe(part.name)}${part.qty > 1 ? `_x${part.qty}` : ''}`;
     if (p.exportFormat === 'stl') files[`${name}.stl`] = writeSTL(part.mesh, part.name);
