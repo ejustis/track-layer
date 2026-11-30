@@ -28,6 +28,7 @@ import { exportZip, exportTestZip, partsList, drawAssemblyMap } from '../export/
 import { compareProjects } from '../project/snapshots';
 import { migrate } from '../project/store';
 import { openChangelog } from './changelog';
+import { isFirstVisit } from './visits';
 import { APP_VERSION } from '../version';
 import { sceneryTab } from './scenery-panel';
 import { previewTab } from './preview-panel';
@@ -82,7 +83,8 @@ export class Panels {
     this.renderTabs(); this.render();
     this.panelEl.scrollTop = 0;
     if (prevTab !== t || first) this.onTabShown(t);
-    if (first && g.auto) this.startTour(); else if (prevTab !== t) this.tour.close();
+    // the guide opens by itself only on someone's very first visit (the Tour button replays it any time)
+    if (first && g.auto && isFirstVisit()) this.startTour(); else if (prevTab !== t) this.tour.close();
   }
 
   /** Guided-setup progress, kept in the project. Older projects get one with automatic guides off. */

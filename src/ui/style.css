@@ -312,3 +312,5 @@ textarea.notes { width: 100%; min-height: 48px; resize: vertical; font: inherit;
 .app-dialog .btns { justify-content: flex-end; }
 button.danger { background: var(--track-bad, #c0392b); border-color: var(--track-bad, #c0392b); color: #fff; font-weight: 600; }
 button.danger:hover { filter: brightness(1.08); }
+
+.changelog-note { margin: 12px 0 4px; padding: 8px 12px; border-radius: 9px; background: var(--accent-soft); color: var(--ink); }

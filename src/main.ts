@@ -9,7 +9,8 @@ import { loadAutosave } from './project/store';
 import { themePicker } from './ui/theme';
 import { SidebarLayout } from './ui/layout';
 import { icon } from './ui/icons';
-import { openChangelog } from './ui/changelog';
+import { openChangelog, showChangelogAfterUpdate } from './ui/changelog';
+import { noteVisit } from './ui/visits';
 import { APP_VERSION } from './version';
 import { TrainSim } from './sim/sim';
 import { routeText } from './ui/preview-panel';
@@ -256,7 +257,10 @@ window.addEventListener('keydown', (e) => {
   app.setStatus('Loading geometry engine…');
   try { app.wasm = await getManifold(); } catch (e) { app.setStatus(`Geometry engine failed to load: ${(e as Error).message}`); }
   const saved = await loadAutosave();
+  noteVisit(!!saved); // before the first tab is shown: the tour opens by itself only on a first visit
   if (saved) { app.replaceProject(saved.project, saved.assets, saved.snapshots); app.setStatus('Restored your autosaved project'); }
   else { app.changed(['board', 'project']); app.setStatus('Ready'); }
   panels.render();
+  // after an update, show what's new (once); someone with saved work from before is a returning user
+  showChangelogAfterUpdate(!!saved);
 })();
