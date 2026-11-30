@@ -61,7 +61,7 @@ describe('curved areas', () => {
   });
   it('flattens the curved outline of a pond, which passes through its points and bulges between them', () => {
     const g = makeGrid(400, 400, 1, 0, 0, 30);
-    const pond = { ...newArea('w', 'water', [[100, 100], [300, 100], [300, 300], [100, 300]], 160, 1), level: 10 };
+    const pond = { ...newArea('w', 'water', [[100, 100], [300, 100], [300, 300], [100, 300]], 160, 1), level: 10, inset: 0 };
     const out = applyAreas(g, [pond], 10);
     expect(sample(out, 200, 200)).toBeCloseTo(10, 5);
     // just outside the middle of an edge of the control square, but inside the bulge

@@ -2,7 +2,7 @@ import { Pose, Vec2, angleDiff, dist, pointInRings, distToRings, Polygon, uid } 
 import { Catalog, Inventory, piecesOwned, partsForPiece } from '../catalog/catalog';
 import { PathSeg, pieceGeom, applyPose, applyPt, transformSeg, sampleSeg, snapTransform, Transform } from './geometry';
 
-export type SectionMode = 'auto' | 'tunnel' | 'cut';
+export type SectionMode = 'auto' | 'tunnel' | 'cut' | 'bridge';
 
 export interface PlacedPiece {
   id: string;
@@ -10,7 +10,7 @@ export interface PlacedPiece {
   x: number; y: number; rot: number;
   mirror: boolean;         // curves only: flip left/right
   pinned?: boolean;        // kept when the solver fills gaps
-  section?: SectionMode;   // per-section tunnel/cut override
+  section?: SectionMode;   // per-section tunnel / cut / bridge override
 }
 
 export interface Layout { pieces: PlacedPiece[] }

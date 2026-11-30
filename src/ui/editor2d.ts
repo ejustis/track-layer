@@ -6,13 +6,14 @@ import { gridRange, BrushKind, sample, HeightGrid } from '../terrain/heightgrid'
 import { time } from '../perf';
 import type { TurnoutDef } from '../catalog/catalog';
 import { modelFootprint, pruneLibrary } from './modelutil';
-import { insideTunnel, levelsFor } from '../terrain/fit';
-import { AreaKind, AREA_KINDS, newArea, dedupeIndices, corridor, offsetPolyline, labelPoint, areaOutline, roadLine, areaPath } from '../scenery/areas';
+import { insideTunnel, insideBridge, bridgeCorners, levelsFor } from '../terrain/fit';
+import { AreaKind, AREA_KINDS, newArea, dedupeIndices, corridor, offsetPolyline, labelPoint, areaOutline, roadLine, areaPath, isRoad, isRiver, riverWidthDefault } from '../scenery/areas';
 import { Handle, handleAt, bezierPath, bezierSegments, simplifyClosed } from '../scenery/curves';
 import { nearestOnRoads, roadJunctions } from '../scenery/junctions';
 import { areaIssues, AreaIssue } from '../scenery/checks';
+import { riverOf } from '../scenery/flatten';
 
-export type Tool = 'select' | 'place' | 'measure' | 'brush' | 'tunnel' | 'area';
+export type Tool = 'select' | 'place' | 'measure' | 'brush' | 'tunnel' | 'bridge' | 'area';
 
 export class Editor2D {
   canvas = document.createElement('canvas');
@@ -34,7 +35,7 @@ export class Editor2D {
   private issues: { key: string; list: AreaIssue[] } | null = null;
   private cx = 0; private cy = 0; private scale = 0.5;
   private mouse: Vec2 = [0, 0];
-  private drag: null | { mode: 'pan' | 'move' | 'measure' | 'brush' | 'rect' | 'vertex' | 'pen' | 'lasso' | 'handle'; start: Vec2; last: Vec2; ids?: string[]; model?: string; tunnel?: string; area?: string; vi?: number; which?: 0 | 1; at?: Vec2; trail?: Vec2[]; moved?: boolean } = null;
+  private drag: null | { mode: 'pan' | 'move' | 'measure' | 'brush' | 'rect' | 'vertex' | 'pen' | 'lasso' | 'handle'; start: Vec2; last: Vec2; ids?: string[]; model?: string; tunnel?: string; bridge?: string; area?: string; vi?: number; which?: 0 | 1; at?: Vec2; trail?: Vec2[]; moved?: boolean } = null;
   private img: { canvas: HTMLCanvasElement; data: ImageData; grid: HeightGrid; version: number; step: number; min: number; span: number; nx: number; ny: number } | null = null;
   private chk: { version: number; result: ReturnType<typeof checkLayout> } | null = null;
   measure: { a: Vec2; b: Vec2 } | null = null;
@@ -86,7 +87,9 @@ export class Editor2D {
   armArea(kind: AreaKind, lanes: 1 | 2 = this.areaLanes) {
     this.areaKind = kind; this.areaLanes = lanes; this.draft = null; this.draftHandles = []; this.setTool('area');
     const k = AREA_KINDS[kind];
-    this.app.setStatus(k.shape === 'path'
+    this.app.setStatus(kind === 'river'
+      ? 'Click along the river; drag as you click to bend it. It flows downhill from whichever end is higher. Double-click or Enter to finish, Esc cancels.'
+      : k.shape === 'path'
       ? 'Click along the road; drag as you click to bend it. Double-click or Enter to finish, Backspace removes the last point, Esc cancels.'
       : k.curve ? 'Drag to sketch the outline freehand, or click points (drag as you click to bend the curve) and click the first point to close it.'
         : 'Drag a rectangle, or click the corners one by one and double-click (or click the first corner) to finish.');
@@ -147,6 +150,25 @@ export class Editor2D {
     return t?.id ?? null;
   }
 
+  private hitBridge(p: Vec2): string | null {
+    const b = [...(this.app.project.bridges ?? [])].reverse().find((x) => insideBridge(x, p[0], p[1]) <= 1);
+    return b?.id ?? null;
+  }
+
+  /** Drop a bridge centred on the nearest track (along it), or at the click if there's no track close by. */
+  placeBridge(p: Vec2) {
+    let best: Pose | null = null, bd = 120;
+    for (const wp of worldPieces(this.app.cat, this.app.project.layout)) for (const s of wp.paths) for (const q of sampleSeg(s, 3)) {
+      const d = dist(p, [q.x, q.y]); if (d < bd) { bd = d; best = q; }
+    }
+    const cat = this.app.cat, lv = levelsFor(cat, this.app.project.fit), ho = cat.scale === 'HO';
+    const b = { id: uid('brg'), x: best ? best.x : p[0], y: best ? best.y : p[1], rot: best ? best.h : 0, length: ho ? 220 : 120, width: Math.round(2 * lv.deckHalfWidth + (ho ? 40 : 24)) };
+    this.app.edit(['settings'], (pr) => { (pr.bridges ??= []).push(b); });
+    this.app.select({ kind: 'bridge', id: b.id });
+    this.tool = 'select';
+    this.app.setStatus(best ? 'Bridge placed over the track. The ground under it is cut below the deck.' : 'Bridge placed (no track nearby: move it over the track)');
+  }
+
   /** Default tunnel size: wide enough for the bore, lid and some mountain either side. */
   tunnelDefaults() {
     const cat = this.app.cat, lv = levelsFor(cat, this.app.project.fit);
@@ -179,7 +201,7 @@ export class Editor2D {
       const r = 10 / this.scale * (window.devicePixelRatio || 1) / 1.25;
       let best: Vec2 | null = null, bd = r;
       for (const a of this.app.project.areas) {
-        if (a.shape !== 'path' || a.id === excludeArea || a.pts.length < 2) continue;
+        if (!isRoad(a) || a.id === excludeArea || a.pts.length < 2) continue;
         for (const e of [a.pts[0], a.pts[a.pts.length - 1]]) { const d = dist(p, e); if (d < bd) { bd = d; best = e; } }
       }
       if (best) return [best[0], best[1]];
@@ -227,6 +249,7 @@ export class Editor2D {
       return;
     }
     if (this.tool === 'tunnel') { this.placeTunnel(p); return; }
+    if (this.tool === 'bridge') { this.placeBridge(p); return; }
     if (this.tool === 'area') { this.areaDown(s, p); return; }
     if (this.tool === 'measure') { const a = this.snapPoint(p); this.measure = { a, b: a }; this.drag = { mode: 'measure', start: s, last: s }; return; }
     if (this.tool === 'brush') { this.drag = { mode: 'brush', start: s, last: s }; this.app.beginStroke(); this.paint(p); return; }
@@ -243,6 +266,10 @@ export class Editor2D {
     } else if (mid) {
       this.app.select({ kind: 'model', id: mid });
       this.drag = { mode: 'move', start: s, last: s, model: mid };
+    } else if (this.hitBridge(p)) {
+      const bid = this.hitBridge(p)!;
+      this.app.select({ kind: 'bridge', id: bid });
+      this.drag = { mode: 'move', start: s, last: s, bridge: bid };
     } else if (this.hitTunnel(p)) {
       const tid = this.hitTunnel(p)!;
       this.app.select({ kind: 'tunnel', id: tid });
@@ -266,7 +293,8 @@ export class Editor2D {
     else if (d?.mode === 'move') {
       const dx = (s[0] - d.last[0]) / this.scale, dy = -(s[1] - d.last[1]) / this.scale;
       if (Math.hypot(s[0] - d.start[0], s[1] - d.start[1]) > 4 || d.moved) {
-        this.app.edit(d.ids ? ['layout'] : d.tunnel ? ['settings'] : d.area ? ['areas'] : ['models'], (pr) => {
+        this.app.edit(d.ids ? ['layout'] : d.tunnel || d.bridge ? ['settings'] : d.area ? ['areas'] : ['models'], (pr) => {
+          if (d.bridge) { const b = pr.bridges.find((x) => x.id === d.bridge); if (b) { b.x += dx; b.y += dy; } }
           if (d.area) { const a = pr.areas.find((x) => x.id === d.area); if (a) a.pts = a.pts.map(([x, y]) => [x + dx, y + dy] as Vec2); }
           if (d.tunnel) { const t = pr.tunnels.find((x) => x.id === d.tunnel); if (t) { t.x += dx; t.y += dy; } }
           if (d.ids) for (const pc of pr.layout.pieces) { if (d.ids.includes(pc.id)) { pc.x += dx; pc.y += dy; } }
@@ -308,8 +336,8 @@ export class Editor2D {
     }
     else if (d?.mode === 'vertex' && d.area !== undefined && d.vi !== undefined) {
       if (Math.hypot(s[0] - d.start[0], s[1] - d.start[1]) > 2 || d.moved) {
-        const isRoad = this.app.project.areas.find((x) => x.id === d.area)?.shape === 'path';
-        const q = this.snapPoint(p, d.area, isRoad && (d.vi === 0 || d.vi === (this.app.project.areas.find((x) => x.id === d.area)?.pts.length ?? 0) - 1));
+        const road = this.app.project.areas.find((x) => x.id === d.area);
+        const q = this.snapPoint(p, d.area, !!road && isRoad(road) && (d.vi === 0 || d.vi === (this.app.project.areas.find((x) => x.id === d.area)?.pts.length ?? 0) - 1));
         this.app.edit(['areas'], (pr) => { const a = pr.areas.find((x) => x.id === d.area); if (a) a.pts[d.vi!] = q; }, !d.moved);
         d.moved = true;
       }
@@ -375,7 +403,7 @@ export class Editor2D {
    * point's Bézier handles (like a pen tool). Roads always add points.
    */
   private areaDown(s: Vec2, p: Vec2) {
-    const q = this.snapPoint(p, undefined, AREA_KINDS[this.areaKind].shape === 'path');
+    const q = this.snapPoint(p, undefined, this.areaKind === 'road');
     const k = AREA_KINDS[this.areaKind];
     if (k.shape === 'polygon' && !this.draft) {
       this.drag = k.curve ? { mode: 'lasso', start: s, last: s, at: q, trail: [p] } : { mode: 'rect', start: s, last: s, at: q };
@@ -398,7 +426,7 @@ export class Editor2D {
     const pts = keep.map((i) => raw[i]);
     const hs = handles ? keep.map((i) => handles[i] ?? null) : [];
     this.draft = null; this.draftHandles = [];
-    if (pts.length < (shape === 'path' ? 2 : 3)) { this.app.setStatus(shape === 'path' ? 'A road needs at least two points' : 'A shape needs at least three corners'); this.draw(); return; }
+    if (pts.length < (shape === 'path' ? 2 : 3)) { this.app.setStatus(shape === 'path' ? `A ${kind === 'river' ? 'river' : 'road'} needs at least two points` : 'A shape needs at least three corners'); this.draw(); return; }
     const app = this.app;
     const a = newArea(uid('area'), kind, pts, app.cat.ratio, app.project.areas.filter((x) => x.kind === kind).length + 1, this.areaLanes);
     if (hs.some(Boolean)) a.handles = hs;
@@ -519,6 +547,7 @@ export class Editor2D {
     const s = this.app.selection;
     if (s?.kind === 'piece') this.app.edit(['layout'], (p) => { p.layout.pieces = p.layout.pieces.filter((x) => x.id !== s.id); });
     if (s?.kind === 'tunnel') this.app.edit(['settings'], (p) => { p.tunnels = p.tunnels.filter((x) => x.id !== s.id); });
+    if (s?.kind === 'bridge') this.app.edit(['settings'], (p) => { p.bridges = p.bridges.filter((x) => x.id !== s.id); });
     if (s?.kind === 'model') this.app.edit(['models'], (p) => { p.models.placed = p.models.placed.filter((x) => x.id !== s.id); pruneLibrary(p); });
     if (s?.kind === 'area') this.app.edit(['areas'], (p) => { p.areas = p.areas.filter((x) => x.id !== s.id); });
     this.app.select(null);
@@ -534,6 +563,7 @@ export class Editor2D {
       this.draw(); return;
     }
     const sel = app.selection;
+    if (sel?.kind === 'bridge') { app.edit(['settings'], (p) => { const b = p.bridges.find((x) => x.id === sel.id); if (b) b.rot = normAngle(b.rot + 15 * dir); }); return; }
     if (sel?.kind === 'tunnel') { app.edit(['settings'], (p) => { const t = p.tunnels.find((x) => x.id === sel.id); if (t) t.rot = normAngle(t.rot + 15 * dir); }); return; }
     const s = sel; if (s?.kind !== 'piece') return;
     const wps = worldPieces(cat, app.project.layout);
@@ -721,7 +751,8 @@ export class Editor2D {
     const badAreas = new Set(issues.filter((x) => x.level === 'bad').map((x) => x.area));
     const line = (pts: Vec2[]) => { ctx.beginPath(); pts.forEach((p, i) => { const q = this.toScreen(p); if (i) ctx.lineTo(q[0], q[1]); else ctx.moveTo(q[0], q[1]); }); };
     const sidewalkC = v('--area-sidewalk', '#c8c2b6'), marking = 'rgba(255,255,255,0.85)';
-    const roadsDrawn = app.project.areas.filter((a) => a.shape === 'path' && a.pts.length >= 2);
+    const roadsDrawn = app.project.areas.filter((a) => isRoad(a) && a.pts.length >= 2);
+    const riversDrawn = app.project.areas.filter((a) => isRiver(a) && a.pts.length >= 2);
     const junctions = roadJunctions(roadsDrawn, cat.ratio);
     // straight-sided and curved plots
     for (const ar of app.project.areas) {
@@ -732,6 +763,43 @@ export class Editor2D {
       ctx.fillStyle = alpha(col, ar.kind === 'building' ? 0.6 : ar.kind === 'water' ? 0.55 : 0.4); ctx.fill();
       if (ar.kind === 'foliage' || ar.kind === 'field') { ctx.setLineDash([4 * dpr, 3 * dpr]); }
       ctx.strokeStyle = sel ? accent : badAreas.has(ar.id) ? trackBad : col; ctx.lineWidth = (sel ? 2.5 : 1.5) * dpr; ctx.stroke(); ctx.setLineDash([]);
+    }
+    // rivers: a water ribbon with darker banks and a few arrows showing which way it flows
+    for (const ar of riversDrawn) {
+      const sel = app.selection?.kind === 'area' && app.selection.id === ar.id, col = areaC(ar.kind);
+      const rl = roadLine(ar, cat.ratio), w = corridor(ar, cat.ratio).road;
+      ctx.lineJoin = 'round'; ctx.lineCap = 'butt';
+      line(rl); ctx.strokeStyle = alpha(col, 0.9); ctx.lineWidth = Math.max(3, w * this.scale); ctx.stroke();
+      line(rl); ctx.strokeStyle = alpha('#ffffff', 0.25); ctx.lineWidth = Math.max(1, w * 0.35 * this.scale); ctx.stroke();
+      ctx.lineCap = 'butt';
+      // flow arrows every ~150 mm, pointing downstream
+      const rp = riverOf(app.terrain, app.project.areas, ar, cat.ratio, app.waterCaps), flow = rp.downstream;
+      const total = rl.slice(1).reduce((t, q, i) => t + dist(q, rl[i]), 0);
+      ctx.fillStyle = alpha('#ffffff', 0.8);
+      for (let at = 75; at < total - 20; at += 150) {
+        let acc = 0, k = 1;
+        while (k < rl.length - 1 && acc + dist(rl[k], rl[k - 1]) < at) { acc += dist(rl[k], rl[k - 1]); k++; }
+        const a0 = rl[k - 1], b0 = rl[k], t = (at - acc) / (dist(a0, b0) || 1);
+        const c = this.toScreen([a0[0] + (b0[0] - a0[0]) * t, a0[1] + (b0[1] - a0[1]) * t]);
+        const ang = Math.atan2(-(b0[1] - a0[1]) * flow, (b0[0] - a0[0]) * flow), r = Math.max(4 * dpr, Math.min(w * 0.3 * this.scale, 10 * dpr));
+        ctx.beginPath(); ctx.moveTo(c[0] + Math.cos(ang) * r, c[1] + Math.sin(ang) * r);
+        ctx.lineTo(c[0] + Math.cos(ang + 2.5) * r, c[1] + Math.sin(ang + 2.5) * r); ctx.lineTo(c[0] + Math.cos(ang - 2.5) * r, c[1] + Math.sin(ang - 2.5) * r); ctx.closePath(); ctx.fill();
+      }
+      // waterfalls: a white lip across the river with a short dark shadow below it
+      for (const f of rp.falls) {
+        const nx = -Math.sin(f.heading) * (w / 2 + 2), ny = Math.cos(f.heading) * (w / 2 + 2);
+        const dx = Math.cos(f.heading) * flow, dy = Math.sin(f.heading) * flow;
+        ctx.lineCap = 'butt';
+        line([[f.at[0] + nx + dx * 3, f.at[1] + ny + dy * 3], [f.at[0] - nx + dx * 3, f.at[1] - ny + dy * 3]]);
+        ctx.strokeStyle = alpha('#0b2540', 0.5); ctx.lineWidth = Math.max(2 * dpr, 4 * this.scale); ctx.stroke();
+        line([[f.at[0] + nx, f.at[1] + ny], [f.at[0] - nx, f.at[1] - ny]]);
+        ctx.strokeStyle = '#ffffff'; ctx.lineWidth = Math.max(2 * dpr, 3 * this.scale); ctx.stroke();
+        const lp = this.toScreen([f.at[0] + nx * 1.6, f.at[1] + ny * 1.6]);
+        ctx.font = `600 ${10 * dpr}px sans-serif`; ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+        ctx.strokeStyle = v('--panel', '#fff'); ctx.lineWidth = 3 * dpr; const lbl = `Falls ${(f.top - f.bottom).toFixed(0)} mm`;
+        ctx.strokeText(lbl, lp[0], lp[1]); ctx.fillStyle = ink; ctx.fillText(lbl, lp[0], lp[1]); ctx.textBaseline = 'alphabetic';
+      }
+      if (sel || badAreas.has(ar.id)) { path(areaOutline(ar, cat.ratio)); ctx.strokeStyle = sel ? accent : trackBad; ctx.lineWidth = 2 * dpr; ctx.stroke(); }
     }
     // roads in layers, so where they meet the surfaces merge: every sidewalk, then every carriageway
     // (covering sidewalks that run across another road), then markings, which stop at junctions
@@ -795,6 +863,7 @@ export class Editor2D {
     const bad = new Set([...chk.overlaps.flatMap((o) => [o.a, o.b]), ...chk.outside.map((o) => o.piece)]);
     const tunnelPieces = new Set<number>();
     if (app.preview) for (const s of app.preview.fit.samples) if (s.kind === 'tunnel') tunnelPieces.add(s.piece);
+    const bridgeC = v('--bridge', '#7d8597'), bridgeInk = v('--bridge-ink', '#3d4350');
     const drawPiece = (wp: WorldPiece, color: string, alpha = 1) => {
       ctx.globalAlpha = alpha;
       ctx.lineCap = 'butt';
@@ -811,13 +880,22 @@ export class Editor2D {
       const color = sel ? accent : bad.has(i) ? trackBad : tunnelPieces.has(i) ? tunnelC : trackC;
       drawPiece(wp, color);
       for (const w of wp.wirePoints) { const s = this.toScreen(w.p); ctx.fillStyle = w.kind === 'feeder' ? '#e9c46a' : '#f4a261'; ctx.beginPath(); ctx.arc(s[0], s[1], 4 * dpr, 0, Math.PI * 2); ctx.fill(); }
-      if (wp.placed.section && wp.placed.section !== 'auto') { const e = wp.ends[0]; const s = this.toScreen([e.x, e.y]); ctx.fillStyle = ink; ctx.font = `${10 * dpr}px sans-serif`; ctx.fillText(wp.placed.section === 'tunnel' ? 'T' : 'C', s[0] + 8, s[1] - 8); }
+      if (wp.placed.section && wp.placed.section !== 'auto') { const e = wp.ends[0]; const s = this.toScreen([e.x, e.y]); ctx.fillStyle = ink; ctx.font = `${10 * dpr}px sans-serif`; ctx.fillText(wp.placed.section === 'tunnel' ? 'T' : wp.placed.section === 'bridge' ? 'B' : 'C', s[0] + 8, s[1] - 8); }
     });
     // tunnel overlay from preview
     if (app.preview) {
       ctx.strokeStyle = tunnelC; ctx.lineWidth = Math.max(2, (cat.constants.clearance.width + 4) * this.scale); ctx.globalAlpha = 0.35;
       for (const line of app.preview.fit.tunnelLines) { ctx.beginPath(); line.forEach((p, i) => { const s = this.toScreen(p); if (i) ctx.lineTo(s[0], s[1]); else ctx.moveTo(s[0], s[1]); }); ctx.stroke(); }
       ctx.globalAlpha = 1;
+      // bridge decks: the deck outline (with its bearings), parapets drawn as edges, and the piers
+      const lvB = levelsFor(cat, app.project.fit);
+      for (const br of app.preview.fit.bridges ?? []) {
+        for (const dl of br.deck) {
+          ctx.lineCap = 'butt'; ctx.lineJoin = 'round';
+          line(dl); ctx.strokeStyle = bridgeInk; ctx.lineWidth = Math.max(3, 2 * lvB.deckHalfWidth * this.scale); ctx.stroke();
+          line(dl); ctx.strokeStyle = bridgeC; ctx.lineWidth = Math.max(2, (2 * lvB.deckHalfWidth - 3) * this.scale); ctx.stroke();
+        }
+      }
       for (const run of app.preview.fit.runs) for (const pt of run.portals) { const s = this.toScreen([pt.x, pt.y]); ctx.fillStyle = tunnelC; ctx.fillRect(s[0] - 5, s[1] - 5, 10, 10); }
       const tight = this.tightPoints();
       if (tight.length) {
@@ -847,6 +925,59 @@ export class Editor2D {
       ctx.strokeStyle = sel ? accent : kc; ctx.lineWidth = (sel ? 2.5 : 1.5) * dpr;
       if (m.separate) ctx.setLineDash([4 * dpr, 3 * dpr]);
       ctx.stroke(); ctx.setLineDash([]);
+    }
+    // track on bridges goes over the deck
+    if (app.preview?.fit.bridges?.length) {
+      const onBridge = new Set<number>();
+      for (const sm of app.preview.fit.samples) if (sm.kind === 'bridge') onBridge.add(sm.piece);
+      wps.forEach((wp, i) => { if (onBridge.has(i)) drawPiece(wp, app.selection?.kind === 'piece' && app.selection.id === wp.placed.id ? accent : bad.has(i) ? trackBad : trackC); });
+      // parapets either side and the deck ends, so the deck reads as a bridge at any zoom
+      const hwB = levelsFor(cat, app.project.fit).deckHalfWidth, edge = Math.max(2 * dpr, 3 * this.scale);
+      ctx.strokeStyle = bridgeInk; ctx.lineCap = 'butt'; ctx.lineWidth = edge;
+      for (const br of app.preview.fit.bridges) for (const dl of br.deck) {
+        const off = hwB + edge / this.scale / 2;
+        line(offsetPolyline(dl, off)); ctx.stroke();
+        line(offsetPolyline(dl, -off)); ctx.stroke();
+        for (const [e, f] of [[dl[0], dl[1]], [dl[dl.length - 1], dl[dl.length - 2]]] as [Vec2, Vec2][]) {
+          const L = dist(e, f) || 1, nx = -(f[1] - e[1]) / L * off, ny = (f[0] - e[0]) / L * off;
+          line([[e[0] + nx, e[1] + ny], [e[0] - nx, e[1] - ny]]); ctx.stroke();
+        }
+      }
+      // piers: a bar across the deck, poking out past the parapets
+      ctx.lineWidth = Math.max(3 * dpr, (cat.scale === 'HO' ? 24 : 16) * this.scale);
+      for (const br of app.preview.fit.bridges) for (const q of br.piers) {
+        const r = hwB + 5, nx = -Math.sin((q.h * Math.PI) / 180) * r, ny = Math.cos((q.h * Math.PI) / 180) * r;
+        line([[q.x + nx, q.y + ny], [q.x - nx, q.y - ny]]); ctx.globalAlpha = 0.7; ctx.stroke(); ctx.globalAlpha = 1;
+      }
+    }
+    // road bridges: the parapets along both sides of the road over the span, and the deck's ends
+    for (const rb of app.preview?.fit.roadBridges ?? []) {
+      const edge = Math.max(2 * dpr, 2.5 * this.scale);
+      ctx.strokeStyle = bridgeInk; ctx.lineWidth = edge; ctx.lineCap = 'butt';
+      line(offsetPolyline(rb.line, rb.left + edge / this.scale / 2)); ctx.stroke();
+      line(offsetPolyline(rb.line, -rb.right - edge / this.scale / 2)); ctx.stroke();
+      for (const [e, f] of [[rb.line[0], rb.line[1]], [rb.line[rb.line.length - 1], rb.line[rb.line.length - 2]]] as [Vec2, Vec2][]) {
+        const L = dist(e, f) || 1, nx = -(f[1] - e[1]) / L, ny = (f[0] - e[0]) / L;
+        line([[e[0] + nx * rb.left, e[1] + ny * rb.left], [e[0] - nx * rb.right, e[1] - ny * rb.right]]); ctx.stroke();
+      }
+      // piers: a bar across the road, poking out past the parapets
+      ctx.globalAlpha = 0.7; ctx.lineWidth = Math.max(3 * dpr, rb.pierThickness * this.scale);
+      for (const q of rb.piers) {
+        const nx = -Math.sin((q.h * Math.PI) / 180), ny = Math.cos((q.h * Math.PI) / 180);
+        line([[q.x + nx * (rb.left + 4), q.y + ny * (rb.left + 4)], [q.x - nx * (rb.right + 4), q.y - ny * (rb.right + 4)]]); ctx.stroke();
+      }
+      ctx.globalAlpha = 1;
+    }
+    // bridge objects
+    for (const b of app.project.bridges ?? []) {
+      const sel = app.selection?.kind === 'bridge' && app.selection.id === b.id;
+      path(bridgeCorners(b));
+      ctx.fillStyle = alpha(bridgeC, 0.18); ctx.fill();
+      ctx.setLineDash([6 * dpr, 4 * dpr]); ctx.lineWidth = (sel ? 2.5 : 1.5) * dpr; ctx.strokeStyle = sel ? accent : bridgeInk; ctx.stroke();
+      ctx.setLineDash([]);
+      const c = this.toScreen([b.x, b.y]);
+      ctx.fillStyle = bridgeInk; ctx.font = `bold ${11 * dpr}px sans-serif`; ctx.textAlign = 'center';
+      ctx.fillText('Bridge', c[0], c[1] - (b.width / 2) * this.scale - 4 * dpr);
     }
     // tunnel objects
     for (const t of app.project.tunnels) {
@@ -887,7 +1018,7 @@ export class Editor2D {
     if (this.tool === 'area') {
       const col = areaC(this.areaKind);
       // where a road point would land when it snaps to another road
-      if (AREA_KINDS[this.areaKind].shape === 'path' && this.drag?.mode !== 'pen') {
+      if (this.areaKind === 'road' && this.drag?.mode !== 'pen') {
         const sp = this.snapPoint(this.mouse, undefined, true);
         if (dist(sp, this.mouse) > 1e-6) { const sc = this.toScreen(sp); ctx.strokeStyle = accent; ctx.lineWidth = 2 * dpr; ctx.beginPath(); ctx.arc(sc[0], sc[1], 7 * dpr, 0, Math.PI * 2); ctx.stroke(); }
       }
@@ -903,11 +1034,11 @@ export class Editor2D {
       } else if (this.draft?.length) {
         const k = AREA_KINDS[this.areaKind], penning = d?.mode === 'pen';
         // while pulling a handle the curve ends at the point being placed; otherwise it follows the mouse
-        const pts = penning ? this.draft : [...this.draft, this.snapPoint(this.mouse, undefined, k.shape === 'path')];
+        const pts = penning ? this.draft : [...this.draft, this.snapPoint(this.mouse, undefined, this.areaKind === 'road')];
         const hs = penning ? this.draftHandles : [...this.draftHandles, null];
         const shown = k.curve && pts.length >= 2 ? bezierPath(pts, hs, k.shape === 'polygon' && pts.length >= 3) : pts;
         if (k.shape === 'path') {
-          ctx.setLineDash([]); ctx.globalAlpha = 0.6; line(shown); ctx.lineWidth = Math.max(2, laneW(this.areaLanes) * this.scale); ctx.stroke(); ctx.globalAlpha = 1;
+          ctx.setLineDash([]); ctx.globalAlpha = 0.6; line(shown); ctx.lineWidth = Math.max(2, (this.areaKind === 'river' ? riverWidthDefault(cat.ratio) : laneW(this.areaLanes)) * this.scale); ctx.stroke(); ctx.globalAlpha = 1;
         } else { path(shown); ctx.fill(); ctx.stroke(); }
         ctx.setLineDash([]);
         this.draft.forEach((q, i) => {

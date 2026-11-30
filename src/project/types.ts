@@ -2,7 +2,7 @@ import type { Scale, Inventory } from '../catalog/catalog';
 import type { Layout } from '../track/layout';
 import type { NoiseParams } from '../terrain/noise';
 import type { FitMode } from '../terrain/heightgrid';
-import type { FitParams, TunnelObject } from '../terrain/fit';
+import type { FitParams, TunnelObject, BridgeObject } from '../terrain/fit';
 import type { Printer } from '../pipeline/tiling';
 import type { ParametricBoardSpec, Board } from '../board/board';
 import type { Vec3 } from '../core';
@@ -103,6 +103,8 @@ export interface Project {
   terrain: TerrainSettings;
   layout: Layout;
   tunnels: TunnelObject[];
+  /** Placed bridges (track over water becomes a bridge on its own). */
+  bridges: BridgeObject[];
   /** Planned scenery areas: buildings, roads, foliage, water… */
   areas: Area[];
   fit: FitParams;

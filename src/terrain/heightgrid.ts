@@ -155,3 +155,44 @@ export function erode(g: HeightGrid, r: number): HeightGrid {
   }
   return out;
 }
+
+/**
+ * One pass along every row (`horiz`) or column of a W × H array: a running mean or a sliding maximum
+ * over a window of ±rad cells, clipped at the edges.
+ */
+export function linePass(src: Float32Array, dst: Float32Array, W: number, H: number, horiz: boolean, rad: number, op: 'max' | 'mean') {
+  const len = horiz ? W : H, lines = horiz ? H : W;
+  const at = (line: number, k: number) => (horiz ? line * W + k : k * W + line);
+  const buf = new Float32Array(len), q = new Int32Array(len);
+  for (let l = 0; l < lines; l++) {
+    for (let k = 0; k < len; k++) buf[k] = src[at(l, k)];
+    if (op === 'mean') {
+      let sum = 0;
+      for (let k = 0; k < Math.min(len, rad); k++) sum += buf[k];
+      for (let k = 0; k < len; k++) {
+        if (k + rad < len) sum += buf[k + rad];
+        if (k - rad - 1 >= 0) sum -= buf[k - rad - 1];
+        const n = Math.min(len - 1, k + rad) - Math.max(0, k - rad) + 1;
+        dst[at(l, k)] = sum / n;
+      }
+    } else {
+      // sliding-window maximum with a monotonic queue
+      let h = 0, t = 0, next = 0;
+      for (let k = 0; k < len; k++) {
+        for (; next <= Math.min(len - 1, k + rad); next++) { while (t > h && buf[q[t - 1]] <= buf[next]) t--; q[t++] = next; }
+        while (q[h] < k - rad) h++;
+        dst[at(l, k)] = buf[q[h]];
+      }
+    }
+  }
+}
+
+/** Ground detail finer than about `radius` mm: the heights less a blurred copy (two box blurs). */
+export const DETAIL_RADIUS = 10;
+export function groundDetail(g: HeightGrid, radius = DETAIL_RADIUS): Float32Array {
+  const r = Math.max(1, Math.round(radius / g.cell));
+  const a = new Float32Array(g.h), b = new Float32Array(g.h.length);
+  for (let k = 0; k < 2; k++) { linePass(a, b, g.nx, g.ny, true, r, 'mean'); linePass(b, a, g.nx, g.ny, false, r, 'mean'); }
+  for (let k = 0; k < a.length; k++) a[k] = g.h[k] - a[k];
+  return a;
+}

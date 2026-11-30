@@ -9,7 +9,8 @@ import { loadAutosave } from './project/store';
 import { themePicker } from './ui/theme';
 import { SidebarLayout } from './ui/layout';
 import { icon } from './ui/icons';
-import { openChangelog } from './ui/changelog';
+import { openChangelog, showChangelogAfterUpdate } from './ui/changelog';
+import { noteVisit } from './ui/visits';
 import { APP_VERSION } from './version';
 import { TrainSim } from './sim/sim';
 import { routeText } from './ui/preview-panel';
@@ -98,6 +99,7 @@ const renderTb2 = () => tb2.replaceChildren(
     btn('Select', () => { editor.setTool('select'); renderTb2(); }, editor.tool === 'select' ? 'active' : ''),
     btn('Measure', () => { editor.setTool('measure'); renderTb2(); }, editor.tool === 'measure' ? 'active' : ''),
     btn('Add tunnel', () => { editor.setTool('tunnel'); renderTb2(); }, editor.tool === 'tunnel' ? 'active' : '', 'Click on the track to drop a tunnel'),
+    btn('Add bridge', () => { editor.setTool('bridge'); renderTb2(); }, editor.tool === 'bridge' ? 'active' : '', 'Click on the track to drop a bridge (track over rivers and lakes becomes a bridge by itself)'),
     btn('Draw area', () => { editor.armArea(editor.areaKind); renderTb2(); }, editor.tool === 'area' ? 'active' : '', 'Mark out buildings, roads, foliage and more (pick the kind on the Scenery tab)'),
   ),
   seg(
@@ -255,7 +257,10 @@ window.addEventListener('keydown', (e) => {
   app.setStatus('Loading geometry engine…');
   try { app.wasm = await getManifold(); } catch (e) { app.setStatus(`Geometry engine failed to load: ${(e as Error).message}`); }
   const saved = await loadAutosave();
+  noteVisit(!!saved); // before the first tab is shown: the tour opens by itself only on a first visit
   if (saved) { app.replaceProject(saved.project, saved.assets, saved.snapshots); app.setStatus('Restored your autosaved project'); }
   else { app.changed(['board', 'project']); app.setStatus('Ready'); }
   panels.render();
+  // after an update, show what's new (once); someone with saved work from before is a returning user
+  showChangelogAfterUpdate(!!saved);
 })();
