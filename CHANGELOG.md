@@ -2,6 +2,18 @@
 
 All notable changes to Track Landscape Generator. Versions follow [Semantic Versioning](https://semver.org/); the format is based on [Keep a Changelog](https://keepachangelog.com/).
 
+## [1.3.0] - 2026-11-30
+
+### Added
+- **Track on a gentle grade** (Fit tab → Steepest track grade, 0–3 %, 1 % for new projects): the track now rises and falls with the ground instead of sitting at one height, so cuts and embankments are shallower. "Ground level at the track" is now the lowest the track goes. Each piece of rigid track is a straight ramp in its seat, and the grade changes by at most 1 % at a rail joint (what the joiners take); turnouts and crossings sit level. Ground high enough for a tunnel keeps its tunnel, and water and bridges don't pull the track down. The seat, tunnel bore, lids, bridge decks and pockets, clearance check, 3D track and the train all follow the grade. The 2D plan and the assembly map show the track's height (+mm) at each joint, with the grade.
+- **Bridge styles**: Girder (plate girders hanging under the deck edges), Truss (Warren truss sides over the track, with struts across the top clear of the train), Trestle (timber bents with raked posts and bracing) and Viaduct (a masonry wall with round arches, flattening to segmental arches where it's low). Pick the default on the Fit tab; a placed bridge can choose its own, and also styles any bridge over water it covers. Roads choose theirs on the Scenery tab (or follow the default). Decks print in their style; piers, bents and arch walls print with the tiles. The 2D plan, 3D view and assembly map show each bridge's style.
+- The demos show the new styles and the grade: a trestle and a girder bridge in River valley, a stone viaduct in Mountain viaduct and truss bridges in Riverside town.
+
+### Changed
+- Girder bridges hold the water and ground under them lower by the girders' depth (N 5 mm, HO 8 mm), so the clearance is measured below the girders.
+- Projects saved before 1.3.0 open with a 0 % grade (their track stays flat, as it was) and girder bridges. Project files are now schema version 3.
+- Long trestle and viaduct decks split over the bent or arch pier nearest where a plain pier would go.
+
 ## [1.2.0] - 2026-11-29
 
 ### Added

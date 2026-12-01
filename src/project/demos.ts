@@ -52,6 +52,10 @@ function riverValley(): Project {
   p.fit.formationHeight = 22;
   p.inventory = { '20-000': 1, '20-100': 2, '20-020': 1 };
   p.layout = oval('N', { x: 352, y: 101, h: 0 }, 'S248', 2, 'R249-45', 4);
+  // the south crossing on a timber trestle; the north one and Mill lane's bridge are plate girders
+  p.fit.bridgeStyle = 'girder';
+  p.fit.bridgeClearance = 8; // room under the decks to see the trestle bents
+  p.bridges = [{ id: 'demo-trestle', x: 640, y: 101, rot: 0, length: 130, width: 50, style: 'trestle' }];
   const r = 160;
   p.areas = [
     area('river', 'Mill river', [[700, 692], [640, 560], [560, 400], [600, 250], [660, 130], [610, 8]], r, { width: 34 }),
@@ -75,7 +79,8 @@ function mountainViaduct(): Project {
   p.inventory = { '20-000': 1, '20-100': 2 };
   p.layout = oval('N', { x: 376, y: 76, h: 0 }, 'S248', 1, 'R249-45', 4);
   p.tunnels = [{ id: 'demo-tunnel', x: 873, y: 325, rot: 90, length: 260, width: 100 }];
-  p.bridges = [{ id: 'demo-viaduct', x: 500, y: 574, rot: 180, length: 230, width: 56 }];
+  p.bridges = [{ id: 'demo-viaduct', x: 500, y: 574, rot: 180, length: 230, width: 56, style: 'viaduct' }];
+  p.fit.bridgeClearance = 20; // a deep gorge under the viaduct's arches
   const r = 160;
   p.areas = [
     area('river', 'Gorge stream', [[540, 630], [500, 580], [470, 470], [480, 400]], r, { width: 22 }),
@@ -94,6 +99,7 @@ function riversideTown(): Project {
   p.board.spec = { width: 1800, length: 1300, corners: [] };
   p.terrain = { source: 'generated', flatHeight: 18, noise: { seed: 42, maxHeight: 60, baseHeight: 22, scale: 600, octaves: 5, roughness: 0.5, ridge: 0.15, mountainMask: 0.3 } };
   p.fit.formationHeight = 32;
+  p.fit.bridgeStyle = 'truss';
   p.inventory = { '2-150': 1, '2-210': 4 };
   p.layout = oval('HO', { x: 654, y: 100, h: 0 }, 'S246', 2, 'R550-22.5', 8);
   const r = 87;
@@ -112,7 +118,7 @@ function riversideTown(): Project {
 }
 
 export const DEMOS: Demo[] = [
-  { id: 'river-valley', name: 'River valley', scale: 'N', blurb: 'An N-scale oval in rolling country. A river winds through the valley; the track crosses it twice on bridges and a farm lane crosses it on a road bridge. There is a mill pond, woods, a farm and a level crossing.', make: riverValley },
-  { id: 'mountain-viaduct', name: 'Mountain viaduct', scale: 'N', blurb: 'An N-scale mountain line: a tunnel through one end, a long viaduct on a pier over a gorge stream, and a beck that tumbles over a waterfall into a tarn.', make: mountainViaduct },
-  { id: 'riverside-town', name: 'Riverside town', scale: 'HO', blurb: 'A large HO oval beside a broad river (bridged at both crossings), with a small town of streets, sidewalks and buildings inside the loop.', make: riversideTown },
+  { id: 'river-valley', name: 'River valley', scale: 'N', blurb: 'An N-scale oval in rolling country. A river winds through the valley; the track crosses it on a timber trestle and a girder bridge, and a farm lane crosses it on a road bridge. The track climbs gently with the ground. There is a mill pond, woods, a farm and a level crossing.', make: riverValley },
+  { id: 'mountain-viaduct', name: 'Mountain viaduct', scale: 'N', blurb: 'An N-scale mountain line: a tunnel through one end, a long stone viaduct of arches over a gorge stream, and a beck that tumbles over a waterfall into a tarn.', make: mountainViaduct },
+  { id: 'riverside-town', name: 'Riverside town', scale: 'HO', blurb: 'A large HO oval beside a broad river (crossed twice on truss bridges), with a small town of streets, sidewalks and buildings inside the loop.', make: riversideTown },
 ];

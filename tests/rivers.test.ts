@@ -3,7 +3,8 @@ import { getCatalog } from '../src/catalog/catalog';
 import { buildChain } from '../src/track/solver';
 import { worldPieces } from '../src/track/layout';
 import { makeGrid, sample } from '../src/terrain/heightgrid';
-import { fitTerrain, defaultFit, levelsFor, insideBridge } from '../src/terrain/fit';
+import { fitTerrain, levelsFor, insideBridge } from '../src/terrain/fit';
+import { flatFit } from './helpers';
 import { riverProfile } from '../src/scenery/flatten';
 import { newArea, Area } from '../src/scenery/areas';
 
@@ -45,7 +46,7 @@ describe('rivers', () => {
 
 describe('bridges', () => {
   it('track over a river becomes a bridge with the water below the deck', () => {
-    const fp = defaultFit(N), lv = levelsFor(N, fp);
+    const fp = flatFit(N), lv = levelsFor(N, fp);
     const out = fitTerrain(N, slope(), worldPieces(N, straight()), fp, [], [river()]);
     expect(out.bridges.length).toBe(1);
     const b = out.bridges[0];
@@ -62,7 +63,7 @@ describe('bridges', () => {
     expect(deckLen).toBeGreaterThan(b.length + 10);
   });
   it('a bridge object makes a bridge over dry ground and cuts a gully under it', () => {
-    const fp = defaultFit(N), lv = levelsFor(N, fp);
+    const fp = flatFit(N), lv = levelsFor(N, fp);
     const g = makeGrid(900, 500, 2, 0, 0, 20);
     const br = { id: 'b', x: 400, y: 250, rot: 0, length: 300, width: 60 };
     const out = fitTerrain(N, g, worldPieces(N, straight()), fp, [], [], [br]);
@@ -74,7 +75,7 @@ describe('bridges', () => {
     expect(sample(out.grid, 120, 250)).toBeCloseTo(lv.formation, 1);
   });
   it('forced open cut keeps the track on an embankment over the river', () => {
-    const fp = defaultFit(N);
+    const fp = flatFit(N);
     const lay = straight();
     for (const p of lay.pieces) p.section = 'cut';
     const out = fitTerrain(N, slope(), worldPieces(N, lay), fp, [], [river()]);

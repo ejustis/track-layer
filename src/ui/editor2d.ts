@@ -1,12 +1,14 @@
 import type { App } from './state';
 import { Vec2, Pose, dist, uid, normAngle, distToSegment } from '../core';
 import { worldPieces, connectivity, placeAt, WorldPiece, PlacedPiece, checkLayout, inventoryReport } from '../track/layout';
-import { sampleSeg, pieceGeom, snapTransform, applyPose } from '../track/geometry';
+import { sampleSeg, pieceGeom, snapTransform, applyPose, segLength } from '../track/geometry';
 import { gridRange, BrushKind, sample, HeightGrid } from '../terrain/heightgrid';
 import { time } from '../perf';
 import type { TurnoutDef } from '../catalog/catalog';
 import { modelFootprint, pruneLibrary } from './modelutil';
-import { insideTunnel, insideBridge, bridgeCorners, levelsFor } from '../terrain/fit';
+import { insideTunnel, insideBridge, bridgeCorners, levelsFor, bridgeSettings } from '../terrain/fit';
+import { trackBridges, roadBridgesStyled, StyledBridge, cumLength, frameAt, STYLE_NAMES } from '../pipeline/bridgestyles';
+import { riseOnPath } from '../terrain/grade';
 import { AreaKind, AREA_KINDS, newArea, dedupeIndices, corridor, offsetPolyline, labelPoint, areaOutline, roadLine, areaPath, isRoad, isRiver, riverWidthDefault } from '../scenery/areas';
 import { Handle, handleAt, bezierPath, bezierSegments, simplifyClosed } from '../scenery/curves';
 import { nearestOnRoads, roadJunctions } from '../scenery/junctions';
@@ -943,12 +945,6 @@ export class Editor2D {
           line([[e[0] + nx, e[1] + ny], [e[0] - nx, e[1] - ny]]); ctx.stroke();
         }
       }
-      // piers: a bar across the deck, poking out past the parapets
-      ctx.lineWidth = Math.max(3 * dpr, (cat.scale === 'HO' ? 24 : 16) * this.scale);
-      for (const br of app.preview.fit.bridges) for (const q of br.piers) {
-        const r = hwB + 5, nx = -Math.sin((q.h * Math.PI) / 180) * r, ny = Math.cos((q.h * Math.PI) / 180) * r;
-        line([[q.x + nx, q.y + ny], [q.x - nx, q.y - ny]]); ctx.globalAlpha = 0.7; ctx.stroke(); ctx.globalAlpha = 1;
-      }
     }
     // road bridges: the parapets along both sides of the road over the span, and the deck's ends
     for (const rb of app.preview?.fit.roadBridges ?? []) {
@@ -960,14 +956,15 @@ export class Editor2D {
         const L = dist(e, f) || 1, nx = -(f[1] - e[1]) / L, ny = (f[0] - e[0]) / L;
         line([[e[0] + nx * rb.left, e[1] + ny * rb.left], [e[0] - nx * rb.right, e[1] - ny * rb.right]]); ctx.stroke();
       }
-      // piers: a bar across the road, poking out past the parapets
-      ctx.globalAlpha = 0.7; ctx.lineWidth = Math.max(3 * dpr, rb.pierThickness * this.scale);
-      for (const q of rb.piers) {
-        const nx = -Math.sin((q.h * Math.PI) / 180), ny = Math.cos((q.h * Math.PI) / 180);
-        line([[q.x + nx * (rb.left + 4), q.y + ny * (rb.left + 4)], [q.x - nx * (rb.right + 4), q.y - ny * (rb.right + 4)]]); ctx.stroke();
-      }
-      ctx.globalAlpha = 1;
     }
+    // each bridge's style: its supports, and a mark along the deck (truss zig-zag, heavy girder edges, arches)
+    if (app.preview) {
+      const fit = app.preview.fit, bs = bridgeSettings(cat, app.project.fit);
+      const styled = [...trackBridges(fit.bridges ?? [], fit.levels, bs), ...roadBridgesStyled(fit.roadBridges ?? [], bs)];
+      for (const sb of styled) this.drawBridgeStyle(sb, bs.pier, bridgeInk, line);
+    }
+    // the grade: a height label at each joint where the track changes grade
+    if (app.rise.max > 0.05) this.drawGradeLabels(wps, ink, line);
     // bridge objects
     for (const b of app.project.bridges ?? []) {
       const sel = app.selection?.kind === 'bridge' && app.selection.id === b.id;
@@ -1049,6 +1046,64 @@ export class Editor2D {
       }
       ctx.setLineDash([]);
     }
+  }
+
+  /** Plan marks for a bridge's style: supports across the deck and a pattern along its edges. */
+  private drawBridgeStyle(sb: StyledBridge, pier: number, ink: string, line: (pts: Vec2[]) => void) {
+    const ctx = this.ctx, dpr = window.devicePixelRatio || 1, p = sb.path, cum = cumLength(p.line);
+    const across = (d: number, out: number) => { const f = frameAt(p, cum, d); line([[f.p[0] + f.n[0] * (p.left + out), f.p[1] + f.n[1] * (p.left + out)], [f.p[0] - f.n[0] * (p.right + out), f.p[1] - f.n[1] * (p.right + out)]]); ctx.stroke(); };
+    ctx.strokeStyle = ink; ctx.lineCap = 'butt';
+    ctx.globalAlpha = 0.7;
+    if (p.style === 'girder' || p.style === 'truss') { ctx.lineWidth = Math.max(3 * dpr, pier * this.scale); for (const d of sb.supports) across(d, 5); }
+    else if (p.style === 'trestle') { ctx.lineWidth = Math.max(1.5 * dpr, 2 * this.scale); for (const d of sb.supports) across(d, 4); }
+    else { ctx.lineWidth = Math.max(2.5 * dpr, 6 * this.scale); for (const d of sb.supports) across(d, 2); }
+    ctx.globalAlpha = 1;
+    ctx.lineWidth = Math.max(1 * dpr, 1.2 * this.scale);
+    const L = cum[cum.length - 1];
+    const side = (o: (f: ReturnType<typeof frameAt>, k: number) => number, n: number, d0: number, d1: number) => {
+      const pts: Vec2[] = [];
+      for (let k = 0; k <= n; k++) { const f = frameAt(p, cum, d0 + ((d1 - d0) * k) / n), oo = o(f, k); pts.push([f.p[0] + f.n[0] * oo, f.p[1] + f.n[1] * oo]); }
+      line(pts); ctx.stroke();
+    };
+    if (p.style === 'truss') {
+      const n = Math.max(2, Math.round(L / 20));
+      side((_, k) => (k % 2 ? p.left : p.left - 2 * p.parapet), n, 0, L);
+      side((_, k) => (k % 2 ? -p.right : -p.right + 2 * p.parapet), n, 0, L);
+    } else if (p.style === 'girder') {
+      ctx.lineWidth = Math.max(2.5 * dpr, 2.5 * this.scale);
+      line(offsetPolyline(p.line, p.left + 1)); ctx.stroke(); line(offsetPolyline(p.line, -p.right - 1)); ctx.stroke();
+    } else if (p.style === 'viaduct') {
+      const stops = [sb.from, ...sb.supports, sb.to];
+      for (let k = 0; k + 1 < stops.length; k++) {
+        side((_, t) => p.left + 1.5 + 3 * Math.sin((Math.PI * t) / 8), 8, stops[k], stops[k + 1]);
+        side((_, t) => -p.right - 1.5 - 3 * Math.sin((Math.PI * t) / 8), 8, stops[k], stops[k + 1]);
+      }
+    }
+    if (L * this.scale > 60 * dpr) {
+      // on the right of the deck, away from a bridge object's own label
+      const f = frameAt(p, cum, L / 2), o = -p.right - (14 * dpr) / Math.max(this.scale, 1e-6);
+      const s = this.toScreen([f.p[0] + f.n[0] * o, f.p[1] + f.n[1] * o]);
+      ctx.fillStyle = ink; ctx.font = `${10 * dpr}px sans-serif`; ctx.textAlign = 'center';
+      ctx.fillText(STYLE_NAMES[p.style], s[0], s[1]);
+    }
+  }
+
+  /** Heights along a graded track: "+N mm" at each joint where the grade changes, with the grade either side. */
+  private drawGradeLabels(wps: WorldPiece[], ink: string, _line: (pts: Vec2[]) => void) {
+    const ctx = this.ctx, dpr = window.devicePixelRatio || 1, r = this.app.rise;
+    if (this.scale < 0.25) return;
+    const seen: Vec2[] = [];
+    ctx.font = `${9 * dpr}px sans-serif`; ctx.textAlign = 'left'; ctx.fillStyle = ink;
+    wps.forEach((w, k) => w.paths.forEach((seg, pi) => {
+      const L = segLength(seg); if (L <= 0) return;
+      const z0 = riseOnPath(r, k, pi, 0), z1 = riseOnPath(r, k, pi, 1), g = ((z1 - z0) / L) * 100;
+      const start = sampleSeg(seg, 1e9)[0];
+      if (seen.some((q) => Math.hypot(q[0] - start.x, q[1] - start.y) < 2)) return;
+      seen.push([start.x, start.y]);
+      const s = this.toScreen([start.x, start.y]);
+      ctx.beginPath(); ctx.arc(s[0], s[1], 2.5 * dpr, 0, Math.PI * 2); ctx.fill();
+      ctx.fillText(`+${z0.toFixed(1)}${Math.abs(g) > 0.05 ? ` ${g > 0 ? '↗' : '↘'}${Math.abs(g).toFixed(1)}%` : ''}`, s[0] + 4 * dpr, s[1] - 4 * dpr);
+    }));
   }
 
   /** Save the current 2D measurement as a pinned dimension. */

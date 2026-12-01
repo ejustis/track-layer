@@ -6,7 +6,10 @@ import type { Project } from '../project/types';
 import type { BuildOutput, Part } from '../pipeline/build';
 import { getCatalog, piecesOwned, partsForPiece } from '../catalog/catalog';
 import { inventoryReport, worldPieces } from '../track/layout';
-import { bridgeCaps } from '../terrain/fit';
+import { bridgeCaps, bridgeSettings } from '../terrain/fit';
+import { trackBridges, roadBridgesStyled, cumLength, frameAt, STYLE_NAMES } from '../pipeline/bridgestyles';
+import { riseOnPath } from '../terrain/grade';
+import { sampleSeg } from '../track/geometry';
 import { writeSTL, write3MF } from '../geometry/io';
 import { bbox, Polygon, Vec2 } from '../core';
 import type { Board } from '../board/board';
@@ -89,7 +92,7 @@ export function drawAssemblyMap(ctx: CanvasRenderingContext2D | OffscreenCanvasR
   for (const a of riversM) { ctx.strokeStyle = AREA_KINDS[a.kind].color; ctx.lineWidth = Math.max(1, corridor(a, ratioM).road * s); strokeLine(roadLine(a, ratioM)); }
   // waterfalls: a white bar across the river at the lip (worked out on the fitted ground, where the
   // river's bed already has its steps)
-  const capsM = bridgeCaps(getCatalog(p.scale), worldPieces(getCatalog(p.scale), p.layout), p.fit, p.tunnels);
+  const capsM = bridgeCaps(getCatalog(p.scale), worldPieces(getCatalog(p.scale), p.layout), p.fit, p.tunnels, p.bridges ?? [], out.fit.rise);
   for (const a of riversM) {
     const half = corridor(a, ratioM).road / 2 + 1;
     for (const f of riverOf(out.fittedGrid, p.areas ?? [], a, ratioM, capsM).falls) {
@@ -117,16 +120,33 @@ export function drawAssemblyMap(ctx: CanvasRenderingContext2D | OffscreenCanvasR
   // track
   ctx.strokeStyle = '#333'; ctx.lineWidth = Math.max(1.5, getCatalog(p.scale).constants.roadbedWidth * s * 0.35);
   for (const line of out.fit.centrelines) { ctx.beginPath(); line.forEach(([x, y], i) => (i ? ctx.lineTo(X(x), Y(y)) : ctx.moveTo(X(x), Y(y)))); ctx.stroke(); }
-  // bridges: the deck in grey under the track line, piers as dark bars
-  const lvM = out.fit.levels;
-  for (const br of out.fit.bridges ?? []) {
-    ctx.strokeStyle = '#6b7280'; ctx.lineWidth = Math.max(2, 2 * lvM.deckHalfWidth * s); ctx.lineCap = 'butt';
-    for (const line of br.deck) strokeLine(line);
-    ctx.fillStyle = '#374151';
-    for (const q of br.piers) { const w = Math.max(3, 2 * lvM.deckHalfWidth * s + 4); ctx.save(); ctx.translate(X(q.x), Y(q.y)); ctx.rotate((-q.h * Math.PI) / 180); ctx.fillRect(-2, -w / 2, 4, w); ctx.restore(); }
+  // bridges: the deck in grey under the track line, supports as dark bars, and the style's name
+  const lvM = out.fit.levels, bsM = bridgeSettings(getCatalog(p.scale), p.fit);
+  const styledM = [...trackBridges(out.fit.bridges ?? [], lvM, bsM), ...roadBridgesStyled(out.fit.roadBridges ?? [], bsM)];
+  for (const sb of styledM) {
+    const P = sb.path, cum = cumLength(P.line), L = cum[cum.length - 1];
+    if (!sb.road) { ctx.strokeStyle = '#6b7280'; ctx.lineWidth = Math.max(2, (P.left + P.right) * s); ctx.lineCap = 'butt'; strokeLine(P.line); }
+    ctx.strokeStyle = '#374151'; ctx.lineWidth = P.style === 'trestle' ? 1.5 : 4;
+    for (const d of sb.supports) { const f = frameAt(P, cum, d); strokeLine([[f.p[0] + f.n[0] * (P.left + 2), f.p[1] + f.n[1] * (P.left + 2)], [f.p[0] - f.n[0] * (P.right + 2), f.p[1] - f.n[1] * (P.right + 2)]]); }
+    const f = frameAt(P, cum, L / 2), off = P.left + 14 / Math.max(s, 1e-6);
+    ctx.save(); ctx.fillStyle = '#374151'; ctx.font = `${Math.max(9, Math.round(12 * o.width / 2400))}px sans-serif`; ctx.textAlign = 'center';
+    ctx.fillText(STYLE_NAMES[P.style], X(f.p[0] + f.n[0] * off), Y(f.p[1] + f.n[1] * off)); ctx.restore();
   }
   ctx.strokeStyle = '#333'; ctx.lineWidth = Math.max(1.5, getCatalog(p.scale).constants.roadbedWidth * s * 0.35);
   for (const line of out.fit.bridgeLines ?? []) strokeLine(line);
+  // the grade: the track's height above its lowest level at each joint where it climbs
+  if (out.fit.rise && out.fit.rise.max > 0.05) {
+    const wpsM = worldPieces(getCatalog(p.scale), p.layout), seen: Vec2[] = [];
+    ctx.save(); ctx.fillStyle = '#1f2937'; ctx.font = `${Math.max(9, Math.round(11 * o.width / 2400))}px sans-serif`; ctx.textAlign = 'left';
+    wpsM.forEach((w, k) => w.paths.forEach((seg, pi) => {
+      const a = sampleSeg(seg, 1e9)[0];
+      if (seen.some((q) => Math.hypot(q[0] - a.x, q[1] - a.y) < 2)) return;
+      seen.push([a.x, a.y]);
+      ctx.beginPath(); ctx.arc(X(a.x), Y(a.y), 2.5, 0, Math.PI * 2); ctx.fill();
+      ctx.fillText(`+${riseOnPath(out.fit.rise, k, pi, 0).toFixed(1)}`, X(a.x) + 4, Y(a.y) - 4);
+    }));
+    ctx.restore();
+  }
   ctx.setLineDash([6, 5]); ctx.strokeStyle = '#a0522d';
   for (const line of out.fit.tunnelLines) { ctx.beginPath(); line.forEach(([x, y], i) => (i ? ctx.lineTo(X(x), Y(y)) : ctx.moveTo(X(x), Y(y)))); ctx.stroke(); }
   ctx.setLineDash([]);
@@ -182,7 +202,7 @@ export function drawAssemblyMap(ctx: CanvasRenderingContext2D | OffscreenCanvasR
   ctx.textAlign = 'left'; ctx.font = `${Math.max(11, Math.round(18 * o.width / 2400))}px sans-serif`;
   const legend = [
     `${p.name} · ${p.scale} · ${out.tiling.tiles.length} tiles · board ${Math.round(bb.maxX - bb.minX)} × ${Math.round(bb.maxY - bb.minY)} mm`,
-    'Dashed brown = tunnel. Grey band = bridge deck (dark bars = piers). White bar across a river = waterfall. Dots at seams = joints. Red N / blue S = magnet pole facing out of that tile. Orange crosses = board fixings.',
+    `Dashed brown = tunnel. Grey band = bridge deck (dark bars = piers, bents or arch piers; the style is written beside it).${(out.fit.rise?.max ?? 0) > 0.05 ? ' +N at a rail joint = track height in mm above its lowest level.' : ''} White bar across a river = waterfall. Dots at seams = joints. Red N / blue S = magnet pole facing out of that tile. Orange crosses = board fixings.`,
   ];
   const kinds = [...new Set((p.areas ?? []).map((a) => a.kind))];
   if (kinds.length) {

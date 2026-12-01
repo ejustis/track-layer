@@ -51,6 +51,7 @@ describe('pipeline', () => {
   it('builds watertight tiles with a tunnel and lids', async () => {
     const wasm = await getManifold();
     const p = defaultProject('N');
+    p.fit.maxGrade = 0; // the ridge is low enough that a graded track would climb over it
     p.print.cell = 2;
     p.joints.style = 'magnets';
     p.fixing.style = 'screws';

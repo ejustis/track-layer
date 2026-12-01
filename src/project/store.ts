@@ -5,7 +5,7 @@ import { defaultProject } from './defaults';
 import type { Snapshot } from './snapshots';
 
 /** Current project schema version; `migrate` upgrades anything older. */
-export const SCHEMA_VERSION = 2;
+export const SCHEMA_VERSION = 3;
 
 /** Binary assets referenced from the project JSON by id (heightmaps, model meshes, brush edits). */
 export type Assets = Map<string, Uint8Array>;
@@ -92,7 +92,8 @@ export function migrate(raw: any): Project {
   raw = raw && typeof raw === 'object' ? raw : {};
   const from = typeof raw.version === 'number' ? raw.version : 1;
   // v1 → v2: version becomes a plain number; new fields (scenery areas, preview settings) come from
-  // the defaults below. Add later steps as `if (from < 3) { ... }`.
+  // the defaults below. v2 → v3: track grade (older projects keep their flat track: 0 %) and bridge
+  // styles (girder unless set). Add later steps as `if (from < 4) { ... }`.
   const d = defaultProject(raw?.scale ?? 'N');
   const merge = (a: any, b: any): any => {
     if (b === undefined) return a;
@@ -103,6 +104,7 @@ export function migrate(raw: any): Project {
     }
     return b;
   };
+  if (from < 3 && raw.fit && typeof raw.fit === 'object' && raw.fit.maxGrade === undefined) raw = { ...raw, fit: { ...raw.fit, maxGrade: 0 } };
   const out = merge(d, raw) as Project;
   if (from > SCHEMA_VERSION) console.warn(`Project schema v${from} is newer than this app (v${SCHEMA_VERSION}); some settings may be ignored.`);
   out.version = Math.max(from, SCHEMA_VERSION);

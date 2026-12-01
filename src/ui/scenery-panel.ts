@@ -9,6 +9,7 @@ import { gradeProblems, gradeText } from './warnings';
 import { uid, Vec2, Vec3 } from '../core';
 import type { PlacedModel } from '../project/types';
 import { modelFootprint } from './modelutil';
+import { BRIDGE_STYLES, BridgeStyle, bridgeStyleOf } from '../terrain/fit';
 
 type Nodes = (Node | null)[];
 
@@ -196,6 +197,12 @@ function areaForm(h: SceneryHost, a: Area): Nodes {
       a.sidewalks && a.sidewalks !== 'none' ? numRow('Sidewalk width', a.sidewalkWidth ?? sidewalkDefault(ratio), (v) => set((q) => { q.sidewalkWidth = Math.max(1, v); }), { unit: 'mm' }) : null,
       chkRow('Grade the ground', a.flatten, (v) => set((q) => { q.flatten = v; }), 'Gives the road a smooth bed, level across its width, with banks at the Fit tab’s bank angle either side.'),
     );
+    const bridged = app.preview?.fit.roadBridges?.some((r) => r.road === a.id);
+    if (bridged || app.project.areas.some((w) => w.kind === 'water' || w.kind === 'river')) {
+      const dflt = BRIDGE_STYLES.find(([k]) => k === bridgeStyleOf(app.project.fit))![1];
+      out.push(selRow<BridgeStyle | 'default'>('Bridge style', a.bridgeStyle ?? 'default', [['default', `Same as track bridges (${dflt})`], ...BRIDGE_STYLES], (v) => set((q) => { q.bridgeStyle = v === 'default' ? undefined : v; }),
+        bridged ? 'How the bridge carrying this road over the water is built.' : 'Used if this road crosses a river or lake (it is carried over on a bridge).'));
+    }
     if (a.flatten && a.level === undefined) {
       const ew = roadEarthworks(app.terrain, a);
       out.push(numRow('Steepest grade', a.grade ?? ROAD_MAX_GRADE * 100, (v) => set((q) => { q.grade = Math.min(60, Math.max(1, v)); }), { unit: '%', hint: 'Real roads rarely go over 8–10%. A steeper grade follows hills more closely; a gentler one cuts deeper into rises and builds up over dips.' }),

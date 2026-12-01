@@ -82,7 +82,7 @@ export function checkClearance(net: Network, fit: Pick<FitResult, 'runs' | 'samp
       }
       // at the mouths the hill slopes down to the portal face, so only check the roof inside
       if (run.portals.some((p) => Math.hypot(p.x - s.x, p.y - s.y) < portalSkip)) continue;
-      const r = sample(grid, s.x, s.y) - lv.boreTop;
+      const r = sample(grid, s.x, s.y) - lv.boreTop - (s.z ?? 0);
       roof = Math.min(roof, r);
       if (r < roofMin - 0.05) thin.push([s.x, s.y]);
     }

@@ -1,7 +1,8 @@
 import type { Vec2 } from '../core';
 import { Handle, bezierPath, resample, radius3, limitCurvature } from './curves';
 
-/** Scenery area kinds that can be marked out on the map. */
+/** Scenery area kinds that can be marked out on the map. */import type { BridgeStyle } from '../terrain/fit';
+
 export type AreaKind = 'building' | 'road' | 'river' | 'foliage' | 'water' | 'field' | 'other';
 export type Sidewalks = 'none' | 'left' | 'right' | 'both';
 
@@ -29,6 +30,8 @@ export interface Area {
   sidewalkWidth?: number;
   /** Roads: steepest grade in percent (default 8). */
   grade?: number;
+  /** Roads: how a bridge over water is built (unset: the Fit tab's default bridge style). */
+  bridgeStyle?: BridgeStyle;
   /** Rivers: how far the water surface sits below the banks (mm; default RIVER_DROP scaled). */
   depth?: number;
   /** Rivers: turn steep stretches into waterfalls (default on). */

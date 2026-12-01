@@ -9,6 +9,7 @@ import { HeightGrid, cloneGrid, sample, linePass, groundDetail } from './heightg
 import { makeNoise2 } from './noise';
 import { distanceField } from './distance';
 import type { TrackPins, RoadBridge } from '../scenery/flatten';
+import { trackRise, riseGrid, riseOnPath, RiseProfile, RiseGrid, flatRise, DEFAULT_MAX_GRADE } from './grade';
 
 export interface FitParams {
   formationHeight: number; // ground level at the track (mm above the board)
@@ -29,7 +30,16 @@ export interface FitParams {
   bridgeClearance?: number;
   /** Bridges: longest span without support; longer bridges get piers, and the deck splits over them (mm). */
   bridgeSpan?: number;
+  /** Bridges: the style a bridge is built in unless it sets its own (default girder). */
+  bridgeStyle?: BridgeStyle;
+  /** Steepest grade the track may climb at, in percent (0–3; 0 = all at the formation height). */
+  maxGrade?: number;
 }
+
+/** How a bridge is built: deck girders, a through truss, a timber trestle or a masonry viaduct. */
+export type BridgeStyle = 'girder' | 'truss' | 'trestle' | 'viaduct';
+export const BRIDGE_STYLES: [BridgeStyle, string][] = [['girder', 'Girder'], ['truss', 'Truss'], ['trestle', 'Trestle'], ['viaduct', 'Viaduct']];
+export const bridgeStyleOf = (p: FitParams, own?: BridgeStyle): BridgeStyle => own ?? p.bridgeStyle ?? 'girder';
 
 /** Bridge settings with the scale's defaults filled in, plus the fixed sizes that go with them. */
 export function bridgeSettings(cat: Catalog, p: FitParams) {
@@ -45,7 +55,27 @@ export function bridgeSettings(cat: Catalog, p: FitParams) {
     parapetHeight: ho ? 5 : 3,
     /** Pier thickness along the track (each deck end rests on half of it). */
     pier: ho ? 24 : 16,
+    /** Girder style: depth of the plate girders under the deck edges. */
+    girderDepth: ho ? 8 : 5,
+    /** Truss style: height of the truss sides above the deck top (clear of the train, plus the top chord). */
+    trussHeight: cat.constants.railTopAboveRoadbedBottom + cat.constants.clearance.height + (ho ? 2.4 : 1.6) + 2,
+    /** Trestle style: distance between bents. */
+    bentSpacing: ho ? 40 : 24,
+    /** Viaduct style: arch bay (pier centre to pier centre). */
+    archBay: ho ? 70 : 42,
+    /** Thinnest printed member (truss bars, trestle posts). */
+    member: ho ? 1.8 : 1.2,
   };
+}
+
+/** Depth of a bridge style's structure below the deck underside (what the clearance is measured from). */
+export function styleDepth(cat: Catalog, p: FitParams, style: BridgeStyle): number {
+  return style === 'girder' ? bridgeSettings(cat, p).girderDepth : 0;
+}
+
+/** Highest the ground or water may be under a bridge of this style (at the formation height). */
+export function underDeckFor(cat: Catalog, p: FitParams, lv: Levels, style: BridgeStyle): number {
+  return lv.underDeck - styleDepth(cat, p, style);
 }
 
 /**
@@ -58,6 +88,8 @@ export interface BridgeObject {
   rot: number;     // degrees; along the track
   length: number;  // along the track (mm)
   width: number;   // across (mm)
+  /** Bridge style (unset: the Fit tab's default). Also styles any bridge over water it covers. */
+  style?: BridgeStyle;
 }
 
 /** <= 1 inside the bridge's rectangle (grown by `grow` mm). */
@@ -103,6 +135,7 @@ export function defaultFit(cat: Catalog): FitParams {
     bankAngle: 40, mountainSlope: 45, roofMin: ho ? 8 : 6, clearanceMargin: ho ? 3 : 2, minTunnel: ho ? 150 : 80, minCut: ho ? 100 : 60,
     bankBlend: defaultBankBlend(cat),
     bridgeDeck: ho ? 5 : 3.5, bridgeClearance: ho ? 6 : 3, bridgeSpan: ho ? 220 : 130,
+    bridgeStyle: 'girder', maxGrade: DEFAULT_MAX_GRADE,
   };
 }
 
@@ -111,6 +144,8 @@ export type SectionKind = 'tunnel' | 'cut' | 'bridge';
 export interface TrackSample {
   x: number; y: number; h: number;
   piece: number;
+  /** Rise of the track above the formation height here (the grade). */
+  z: number;
   ground: number;   // original terrain height at the centreline
   kind: SectionKind;
   forced: boolean;
@@ -133,6 +168,10 @@ export interface BridgeRun {
   piers: Pose[];
   /** Over water (a river or lake) rather than a dry gully. */
   water: boolean;
+  /** How it's built. */
+  style: BridgeStyle;
+  /** Rise of the track above the formation height at each point of each deck line. */
+  deckRise: number[][];
 }
 
 export interface Levels {
@@ -164,6 +203,10 @@ export interface FitResult {
   roadGrades: RoadGrade[];
   /** Roads carried over rivers and lakes on printed decks. */
   roadBridges: RoadBridge[];
+  /** The track's grade: rise above the formation height at every piece end. */
+  rise: RiseProfile;
+  /** The same as a grid over the terrain (the nearest track's rise). */
+  riseGrid: RiseGrid;
 }
 
 export function levelsFor(cat: Catalog, p: FitParams): Levels {
@@ -187,32 +230,50 @@ export function levelsFor(cat: Catalog, p: FitParams): Levels {
  * markers, the Scenery tab): every bit of track not forced into a tunnel or an open cut, with the
  * water held below the deck there. The fit uses the same rule on its own sample points.
  */
-export function bridgeCaps(cat: Catalog, wps: WorldPiece[], p: FitParams, tunnels: TunnelObject[] = []): TrackPins {
-  const lv = levelsFor(cat, p), points: Vec2[] = [];
-  for (const wp of wps) {
+export function bridgeCaps(cat: Catalog, wps: WorldPiece[], p: FitParams, tunnels: TunnelObject[] = [], bridges: BridgeObject[] = [], rise: RiseProfile = flatRise(wps)): TrackPins {
+  const lv = levelsFor(cat, p), points: Vec2[] = [], levels: number[] = [];
+  wps.forEach((wp, k) => {
     const sec = wp.placed.section;
-    if (sec === 'tunnel' || sec === 'cut') continue;
-    for (const seg of wp.paths) for (const q of sampleSeg(seg, 4)) if (!tunnels.some((t) => insideTunnel(t, q.x, q.y) <= 1)) points.push([q.x, q.y]);
-  }
-  return { points, halfWidth: lv.deckHalfWidth + 2, level: lv.underDeck };
+    if (sec === 'tunnel' || sec === 'cut') return;
+    wp.paths.forEach((seg, pi) => {
+      const s = sampleSeg(seg, 4);
+      s.forEach((q, i) => {
+        if (tunnels.some((t) => insideTunnel(t, q.x, q.y) <= 1)) return;
+        points.push([q.x, q.y]);
+        levels.push(capLevel(cat, p, lv, bridges, q.x, q.y) + riseOnPath(rise, k, pi, i / Math.max(1, s.length - 1)));
+      });
+    });
+  });
+  return { points, halfWidth: lv.deckHalfWidth + 2, level: underDeckFor(cat, p, lv, bridgeStyleOf(p)), levels };
+}
+
+/** The style of the bridge at a point: a bridge object covering it, else the default. */
+export function styleAt(p: FitParams, bridges: BridgeObject[], x: number, y: number): BridgeStyle {
+  const b = bridges.find((o) => insideBridge(o, x, y) <= 1);
+  return bridgeStyleOf(p, b?.style);
+}
+
+/** Highest the water may be under a bridge at a point (at the formation height). */
+function capLevel(cat: Catalog, p: FitParams, lv: Levels, bridges: BridgeObject[], x: number, y: number): number {
+  return underDeckFor(cat, p, lv, styleAt(p, bridges, x, y));
 }
 
 /** Sample graph: nodes along each path, joined to neighbours and to coincident nodes of other paths. */
-function buildGraph(wps: WorldPiece[], step: number) {
-  const nodes: { x: number; y: number; h: number; piece: number }[] = [];
+export function buildGraph(wps: WorldPiece[], step: number) {
+  const nodes: { x: number; y: number; h: number; piece: number; path: number; t: number }[] = [];
   const adj: { to: number; w: number }[][] = [];
   const centrelines: Vec2[][] = [];
   const lineNodes: number[][] = [];
   const endNodes: number[] = [];
   wps.forEach((wp, pi) => {
-    for (const seg of wp.paths) {
+    wp.paths.forEach((seg, path) => {
       const s = sampleSeg(seg, step);
       const line: Vec2[] = [];
       const ids: number[] = [];
       let prev = -1;
       s.forEach((p, k) => {
         const id = nodes.length;
-        nodes.push({ x: p.x, y: p.y, h: p.h, piece: pi });
+        nodes.push({ x: p.x, y: p.y, h: p.h, piece: pi, path, t: k / Math.max(1, s.length - 1) });
         adj.push([]);
         line.push([p.x, p.y]);
         ids.push(id);
@@ -225,7 +286,7 @@ function buildGraph(wps: WorldPiece[], step: number) {
       });
       centrelines.push(line);
       lineNodes.push(ids);
-    }
+    });
   });
   // join coincident end nodes (piece joints and the shared start of turnout routes)
   for (let a = 0; a < endNodes.length; a++) for (let b = a + 1; b < endNodes.length; b++) {
@@ -293,15 +354,28 @@ export function fitTerrain(cat: Catalog, srcIn: HeightGrid, wps: WorldPiece[], p
   // Before the fit, only track that isn't going to be in a tunnel can be crossed (low natural ground,
   // not forced into a tunnel); afterwards, exactly the open track.
   const forcedTunnel = (i: number) => wps[nodes[i].piece].placed.section === 'tunnel' || tunnels.some((t) => insideTunnel(t, nodes[i].x, nodes[i].y) <= 1);
-  const pinsFor = (open: (i: number) => boolean) => ({ points: nodes.filter((_, i) => open(i)).map((n) => [n.x, n.y] as Vec2), halfWidth: halfRoad + p.shoulder, level: lv.formation });
-  const pins = pinsFor((i) => !forcedTunnel(i) && sample(srcIn, nodes[i].x, nodes[i].y) < lv.boreTop + p.roofMin);
+  // The grade: how far the track rises above the formation height at each node (0 everywhere at 0 %).
+  const rise = trackRise(cat, wps, srcIn, p, tunnels, bridges, areas);
+  const nodeRise = nodes.map((n) => riseOnPath(rise, n.piece, n.path, n.t));
+  const flatHalfR = halfRoad + p.shoulder;
+  const rg = riseGrid(rise, wps, srcIn, flatHalfR, Math.max(10, p.bankBlend ?? defaultBankBlend(cat)));
+  const R = rg.h;
+  const pinsFor = (open: (i: number) => boolean): TrackPins => {
+    const idx = nodes.map((_, i) => i).filter(open);
+    return { points: idx.map((i) => [nodes[i].x, nodes[i].y] as Vec2), halfWidth: halfRoad + p.shoulder, level: lv.formation, levels: idx.map((i) => lv.formation + nodeRise[i]) };
+  };
+  const pins = pinsFor((i) => !forcedTunnel(i) && sample(srcIn, nodes[i].x, nodes[i].y) < lv.boreTop + p.roofMin + nodeRise[i]);
   // Water the track may bridge (all track not forced into a tunnel or an open cut) is held below the
   // deck. The same caps are used after the fit, so the river's levels don't change between the two.
   const section = (i: number) => wps[nodes[i].piece].placed.section;
-  const caps: TrackPins = { points: nodes.filter((_, i) => !forcedTunnel(i) && section(i) !== 'cut').map((n) => [n.x, n.y] as Vec2), halfWidth: lv.deckHalfWidth + 2, level: lv.underDeck };
+  const capIdx = nodes.map((_, i) => i).filter((i) => !forcedTunnel(i) && section(i) !== 'cut');
+  const caps: TrackPins = {
+    points: capIdx.map((i) => [nodes[i].x, nodes[i].y] as Vec2), halfWidth: lv.deckHalfWidth + 2, level: underDeckFor(cat, p, lv, bridgeStyleOf(p)),
+    levels: capIdx.map((i) => capLevel(cat, p, lv, bridges, nodes[i].x, nodes[i].y) + nodeRise[i]),
+  };
   // the natural ground's fine texture, kept on scenery banks before and after the fit
   const detailIn = areas.length ? groundDetail(srcIn) : undefined;
-  const roadBridgeSizes = (() => { const b = bridgeSettings(cat, p); return { deck: b.deck, clearance: b.clearance, bearing: b.bearing, parapet: b.parapet, parapetHeight: b.parapetHeight, span: b.span, pier: b.pier }; })();
+  const roadBridgeSizes = (() => { const b = bridgeSettings(cat, p); return { deck: b.deck, clearance: b.clearance, bearing: b.bearing, parapet: b.parapet, parapetHeight: b.parapetHeight, span: b.span, pier: b.pier, style: bridgeStyleOf(p), girderDepth: b.girderDepth }; })();
   let src = areas.length ? applyAreas(srcIn, areas, areaBlend, cat.ratio, p.bankAngle, srcIn, pins, undefined, caps, detailIn, { bridge: roadBridgeSizes }) : srcIn;
   const needForTunnel = lv.boreTop + p.roofMin;
 
@@ -312,7 +386,7 @@ export function fitTerrain(cat: Catalog, srcIn: HeightGrid, wps: WorldPiece[], p
     for (const o of [-lv.boreHalfWidth, 0, lv.boreHalfWidth]) g = Math.max(g, sample(src, n.x + nx * o, n.y + ny * o));
     return g;
   });
-  let tunnel = ground.map((g) => g >= needForTunnel);
+  let tunnel = ground.map((g, i) => g >= needForTunnel + nodeRise[i]);
   // merge short cuts between tunnels (closing), then drop short tunnels (opening)
   tunnel = erodeSet(adj, dilate(adj, tunnel, p.minCut / 2), p.minCut / 2);
   tunnel = dilate(adj, erodeSet(adj, tunnel, p.minTunnel / 2), p.minTunnel / 2);
@@ -340,7 +414,7 @@ export function fitTerrain(cat: Catalog, srcIn: HeightGrid, wps: WorldPiece[], p
   });
   const wet = nodes.map((n) => waters.length > 0 && wetAt(n.x, n.y));
   const forcedBridge = nodes.map((n, i) => section(i) === 'bridge' || bridges.some((b) => insideBridge(b, n.x, n.y) <= 1));
-  const abut = flatHalf0 + Math.max(0, lv.formation - lv.underDeck) / Math.max(tanA0, 0.05);
+  const abut = flatHalf0 + Math.max(0, lv.formation - underDeckFor(cat, p, lv, bridgeStyleOf(p))) / Math.max(tanA0, 0.05);
   let bridge = dilate(adj, wet, abut).map((b, i) => (b && !(forced[i] && section(i) !== 'bridge')) || forcedBridge[i]);
   // a short stretch of ground between two bridges joins them
   if (bridge.some(Boolean)) {
@@ -367,7 +441,7 @@ export function fitTerrain(cat: Catalog, srcIn: HeightGrid, wps: WorldPiece[], p
     }
     return out;
   };
-  const needIdx = nodes.map((_, i) => i).filter((i) => tunnel[i] && forced[i] && ground[i] < needForTunnel + 1);
+  const needIdx = nodes.map((_, i) => i).filter((i) => tunnel[i] && forced[i] && ground[i] < needForTunnel + nodeRise[i] + 1);
   if (needIdx.length || tunnels.length) {
     src = cloneGrid(src);
     const tanM = Math.tan(((p.mountainSlope ?? 45) * Math.PI) / 180);
@@ -415,7 +489,7 @@ export function fitTerrain(cat: Catalog, srcIn: HeightGrid, wps: WorldPiece[], p
     for (let j = 0; j < src.ny; j++) for (let i = 0; i < src.nx; i++) {
       const idx = j * src.nx + i, m = mtn[idx];
       if (m === -Infinity) continue;
-      const v = Math.max(0, (isCore[idx] ? Math.max(m, top) : m) - src.h[idx]);
+      const v = Math.max(0, (isCore[idx] ? Math.max(m, top) : m) + R[idx] - src.h[idx]);
       if (v <= 0) continue;
       need[idx] = v;
       i0 = Math.min(i0, i); i1 = Math.max(i1, i); j0 = Math.min(j0, j); j1 = Math.max(j1, j);
@@ -438,7 +512,7 @@ export function fitTerrain(cat: Catalog, srcIn: HeightGrid, wps: WorldPiece[], p
   }
 
   const samples: TrackSample[] = nodes.map((n, i) => ({
-    x: n.x, y: n.y, h: n.h, piece: n.piece, ground: ground[i], kind: tunnel[i] ? 'tunnel' : bridge[i] ? 'bridge' : 'cut', forced: forced[i],
+    x: n.x, y: n.y, h: n.h, piece: n.piece, z: nodeRise[i], ground: ground[i], kind: tunnel[i] ? 'tunnel' : bridge[i] ? 'bridge' : 'cut', forced: forced[i],
   }));
 
   // tunnel runs = connected components of tunnel nodes
@@ -491,9 +565,17 @@ export function fitTerrain(cat: Catalog, srcIn: HeightGrid, wps: WorldPiece[], p
     const src0 = nodes.map(() => false); for (const n of comp) src0[n] = true;
     const dd = geodesic(adj, src0);
     const deck = chainLines(runsOf((i) => dd[i] <= bs.bearing + 1e-6 && !tunnel[i]).filter((l) => l.length > 1));
-    bridgeRuns.push({ samples: comp, length, deck, piers: piersFor(deck, length, bs.span, bs.bearing), water: comp.some((n) => wet[n]) });
+    // the style of a bridge object over any of it, else the default
+    const own = bridges.find((o) => comp.some((n) => insideBridge(o, nodes[n].x, nodes[n].y) <= 1));
+    const style = bridgeStyleOf(p, own?.style);
+    const deckRise = deck.map((line) => line.map((q) => sample(rg as unknown as HeightGrid, q[0], q[1])));
+    bridgeRuns.push({ samples: comp, length, deck, piers: piersFor(deck, length, bs.span, bs.bearing), water: comp.some((n) => wet[n]), style, deckRise });
   }
   const bridgeLines = runsOf((i) => bridge[i]).filter((l) => l.length > 1);
+  // the bridge track of each style (the ground under a girder bridge sits lower)
+  const styleOfNode = new Map<number, BridgeStyle>();
+  for (const b of bridgeRuns) for (const n of b.samples) styleOfNode.set(n, b.style);
+  const bridgeStyles = [...new Set(bridgeRuns.map((b) => b.style))];
 
   // reshape terrain around cut / open sections
   const out = cloneGrid(src);
@@ -511,7 +593,7 @@ export function fitTerrain(cat: Catalog, srcIn: HeightGrid, wps: WorldPiece[], p
   // portal protection has fallen below the formation), which matches the old stamped version.
   let maxH = -Infinity;
   for (const v of src.h) if (v > maxH) maxH = v;
-  const bankReach = flatHalf + 1.5 * r + Math.max(maxH - lv.formation, lv.formation) / Math.max(tanA, 0.05) + out.cell * 2;
+  const bankReach = flatHalf + 1.5 * r + Math.max(maxH - lv.formation, lv.formation + rg.max) / Math.max(tanA, 0.05) + out.cell * 2;
   // (plus r: the rounded hold near the formation reaches a little further)
   const tunnelReach = portalWing + Math.max(0, needForTunnel - lv.formation) / Math.max(tanA, 0.05) + r + 2 * out.cell;
   const best = distanceField(out, runsOf((i) => !tunnel[i] && !bridge[i]), [], bankReach);
@@ -520,9 +602,24 @@ export function fitTerrain(cat: Catalog, srcIn: HeightGrid, wps: WorldPiece[], p
   // deck's width, with banks rising away at the bank angle. Where the bridge meets open track the
   // ground steps up to the formation: the abutment.
   const bridgeHalf = lv.deckHalfWidth + 1;
-  const bridgeReach = bridgeHalf + 1.5 * r + Math.max(0, maxH - lv.underDeck) / Math.max(tanA, 0.05) + out.cell * 2;
-  const bestBridge = bridgeLines.length ? distanceField(out, bridgeLines, [], bridgeReach) : null;
-  const underCap = (dB: number) => lv.underDeck + bankRise(dB - bridgeHalf) * tanA;
+  const bridgeReach = bridgeHalf + 1.5 * r + Math.max(0, maxH - lv.underDeck + styleDepth(cat, p, 'girder')) / Math.max(tanA, 0.05) + out.cell * 2;
+  // one distance field per style in use; the cap under the deck is the lowest of them
+  const N0 = out.h.length;
+  let bestBridge: Float32Array | null = null;
+  const capA = new Float32Array(N0).fill(NaN), capBase = new Float32Array(N0).fill(NaN);
+  for (const st of bridgeStyles) {
+    const lines = runsOf((i) => bridge[i] && styleOfNode.get(i) === st).filter((l) => l.length > 1);
+    if (!lines.length) continue;
+    const dS = distanceField(out, lines, [], bridgeReach), ud = underDeckFor(cat, p, lv, st);
+    if (!bestBridge) bestBridge = new Float32Array(N0).fill(Infinity);
+    for (let k = 0; k < N0; k++) {
+      const d = dS[k];
+      if (!Number.isFinite(d)) continue;
+      if (d < bestBridge[k]) bestBridge[k] = d;
+      const c = ud + R[k] + bankRise(d - bridgeHalf) * tanA;
+      if (!(capA[k] <= c)) { capA[k] = c; capBase[k] = ud + R[k]; }
+    }
+  }
   // Banks keep the ground's own fine texture: each limit below is applied both to the ground and to
   // a blurred copy of it, and away from the track the result is the clamped blurred ground plus the
   // detail taken out by the blur. Near the track (within the fade) the plain clamp wins, so the
@@ -539,22 +636,22 @@ export function fitTerrain(cat: Catalog, srcIn: HeightGrid, wps: WorldPiece[], p
    * it drops away steeply, so where the approach curves along the mountain the cut banks rise from
    * the shoulder instead of leaving a tall wall beside the track.
    */
-  const portalHold = (d: number, dT: number) => Number.isFinite(dT)
-    ? needForTunnel - Math.max(0, dT - portalWing) * tanA - Math.max(0, dT - d) * 3 * tanA
+  const portalHold = (d: number, dT: number, Rk = 0) => Number.isFinite(dT)
+    ? needForTunnel + Rk - Math.max(0, dT - portalWing) * tanA - Math.max(0, dT - d) * 3 * tanA
     : -Infinity;
   /** The open track's upper and lower limits at a cell (d = distance to open track, dT to tunnel track). */
-  const limitsAt = (d: number, dT: number) => {
+  const limitsAt = (d: number, dT: number, F: number) => {
     const rise = bankRise(d - flatHalf) * tanA;
     // Upper limit: the cut's banks climb away from open track at the bank angle. Near a tunnel the
     // base of that climb is raised to the height the tunnel needs (falling away from the tunnel's
     // sides at the same angle), so the surface is continuous: a portal face only as tall as needed,
     // wing slopes either side, and the mountain rising straight away behind it instead of a cliff
     // or a flat shelf.
-    const protect = portalHold(d, dT);
+    const protect = portalHold(d, dT, F - lv.formation);
     // (rounded away from the track: a hard maximum leaves a V-shaped valley where the two meet)
     const kp = r * tanA * texture(d - flatHalf);
-    const base = kp > 1e-6 ? smoothMax(lv.formation, protect, kp) : Math.max(lv.formation, protect);
-    return { upper: base + rise, lower: dT < d ? -Infinity : lv.formation - rise };
+    const base = kp > 1e-6 ? smoothMax(F, protect, kp) : Math.max(F, protect);
+    return { upper: base + rise, lower: dT < d ? -Infinity : F - rise };
   };
   /**
    * How much to round where the ground meets a limit surface, 0–1. A smooth minimum always dips below
@@ -586,9 +683,9 @@ export function fitTerrain(cat: Catalog, srcIn: HeightGrid, wps: WorldPiece[], p
   let slopedAt = -1;
   const slope = (idx: number) => { if (slopedAt !== idx) { groundSlope(idx); slopedAt = idx; } };
   /** The open track's limits on a height `v` (ku, kl scale the rounding at the upper and lower limit). */
-  const clampOpen = (v: number, d: number, dT: number, upper: number, lower: number, ku = 1, kl = 1): number => {
+  const clampOpen = (v: number, d: number, dT: number, upper: number, lower: number, F: number, ku = 1, kl = 1): number => {
     const onTunnelSide = dT < d;
-    if (d <= flatHalf && !onTunnelSide) return lv.formation;
+    if (d <= flatHalf && !onTunnelSide) return F;
     if (r <= 0) return Math.min(Math.max(v, lower), upper);
     // Blend width shrinks near the foot, where the cut and fill limits meet, so the shoulder
     // edge stays exactly at the formation instead of picking up a dimple.
@@ -596,16 +693,15 @@ export function fitTerrain(cat: Catalog, srcIn: HeightGrid, wps: WorldPiece[], p
     const w = kL > 1e-6 ? smoothMax(v, lower, kL) : Math.max(v, lower);
     return kU > 1e-6 ? smoothMin(w, upper, kU) : Math.min(w, upper);
   };
-  const clampBridge = (v: number, dB: number, kc = 1): number => {
-    const cap = underCap(dB), k = r > 0 ? Math.min(r * tanA, Math.max(0, cap - lv.underDeck) + 1) * kc : 0;
+  const clampBridge = (v: number, idx: number, kc = 1): number => {
+    const cap = capA[idx], k = r > 0 ? Math.min(r * tanA, Math.max(0, cap - capBase[idx]) + 1) * kc : 0;
     return k > 1e-6 ? smoothMin(v, cap, k) : Math.min(v, cap);
   };
   // the limit surfaces, worked out once per cell so their slopes are cheap to read
   const N = out.h.length;
-  const upperA = new Float32Array(N).fill(NaN), lowerA = new Float32Array(N).fill(NaN), capA = new Float32Array(N).fill(NaN);
+  const upperA = new Float32Array(N).fill(NaN), lowerA = new Float32Array(N).fill(NaN);
   for (let k = 0; k < N; k++) {
-    if (best[k] !== Infinity) { const l = limitsAt(best[k], bestTunnel[k]); upperA[k] = l.upper; lowerA[k] = l.lower; }
-    if (bestBridge && Number.isFinite(bestBridge[k])) capA[k] = underCap(bestBridge[k]);
+    if (best[k] !== Infinity) { const l = limitsAt(best[k], bestTunnel[k], lv.formation + R[k]); upperA[k] = l.upper; lowerA[k] = l.lower; }
   }
   /**
    * How much the bridge's rules apply rather than the open track's: 1 nearer the bridge, 0 nearer
@@ -633,13 +729,14 @@ export function fitTerrain(cat: Catalog, srcIn: HeightGrid, wps: WorldPiece[], p
       let ku = 1, kl = 1;
       if (r > 0 && d > flatHalf && up - hiV < kMax) { slope(idx); ku = roundAt(upperA, idx); }
       if (r > 0 && d > flatHalf && !(dT < d) && loV - lo < kMax) { slope(idx); kl = roundAt(lowerA, idx); }
-      hOpen = mix(clampOpen(g, d, dT, up, lo, ku, kl), clampOpen(base, d, dT, up, lo, ku, kl) + det, texture(d - flatHalf));
+      const F = lv.formation + R[idx];
+      hOpen = mix(clampOpen(g, d, dT, up, lo, F, ku, kl), clampOpen(base, d, dT, up, lo, F, ku, kl) + det, texture(d - flatHalf));
     }
     const wB = bridgeWeight(d, dB);
     if (wB <= 0) { out.h[idx] = hOpen; continue; }
     let kc = 1;
     if (r > 0 && capA[idx] - hiV < kMax) { slope(idx); kc = roundAt(capA, idx); }
-    const hBridge = mix(clampBridge(g, dB, kc), clampBridge(base, dB, kc) + det, texture(dB - bridgeHalf));
+    const hBridge = mix(clampBridge(g, idx, kc), clampBridge(base, idx, kc) + det, texture(dB - bridgeHalf));
     out.h[idx] = mix(hOpen, hBridge, wB);
   }
   // Re-level the scenery areas over the fitted ground so the track's cut banks don't slice through a
@@ -653,12 +750,12 @@ export function fitTerrain(cat: Catalog, srcIn: HeightGrid, wps: WorldPiece[], p
       if (re.h[idx] === out.h[idx]) continue;
       const d = best[idx], dT = bestTunnel[idx], dB = bestBridge ? bestBridge[idx] : Infinity;
       if (d <= flatHalf + out.cell || dT <= flatHalf + out.cell) continue;
-      const roof = portalHold(d, dT);
+      const roof = portalHold(d, dT, R[idx]);
       const wB = bridgeWeight(d, dB);
-      out.h[idx] = wB > 0 ? mix(Math.max(re.h[idx], roof), Math.min(re.h[idx], underCap(dB)), wB) : Math.max(re.h[idx], roof);
+      out.h[idx] = wB > 0 ? mix(Math.max(re.h[idx], roof), Math.min(re.h[idx], capA[idx]), wB) : Math.max(re.h[idx], roof);
     }
   }
-  return { grid: out, samples, runs, levels: lv, centrelines, tunnelLines, bridgeLines, bridges: bridgeRuns, roadGrades, roadBridges };
+  return { grid: out, samples, runs, levels: lv, centrelines, tunnelLines, bridgeLines, bridges: bridgeRuns, roadGrades, roadBridges, rise, riseGrid: rg };
 }
 
 function pointIn(poly: Vec2[], x: number, y: number): boolean {

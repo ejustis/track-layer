@@ -3,7 +3,8 @@ import { makeGrid, sample, slopeAt } from '../src/terrain/heightgrid';
 import { applyAreas, roadProfile, roadEarthworks, ROAD_MAX_GRADE } from '../src/scenery/flatten';
 import { Area, newArea, corridor, areaOutline, areaSize, projectOnPolyline, offsetPolyline, roadLine, roundCorners, signedArea } from '../src/scenery/areas';
 import { areaIssues, polygonsOverlap, coverage } from '../src/scenery/checks';
-import { fitTerrain, defaultFit, levelsFor } from '../src/terrain/fit';
+import { fitTerrain, levelsFor } from '../src/terrain/fit';
+import { flatFit } from './helpers';
 import { getCatalog } from '../src/catalog/catalog';
 import { placeAt, worldPieces } from '../src/track/layout';
 import type { Vec2 } from '../src/core';
@@ -65,7 +66,7 @@ describe('area flattening', () => {
   });
   it('lets the track bed win over an area', () => {
     const g = makeGrid(600, 300, 2, 0, 0, 30);
-    const fit = defaultFit(N);
+    const fit = flatFit(N);
     const lv = levelsFor(N, fit);
     const track = worldPieces(N, { pieces: [placeAt(N, 'S248', { x: 176, y: 150, h: 0 })] });
     const area = { ...newArea('b', 'building', rect(250, 120, 330, 260), 160, 1), level: 40 };
@@ -121,7 +122,7 @@ describe('roads over big height changes', () => {
 });
 
 describe('roads and the track fit', () => {
-  const fit = defaultFit(N), lv = levelsFor(N, fit);
+  const fit = flatFit(N), lv = levelsFor(N, fit);
   /** High plateau (60 mm) with an east-west track along y = 100. */
   const plateau = () => makeGrid(700, 400, 2, 0, 0, 60);
   const track = () => worldPieces(N, { pieces: [placeAt(N, 'S248', { x: 100, y: 100, h: 0 }), placeAt(N, 'S248', { x: 348, y: 100, h: 0 })] });

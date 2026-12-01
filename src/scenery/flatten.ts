@@ -1,4 +1,5 @@
 import type { Vec2 } from '../core';
+import type { BridgeStyle } from '../terrain/fit';
 import { HeightGrid, cloneGrid, sample, groundDetail, linePass } from '../terrain/heightgrid';
 import { distanceField } from '../terrain/distance';
 import { Area, WATER_DROP, corridor, offsetPolyline, polylineLength, projectOnPolyline, roadLine, areaPath, isRoad, isRiver, riverDepth, riverFallMin, riverFallGrade, insetOf, dishShape, bedProfile } from './areas';
@@ -9,7 +10,12 @@ import { roadJunctions } from './junctions';
  * Where the track is, so roads can meet it at a level crossing: road stations within `halfWidth` of a
  * track centre line are pinned to `level` (the track formation) and the grade leads up to them.
  */
-export interface TrackPins { points: Vec2[]; halfWidth: number; level: number }
+export interface TrackPins {
+  points: Vec2[]; halfWidth: number; level: number;
+  /** Per-point levels (the track on a grade); `level` where unset. */
+  levels?: number[];
+}
+const pinAt = (c: TrackPins, k: number) => c.levels?.[k] ?? c.level;
 /** Several groups of pins (track crossings, road junctions), each with its own level. */
 export type Pins = TrackPins | TrackPins[];
 const pinList = (p?: Pins): TrackPins[] => (!p ? [] : Array.isArray(p) ? p : [p]);
@@ -162,7 +168,7 @@ export function plotLevel(ref: HeightGrid, a: Area, caps?: Pins): number {
   // small plots may fall between grid nodes: sample the ground at the corners instead
   if (!within.length) for (const [x, y] of poly) within.push(sample(ref, x, y));
   let level = median(within) - (a.kind === 'water' ? WATER_DROP : 0);
-  if (a.kind === 'water') for (const c of pinList(caps)) if (c.points.some((p) => inside(poly, p[0], p[1]) || distToPoly(poly, p) < c.halfWidth)) level = Math.min(level, c.level);
+  if (a.kind === 'water') for (const c of pinList(caps)) c.points.forEach((p, k) => { if (inside(poly, p[0], p[1]) || distToPoly(poly, p) < c.halfWidth) level = Math.min(level, pinAt(c, k)); });
   return level;
 }
 
@@ -280,7 +286,7 @@ function pinToTrack(a: Area, s: number[], z: number[], gr: number, groups: Track
     if (!g.points.length) continue;
     const r2 = g.halfWidth * g.halfWidth;
     at.forEach(([x, y], k) => {
-      for (const p of g.points) { const d2 = (p[0] - x) ** 2 + (p[1] - y) ** 2; if (d2 < r2 && d2 < best[k]) { best[k] = d2; lvl[k] = g.level; } }
+      g.points.forEach((p, m) => { const d2 = (p[0] - x) ** 2 + (p[1] - y) ** 2; if (d2 < r2 && d2 < best[k]) { best[k] = d2; lvl[k] = pinAt(g, m); } });
     });
   }
   const P = lvl.map((v, k) => (v === undefined ? -1 : k)).filter((k) => k >= 0);
@@ -367,7 +373,7 @@ export function riverProfile(g: HeightGrid, a: Area, step: number, caps?: Pins, 
   for (const c of pinList(caps)) {
     if (!c.points.length) continue;
     const half = corridor(a, ratio).road / 2 + c.halfWidth, r2 = half * half;
-    at.forEach(([x, y], k) => { if (c.points.some((p) => (p[0] - x) ** 2 + (p[1] - y) ** 2 < r2)) raw[k] = Math.min(raw[k], c.level); });
+    at.forEach(([x, y], k) => { c.points.forEach((p, m) => { if ((p[0] - x) ** 2 + (p[1] - y) ** 2 < r2) raw[k] = Math.min(raw[k], pinAt(c, m)); }); });
   }
   body.forEach((b, k) => { if (Number.isFinite(b.level)) raw[k] = b.level; });
   const order = dir === 1 ? [...raw.keys()] : [...raw.keys()].reverse();
@@ -496,7 +502,7 @@ const waterCache = new WeakMap<HeightGrid, { key: string; val: ReturnType<typeof
 /** waterLevels for the views, remembered for the same ground and the same water areas. */
 export function waterLevelsCached(ref: HeightGrid, areas: Area[], ratio: number, step: number, caps?: Pins): ReturnType<typeof waterLevels> {
   const water = areas.filter((a) => a.kind === 'water' || a.kind === 'river');
-  const capKey = pinList(caps).map((c) => `${c.level}:${c.halfWidth}:${c.points.length}:${c.points.reduce((t, p) => t + p[0] * 1.3 + p[1], 0).toFixed(2)}`).join('|') || '-';
+  const capKey = pinList(caps).map((c) => `${c.level}:${c.halfWidth}:${c.points.length}:${c.points.reduce((t, p) => t + p[0] * 1.3 + p[1], 0).toFixed(2)}:${(c.levels ?? []).reduce((t, v, k) => t + v * ((k % 7) + 1), 0).toFixed(3)}`).join('|') || '-';
   const key = `${ratio}:${step}:${capKey}:${JSON.stringify(water)}`;
   const hit = waterCache.get(ref);
   if (hit && hit.key === key) return hit.val;
@@ -716,10 +722,16 @@ export function fallRecesses(prof: RiverProfile, depth: number): { from: number;
 }
 
 /** Sizes for road bridge decks (the Fit tab's bridge settings, or N-scale defaults scaled). */
-export interface RoadBridgeSettings { deck: number; clearance: number; bearing: number; parapet: number; parapetHeight: number; /** longest span without a pier */ span: number; /** pier thickness along the road */ pier: number }
+export interface RoadBridgeSettings {
+  deck: number; clearance: number; bearing: number; parapet: number; parapetHeight: number; /** longest span without a pier */ span: number; /** pier thickness along the road */ pier: number;
+  /** Style for roads that don't set their own (default girder). */
+  style?: BridgeStyle;
+  /** Depth of the girders under a girder bridge's deck. */
+  girderDepth?: number;
+}
 export function roadBridgeDefaults(ratio = 160): RoadBridgeSettings {
   const k = 160 / ratio;
-  return { deck: 3.5 * k, clearance: 3 * k, bearing: 9 * k, parapet: 1.6 * k, parapetHeight: 3 * k, span: 130 * k, pier: 16 * k };
+  return { deck: 3.5 * k, clearance: 3 * k, bearing: 9 * k, parapet: 1.6 * k, parapetHeight: 3 * k, span: 130 * k, pier: 16 * k, style: 'girder', girderDepth: 5 * k };
 }
 
 /** A road carried over water on a printed deck. */
@@ -735,6 +747,8 @@ export interface RoadBridge {
   /** Deck half-widths either side of the centre line (the road's corridor, sidewalks included). */
   left: number; right: number;
   deck: number; parapet: number; parapetHeight: number; clearance: number;
+  /** How it's built, and how deep its structure reaches under the deck (girders). */
+  style: BridgeStyle; depth: number;
   /**
    * Piers under a span longer than the longest span: distance along the deck line, where, which way
    * the road runs there, and the deck's top height there. The deck splits over each one.
@@ -767,7 +781,9 @@ function findRoadBridges(ref: HeightGrid, areas: Area[], profiles: Map<string, {
       return [-c.right, 0, c.left].some((o) => wetAt(x + nx * o, y + ny * o));
     });
     if (!wet.some(Boolean)) continue;
-    const abut = half * 0.5 + (bs.deck + bs.clearance + sink) / Math.max(tanB, 0.1) + blend / 2 + cell;
+    const style: BridgeStyle = a.bridgeStyle ?? bs.style ?? 'girder';
+    const depth = style === 'girder' ? bs.girderDepth ?? 0 : 0;
+    const abut = half * 0.5 + (bs.deck + depth + bs.clearance + sink) / Math.max(tanB, 0.1) + blend / 2 + cell;
     // spans: wet runs grown by the run-up, joined where they come close
     const runs: [number, number][] = [];
     for (let k = 0; k < wet.length; k++) {
@@ -794,8 +810,8 @@ function findRoadBridges(ref: HeightGrid, areas: Area[], profiles: Map<string, {
       }
       out.push({
         road: a.id, name: a.name, s0, s1, start: a0, line: ss.map((t) => stationPoint(line, t)), top, left: c.left, right: c.right,
-        deck: bs.deck, parapet: bs.parapet, parapetHeight: bs.parapetHeight, clearance: bs.clearance, piers, pierThickness: bs.pier,
-        caps: { points: spanPts, halfWidth: half + 2, level: Math.min(...top) - bs.deck - bs.clearance },
+        deck: bs.deck, parapet: bs.parapet, parapetHeight: bs.parapetHeight, clearance: bs.clearance, piers, pierThickness: bs.pier, style, depth,
+        caps: { points: spanPts, halfWidth: half + 2, level: Math.min(...top) - bs.deck - depth - bs.clearance },
       });
     }
   }
@@ -818,7 +834,7 @@ function cutUnderDeck(g: HeightGrid, rb: RoadBridge, tanB: number) {
   const cum = [0];
   for (let k = 1; k < rb.line.length; k++) cum.push(cum[k - 1] + Math.hypot(rb.line[k][0] - rb.line[k - 1][0], rb.line[k][1] - rb.line[k - 1][1]));
   const spanFrom = rb.s0 - rb.start, spanTo = rb.s1 - rb.start;
-  const under = (t: number) => interp({ s: cum, z: rb.top }, t) - rb.deck - rb.clearance;
+  const under = (t: number) => interp({ s: cum, z: rb.top }, t) - rb.deck - (rb.depth ?? 0) - rb.clearance;
   for (let j = j0; j <= j1; j++) for (let i = i0; i <= i1; i++) {
     const x = g.x0 + i * g.cell, y = g.y0 + j * g.cell;
     const pr = projectOnPolyline(rb.line, x, y);
