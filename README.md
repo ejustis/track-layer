@@ -8,7 +8,7 @@ See [DECISIONS.md](DECISIONS.md) for the design decisions made while implementin
 Not sure where to start? Open one of the demo layouts on the Project tab.
 
 1. **Board**: enter the board's size and corner styles, or upload an STL/3MF/SVG/DXF of it.
-2. **Terrain**: generate it, load a PNG heightmap or a GeoTIFF, or start flat. Touch it up with brushes.
+2. **Terrain**: generate it (rolling hills, or desert with basin floors, rock terraces and dry washes), load a PNG heightmap or a GeoTIFF, or start flat. Touch it up with brushes.
 3. **Track**: enter your inventory (Kato part numbers), then place pieces by hand, let the solver find a loop, or both.
 4. **Fit**: preview the track bed, cuts, embankments, tunnels and bridges (track over a river or lake becomes a bridge; add bridges over dry ground too). The track climbs gently with the ground (0–3 % grade), and bridges can be girder, truss, trestle or viaduct.
 5. **Models**: add your own STL/3MF/OBJ models or built-in shapes, as additive or subtractive.

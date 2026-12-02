@@ -18,6 +18,7 @@ import { uid, Vec3, dist, distToSegment, Vec2 } from '../core';
 import { AREA_KINDS, AreaKind } from '../scenery/areas';
 import type { PlacedModel, ModelShape, JointStyle, FixingStyle } from '../project/types';
 import { sample } from '../terrain/heightgrid';
+import { desertNoise, defaultNoise } from '../terrain/noise';
 import { levelsFor, defaultFit, defaultBankBlend, bridgeSettings, TunnelObject, BridgeObject, BridgeStyle, BRIDGE_STYLES, bridgeStyleOf, underDeckFor } from '../terrain/fit';
 import { MAX_GRADE_LIMIT, MAX_JOINT_BREAK, steepestTrackGrade } from '../terrain/grade';
 import { worldPieces as worldPiecesOf } from '../track/layout';
@@ -310,8 +311,19 @@ export class Panels {
         sliderRow('Ridges', n.ridge, 0, 1, 0.05, (v) => set((q) => { q.noise.ridge = v; })),
         sliderRow('Mountain mask', n.mountainMask, 0, 1, 0.05, (v) => set((q) => { q.noise.mountainMask = v; })),
         sliderRow('Octaves', n.octaves, 1, 8, 1, (v) => set((q) => { q.noise.octaves = v; })),
+        h3('Desert'),
+        el('div', { class: 'btns' },
+          btn('Desert preset', () => set((q) => { q.noise = { ...desertNoise(q.noise.seed) }; q.palette = 'desert'; }), '', 'Broad flat basins, stepped rock slopes and dry washes, in desert colours (like northern Arizona). Add plateaus, mesas and buttes on the Scenery tab.'),
+          btn('Rolling hills preset', () => set((q) => { q.noise = { ...defaultNoise, seed: q.noise.seed }; q.palette = undefined; }))),
+        sliderRow('Basin floors', n.basin ?? 0, 0, 1, 0.05, (v) => set((q) => { q.noise.basin = v || undefined; })),
+        hint('Presses the low ground flat into broad basin floors, leaving the high ground standing.'),
+        numRow('Rock terraces', n.terrace ?? 0, (v) => set((q) => { q.noise.terrace = v > 0 ? Math.min(40, v) : undefined; }), { unit: 'mm', hint: 'Slopes erode into steps along the rock strata, this tall. 0 for none.' }),
+        (n.terrace ?? 0) > 0 ? sliderRow('Terrace sharpness', n.terraceSharp ?? 0.6, 0, 1, 0.05, (v) => set((q) => { q.noise.terraceSharp = v; })) : null,
+        sliderRow('Dry washes', n.washes ?? 0, 0, 1, 0.05, (v) => set((q) => { q.noise.washes = v || undefined; })),
+        hint('Narrow, flat-bottomed dry stream beds (arroyos) winding across the low ground.'),
       );
     }
+    out.push(selRow<'temperate' | 'desert'>('Colours', t.palette ?? 'temperate', [['temperate', 'Green country'], ['desert', 'Desert sand and red rock']], (v) => set((q) => { q.palette = v === 'temperate' ? undefined : v; }), 'How the terrain is coloured in the plan and the 3D view (the print is one colour).'));
     if (t.source === 'heightmap') {
       out.push(el('div', { class: 'btns' }, btn('Load PNG / GeoTIFF…', () => this.importHeightmap(), 'primary')),
         hint('Hand-made: 8- or 16-bit greyscale PNG (white = high). Real-world: a GeoTIFF from SRTM, USGS 3DEP or similar, already cropped to the area.'));
@@ -561,7 +573,7 @@ export class Panels {
       numRow('Longest span', bs.span, (v) => set((q) => { q.bridgeSpan = Math.max(40, v); }), { unit: 'mm', hint: 'Longer bridges stand on piers, printed with the tiles; the deck splits over each pier.' }),
       el('div', { class: 'muted' }, `Deck ${(2 * lv.deckHalfWidth).toFixed(0)} mm wide, underside ${lv.deckBottom.toFixed(1)} mm above the board; water under it at most ${underDeckFor(app.cat, f, lv, bridgeStyleOf(f)).toFixed(1)} mm${bridgeStyleOf(f) === 'girder' ? ` (the girders reach ${bs.girderDepth} mm below the deck)` : ''}. On a grade these heights rise with the track.`),
     );
-    if (underDeckFor(app.cat, f, lv, bridgeStyleOf(f)) < 2) out.push(el('div', { class: 'warn' }, 'There is almost no room under the deck: raise "Ground level at the track", or make the deck thinner or the clearance smaller.'));
+    if (underDeckFor(app.cat, f, lv, bridgeStyleOf(f)) < app.project.print.minFloor + 1) out.push(el('div', { class: 'warn' }, 'There is almost no room under the deck: raise "Ground level at the track", or make the deck thinner or the clearance smaller.'));
     return out;
   }
 

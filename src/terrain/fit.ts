@@ -230,7 +230,7 @@ export function levelsFor(cat: Catalog, p: FitParams): Levels {
  * markers, the Scenery tab): every bit of track not forced into a tunnel or an open cut, with the
  * water held below the deck there. The fit uses the same rule on its own sample points.
  */
-export function bridgeCaps(cat: Catalog, wps: WorldPiece[], p: FitParams, tunnels: TunnelObject[] = [], bridges: BridgeObject[] = [], rise: RiseProfile = flatRise(wps)): TrackPins {
+export function bridgeCaps(cat: Catalog, wps: WorldPiece[], p: FitParams, tunnels: TunnelObject[] = [], bridges: BridgeObject[] = [], rise: RiseProfile = flatRise(wps), floor = 2): TrackPins {
   const lv = levelsFor(cat, p), points: Vec2[] = [], levels: number[] = [];
   wps.forEach((wp, k) => {
     const sec = wp.placed.section;
@@ -240,7 +240,7 @@ export function bridgeCaps(cat: Catalog, wps: WorldPiece[], p: FitParams, tunnel
       s.forEach((q, i) => {
         if (tunnels.some((t) => insideTunnel(t, q.x, q.y) <= 1)) return;
         points.push([q.x, q.y]);
-        levels.push(capLevel(cat, p, lv, bridges, q.x, q.y) + riseOnPath(rise, k, pi, i / Math.max(1, s.length - 1)));
+        levels.push(Math.max(floor, capLevel(cat, p, lv, bridges, q.x, q.y) + riseOnPath(rise, k, pi, i / Math.max(1, s.length - 1))));
       });
     });
   });
@@ -343,7 +343,8 @@ function erodeSet(adj: { to: number; w: number }[][], set: boolean[], r: number)
  * Fit the terrain to a flat layout: classify tunnel vs cut, flatten the formation,
  * and blend banks (cuts) and embankments at the bank angle.
  */
-export function fitTerrain(cat: Catalog, srcIn: HeightGrid, wps: WorldPiece[], p: FitParams, tunnels: TunnelObject[] = [], areas: Area[] = [], bridges: BridgeObject[] = []): FitResult {
+/** `floor`: the print's minimum floor; nothing the fit cuts goes below it (beds and the ground under bridges give way). */
+export function fitTerrain(cat: Catalog, srcIn: HeightGrid, wps: WorldPiece[], p: FitParams, tunnels: TunnelObject[] = [], areas: Area[] = [], bridges: BridgeObject[] = [], floor = 2): FitResult {
   const lv = levelsFor(cat, p);
   const step = Math.max(1, srcIn.cell);
   const { nodes, adj, centrelines, lineNodes } = buildGraph(wps, step * 2);
@@ -371,12 +372,12 @@ export function fitTerrain(cat: Catalog, srcIn: HeightGrid, wps: WorldPiece[], p
   const capIdx = nodes.map((_, i) => i).filter((i) => !forcedTunnel(i) && section(i) !== 'cut');
   const caps: TrackPins = {
     points: capIdx.map((i) => [nodes[i].x, nodes[i].y] as Vec2), halfWidth: lv.deckHalfWidth + 2, level: underDeckFor(cat, p, lv, bridgeStyleOf(p)),
-    levels: capIdx.map((i) => capLevel(cat, p, lv, bridges, nodes[i].x, nodes[i].y) + nodeRise[i]),
+    levels: capIdx.map((i) => Math.max(floor, capLevel(cat, p, lv, bridges, nodes[i].x, nodes[i].y) + nodeRise[i])),
   };
   // the natural ground's fine texture, kept on scenery banks before and after the fit
   const detailIn = areas.length ? groundDetail(srcIn) : undefined;
   const roadBridgeSizes = (() => { const b = bridgeSettings(cat, p); return { deck: b.deck, clearance: b.clearance, bearing: b.bearing, parapet: b.parapet, parapetHeight: b.parapetHeight, span: b.span, pier: b.pier, style: bridgeStyleOf(p), girderDepth: b.girderDepth }; })();
-  let src = areas.length ? applyAreas(srcIn, areas, areaBlend, cat.ratio, p.bankAngle, srcIn, pins, undefined, caps, detailIn, { bridge: roadBridgeSizes }) : srcIn;
+  let src = areas.length ? applyAreas(srcIn, areas, areaBlend, cat.ratio, p.bankAngle, srcIn, pins, undefined, caps, detailIn, { bridge: roadBridgeSizes, floor }) : srcIn;
   const needForTunnel = lv.boreTop + p.roofMin;
 
   // ground under each node: highest point across the roadbed width
@@ -616,7 +617,8 @@ export function fitTerrain(cat: Catalog, srcIn: HeightGrid, wps: WorldPiece[], p
       const d = dS[k];
       if (!Number.isFinite(d)) continue;
       if (d < bestBridge[k]) bestBridge[k] = d;
-      const c = ud + R[k] + bankRise(d - bridgeHalf) * tanA;
+      // (never below the floor: with too little room under a deck the clearance gives way, and the build warns)
+      const c = Math.max(floor, ud + R[k] + bankRise(d - bridgeHalf) * tanA);
       if (!(capA[k] <= c)) { capA[k] = c; capBase[k] = ud + R[k]; }
     }
   }
@@ -737,7 +739,8 @@ export function fitTerrain(cat: Catalog, srcIn: HeightGrid, wps: WorldPiece[], p
     let kc = 1;
     if (r > 0 && capA[idx] - hiV < kMax) { slope(idx); kc = roundAt(capA, idx); }
     const hBridge = mix(clampBridge(g, idx, kc), clampBridge(base, idx, kc) + det, texture(dB - bridgeHalf));
-    out.h[idx] = mix(hOpen, hBridge, wB);
+    // (the rounding where banks meet the ground can dip a hair below the cap: never below the floor)
+    out.h[idx] = Math.max(Math.min(floor, hOpen), mix(hOpen, hBridge, wB));
   }
   // Re-level the scenery areas over the fitted ground so the track's cut banks don't slice through a
   // road or plot further out. The track bed and shoulders always stay as fitted, and the ground over
@@ -745,7 +748,7 @@ export function fitTerrain(cat: Catalog, srcIn: HeightGrid, wps: WorldPiece[], p
   const roadGrades: RoadGrade[] = [];
   const roadBridges: RoadBridge[] = [];
   if (areas.length) {
-    const re = applyAreas(out, areas, areaBlend, cat.ratio, p.bankAngle, srcIn, pinsFor((i) => !tunnel[i] && !bridge[i]), roadGrades, caps, detailIn, { bridge: roadBridgeSizes, bridgesOut: roadBridges });
+    const re = applyAreas(out, areas, areaBlend, cat.ratio, p.bankAngle, srcIn, pinsFor((i) => !tunnel[i] && !bridge[i]), roadGrades, caps, detailIn, { bridge: roadBridgeSizes, bridgesOut: roadBridges, floor });
     for (let idx = 0; idx < out.h.length; idx++) {
       if (re.h[idx] === out.h[idx]) continue;
       const d = best[idx], dT = bestTunnel[idx], dB = bestBridge ? bestBridge[idx] : Infinity;

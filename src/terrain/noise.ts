@@ -10,7 +10,21 @@ export interface NoiseParams {
   roughness: number;    // 0..1 persistence
   ridge: number;        // 0..1 blend of ridged noise
   mountainMask: number; // 0..1: 0 = everywhere, 1 = mountains only where the low-frequency mask is high
+  /** Desert: 0..1, how much the low ground is flattened into broad basin floors. */
+  basin?: number;
+  /** Desert: height of the rock strata the slopes erode into as terraces (mm; 0 or unset = none). */
+  terrace?: number;
+  /** Desert: 0..1, how sharp the terraces are (0 = barely there, 1 = flat treads and steep risers). */
+  terraceSharp?: number;
+  /** Desert: 0..1, dry washes (arroyos) winding across the low ground: how many and how deep. */
+  washes?: number;
 }
+
+/** A desert starting point: broad flat basins, stepped rock slopes and dry washes (like northern Arizona). */
+export const desertNoise = (seed = 7): NoiseParams => ({
+  seed, maxHeight: 28, baseHeight: 10, scale: 520, octaves: 5, roughness: 0.45, ridge: 0.2, mountainMask: 0.55,
+  basin: 0.65, terrace: 4, terraceSharp: 0.7, washes: 0.6,
+});
 
 export const defaultNoise: NoiseParams = {
   seed: 1, maxHeight: 60, baseHeight: 8, scale: 350, octaves: 5, roughness: 0.5, ridge: 0.3, mountainMask: 0.5,
@@ -70,5 +84,49 @@ export function generateTerrain(width: number, length: number, cell: number, p: 
   }
   const span = max - min || 1;
   for (let k = 0; k < vals.length; k++) g.h[k] = p.baseHeight + ((vals[k] - min) / span) * p.maxHeight;
+  if (p.basin || p.terrace || p.washes) desertShape(g, p, (k) => (vals[k] - min) / span);
   return g;
+}
+
+/**
+ * Desert shaping, on the generated heights: broad flat basin floors (low ground pressed flat), dry
+ * washes winding across the basins (narrow flat-bottomed channels, deepest on the lowest ground), and
+ * slopes eroded into terraces along the rock strata (flat treads, steep risers). Each is off when its
+ * setting is 0 or unset, so other terrain is unchanged.
+ */
+function desertShape(g: HeightGrid, p: NoiseParams, norm: (k: number) => number) {
+  const basin = Math.max(0, Math.min(1, p.basin ?? 0)), band = Math.max(0, p.terrace ?? 0), sharp = Math.max(0, Math.min(1, p.terraceSharp ?? 0.6));
+  const washes = Math.max(0, Math.min(1, p.washes ?? 0));
+  const wn = makeNoise2(p.seed + 3301), wm = makeNoise2(p.seed + 977);
+  const depth = washes * Math.min(4, 0.12 * p.maxHeight + 1), width = 0.025 + 0.035 * washes;
+  // a terrace: the fractional part of each band becomes a flat tread then a steep riser
+  const riser = 1 - 0.85 * sharp;
+  const step = (h: number) => {
+    const q = (h - p.baseHeight) / band, fl = Math.floor(q), fr = q - fl;
+    const t = Math.max(0, Math.min(1, (fr - (1 - riser)) / riser));
+    return p.baseHeight + (fl + t * t * (3 - 2 * t)) * band;
+  };
+  for (let j = 0; j < g.ny; j++) for (let i = 0; i < g.nx; i++) {
+    const k = j * g.nx + i, x = (i * g.cell) / p.scale, y = (j * g.cell) / p.scale;
+    // (clamped: float32 rounding can leave the lowest point a hair below 0, and a fractional power of that is NaN)
+    let hn = Math.max(0, Math.min(1, norm(k)));
+    // basins: low ground pressed towards the floor, high ground kept
+    if (basin > 0) hn = Math.pow(hn, 1 + 3 * basin);
+    let h = p.baseHeight + hn * p.maxHeight;
+    if (band > 0.2) {
+      // terraces fade in above the basin floor, so the floor itself stays smooth
+      const w = smoothstep(0.04, 0.2, hn);
+      h = h + (step(h) - h) * w;
+    }
+    if (washes > 0) {
+      // a wash where a winding noise line crosses zero, kept to the low ground, with a flat sandy bottom
+      const v = wn(x * 2.2 + 0.6 * wm(x * 0.7, y * 0.7), y * 2.2);
+      const c = 1 - Math.abs(v) / width;
+      if (c > 0) {
+        const low = 1 - smoothstep(0.05, 0.4, hn);
+        h -= depth * low * Math.min(1, c * 2.2) ** 0.6;
+      }
+    }
+    g.h[k] = Math.max(0, h);
+  }
 }

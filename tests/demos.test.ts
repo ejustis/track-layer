@@ -22,5 +22,9 @@ describe('demo layouts', () => {
     const fit = fitTerrain(cat, projectTerrain(p, new Map(), board, 4), worldPieces(cat, p.layout), p.fit, p.tunnels, p.areas, p.bridges);
     console.log(d.name, 'bridges', fit.bridges.map((b) => `${b.length.toFixed(0)}${b.water ? 'w' : ''}/${b.piers.length}`).join(' '), 'tunnels', fit.runs.map((r) => r.length.toFixed(0)).join(' '));
     expect(fit.bridges.length).toBeGreaterThanOrEqual(1);
+    // nothing printed thinner than the minimum floor (river beds, insets, the ground under bridges)
+    let lowest = Infinity;
+    for (const v of fit.grid.h) lowest = Math.min(lowest, v);
+    expect(lowest).toBeGreaterThanOrEqual(p.print.minFloor - 0.01);
   }, 60000);
 });

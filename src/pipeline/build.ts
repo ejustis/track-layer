@@ -4,7 +4,7 @@ import { Vec2, Vec3, Polygon, bbox, pointInRings } from '../core';
 import { getCatalog, Scale } from '../catalog/catalog';
 import { Layout, worldPieces, railJoints } from '../track/layout';
 import { HeightGrid, sample, erode, gridRange, makeGrid } from '../terrain/heightgrid';
-import { fitTerrain, FitParams, FitResult, TunnelObject, BridgeObject, bridgeSettings } from '../terrain/fit';
+import { fitTerrain, FitParams, FitResult, TunnelObject, BridgeObject, bridgeSettings, underDeckFor } from '../terrain/fit';
 import { distanceField } from '../terrain/distance';
 import { riseAt, MAX_JOINT_BREAK } from '../terrain/grade';
 import { trackBridges, roadBridgesStyled, deckPieces, deckHulls, supportHulls, pocketHulls, STYLE_NAMES, StyledBridge, Hull, cumLength, frameAt } from './bridgestyles';
@@ -202,9 +202,25 @@ export async function buildParts(wasm: ManifoldToplevel, input: BuildInput, prog
   const { print, printer, joints: J, fixing: FX, lids: LIDS } = input;
   progress('Fitting terrain to track', 0.02);
   const wps = worldPieces(cat, input.layout);
-  const fit = time('fitTerrain', () => fitTerrain(cat, input.terrain, wps, input.fit, input.tunnels ?? [], input.areas ?? [], input.bridges ?? []));
+  const fit = time('fitTerrain', () => fitTerrain(cat, input.terrain, wps, input.fit, input.tunnels ?? [], input.areas ?? [], input.bridges ?? [], print.minFloor));
   const lv = fit.levels;
   const grid = fit.grid;
+  // a bridge whose underside leaves less room than the floor needs: the water and ground under it can't
+  // go low enough, so they stop at the floor and the clearance is less than asked for
+  for (const b of fit.bridges) {
+    const low = underDeckFor(cat, input.fit, lv, b.style) + Math.min(0, ...b.deckRise.flat());
+    if (low < print.minFloor + 1) {
+      warnings.push(`${roomText(low)} under a ${b.style} bridge${b.water ? ' over water' : ''}: the ground and water under it stop at the minimum floor (${print.minFloor} mm), so it has less clearance than set. Raise "Ground level at the track", lower the bridge clearance${b.style === 'girder' ? ', or use a style without girders under the deck' : ''}.`);
+      break;
+    }
+  }
+  for (const rb of fit.roadBridges ?? []) {
+    const low = Math.min(...rb.top) - rb.deck - (rb.depth ?? 0) - rb.clearance;
+    if (low < print.minFloor + 1) {
+      warnings.push(`${roomText(low)} under the bridge carrying ${rb.name}: the ground and water under it stop at the minimum floor (${print.minFloor} mm), so it has less clearance than set. Lower the bridge clearance (Fit tab)${rb.style === 'girder' ? ', or give it a style without girders under the deck' : ''}.`);
+      break;
+    }
+  }
   if (fit.rise.worstBreak > MAX_JOINT_BREAK + 1e-4) warnings.push(`The track's grade changes by ${(fit.rise.worstBreak * 100).toFixed(1)}% at a rail joint (more than ${(MAX_JOINT_BREAK * 100).toFixed(0)}%); lower the steepest grade or smooth the ground there`);
   const roadHW = C.roadbedWidth / 2;
   const allTrackPts = densify(fit.centrelines, grid.cell);
@@ -739,6 +755,11 @@ export async function buildParts(wasm: ManifoldToplevel, input: BuildInput, prog
   progress('Done', 1);
   boardCS.delete();
   return { parts, tiling, fit: fitOut, fittedGrid: grid, joints: jointFeatures, fixings: TF ? [] : fixings, hardware: TF ? jointHardware(jointFeatures, J) : hardware, lidTiles, separateModels, warnings, testFit: testInfo };
+}
+
+/** How much room a bridge leaves above the board for the ground and water under it, in words. */
+function roomText(low: number): string {
+  return low < 0 ? `The clearance asked for would put the ground ${(-low).toFixed(1)} mm below the board` : `There is only ${low.toFixed(1)} mm above the board`;
 }
 
 /** Count lid register pins across all lid parts and update the hardware list and the pin part's quantity. */

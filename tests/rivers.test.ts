@@ -157,14 +157,41 @@ describe('waterfalls', () => {
     const r = { ...river(), inset: 12, erosion: false }; // (no texture: measuring the slot's shape)
     const f = waterLevels(cliff(), [r], 160, 2).rivers.get('r')!.falls[0];
     const out = applyAreas(cliff(), [r], 30);
-    const dish = 12 - 3; // the bed is the inset below the banks, the water 3 mm below them
+    const dish = 12 - 1.5; // the bed is the inset below the banks, the water 1.5 mm below them
     // the river runs south (downhill): upstream of the lip is north (larger y)
     const atY = (dy: number) => sample(out, f.at[0], f.at[1] + dy);
     expect(atY(6)).toBeCloseTo(f.bottom - dish, 0); // inside the slot: down at the pool's bed
     expect(atY(20)).toBeGreaterThan(f.top - dish - 1); // beyond it: the river above the falls
-    // with no inset the face stays at the lip
+    // with no inset the face stays at the (horseshoe) lip: past its deepest set-back it's the river above the falls
     const flat = applyAreas(cliff(), [{ ...river(), inset: 0 }], 30);
-    expect(sample(flat, f.at[0], f.at[1] + 6)).toBeGreaterThan(f.top - 1);
+    expect(sample(flat, f.at[0], f.at[1] + 12)).toBeGreaterThan(f.top - 1);
+  });
+  it('look natural: a horseshoe lip, a steep tiered face and a plunge pool', async () => {
+    const { applyAreas, waterLevels, fallShape } = await import('../src/scenery/flatten');
+    const r = { ...river(), inset: 0, erosion: false };
+    const f = waterLevels(cliff(), [r], 160, 2).rivers.get('r')!.falls[0];
+    const half = 15, fs = fallShape(f, half);
+    // eroded back furthest in the middle; the same lip every time
+    expect(fs.back(0)).toBeGreaterThan(fs.back(0.95));
+    expect(fs.back(0.3)).toBe(fallShape(f, half).back(0.3));
+    // a steep face, not a wall: it takes a run, and drops all the way over it, never climbing
+    expect(fs.run).toBeGreaterThan(1);
+    let prev = 0;
+    for (let t = 0; t <= 1.0001; t += 0.02) { const v = fs.face(t); expect(v).toBeGreaterThanOrEqual(prev - 1e-9); prev = v; }
+    expect(fs.face(1)).toBeCloseTo(1, 6);
+    // a 20 mm fall drops in tiers: somewhere on the face a shelf (no drop over a stretch)
+    let shelf = false;
+    for (let t = 0.05; t < 0.95; t += 0.01) if (fs.face(t + 0.01) - fs.face(t) < 1e-9) shelf = true;
+    expect(shelf).toBe(true);
+    // in the ground: partway down the face there are heights between the top and the foot
+    const out = applyAreas(cliff(), [r], 30);
+    let mid = 0;
+    for (let dy = -fs.run - 2; dy <= fs.maxBack + 2; dy += 0.5) { const h = sample(out, f.at[0], f.at[1] + dy); if (h > f.bottom + 2 && h < f.top - 2) mid++; }
+    expect(mid).toBeGreaterThan(1);
+    // the plunge pool: the bed just below the face is lower than the bed further downstream
+    // (measured from the foot of the face in the middle of the river, which is set back by the horseshoe)
+    const below = (d: number) => sample(out, f.at[0], f.at[1] - (fs.run - fs.back(0)) - d);
+    expect(below(fs.poolLen * 0.2)).toBeLessThan(below(fs.poolLen + 15) - 1);
   });
   it('leave gentle rivers alone and can be turned off', () => {
     expect(riverProfile(slope(), river(), 2).falls.length).toBe(0);
@@ -256,17 +283,20 @@ describe('inset', () => {
     const r = { ...newArea('r', 'river', [[300, 290], [300, 10]], 160, 1), inset: 10, erosion: false };
     const z = waterLevels(g, [r], 160, 1).rivers.get('r')!.z[140];
     const out = applyAreas(g, [r], 30);
-    expect(sample(out, 300, 150)).toBeCloseTo(z - (10 - 3), 1); // middle: the inset below the banks
+    expect(sample(out, 300, 150)).toBeCloseTo(z - (10 - 1.5), 1); // middle: the inset below the banks (the water 1.5 mm below them)
     expect(sample(out, 314, 150)).toBeGreaterThan(sample(out, 305, 150));
   });
 });
 
 describe('default inset', () => {
-  it('insets water by about a third of its width, capped; roads not at all', async () => {
+  it('insets water by a fifth of its width, capped shallow for an epoxy pour; roads not at all', async () => {
     const { insetOf } = await import('../src/scenery/areas');
-    expect(insetOf({ ...newArea('r', 'river', [[0, 0], [100, 0]], 160, 1), width: 34 })).toBeCloseTo(12, 0);
-    expect(insetOf({ ...newArea('p', 'water', [[0, 0], [60, 0], [60, 40], [0, 40]], 160, 1), curve: undefined })).toBeCloseTo(14, 0); // 40 mm across
-    expect(insetOf({ ...newArea('p', 'water', [[0, 0], [400, 0], [400, 300], [0, 300]], 160, 1), curve: undefined })).toBe(20); // capped
+    expect(insetOf({ ...newArea('r', 'river', [[0, 0], [100, 0]], 160, 1), width: 26 })).toBeCloseTo(5.2, 1);
+    expect(insetOf({ ...newArea('r', 'river', [[0, 0], [100, 0]], 160, 1), width: 34 })).toBe(6); // capped
+    expect(insetOf({ ...newArea('p', 'water', [[0, 0], [20, 0], [20, 20], [0, 20]], 160, 1), curve: undefined })).toBeCloseTo(4, 0); // 20 mm across
+    expect(insetOf({ ...newArea('p', 'water', [[0, 0], [400, 0], [400, 300], [0, 300]], 160, 1), curve: undefined })).toBe(6); // capped
+    // HO: the cap scales
+    expect(insetOf({ ...newArea('p', 'water', [[0, 0], [400, 0], [400, 300], [0, 300]], 87, 1), curve: undefined }, 87)).toBeCloseTo(11, 0);
     expect(insetOf(newArea('x', 'road', [[0, 0], [100, 0]], 160, 1))).toBe(0);
   });
 });
@@ -363,5 +393,24 @@ describe('bed shape and erosion', () => {
       diff = Math.max(diff, Math.abs(sample(a, x, y) - sample(plain, x, y)));
     }
     expect(diff).toBeGreaterThan(0.5);
+  });
+});
+
+describe('the printed floor', () => {
+  it('a deep river bed under a low bridge stops at the minimum floor', async () => {
+    const { applyAreas } = await import('../src/scenery/flatten');
+    const g = makeGrid(600, 300, 1, 0, 0, 20);
+    const r = { ...newArea('r', 'river', [[300, 290], [300, 10]], 160, 1), inset: 30, erosion: false };
+    // the water held 3 mm above the board (as under a low bridge deck), a 30 mm inset asked for
+    const caps = { points: [[300, 150]] as [number, number][], halfWidth: 40, level: 3 };
+    const out = applyAreas(g, [r], 30, 160, 40, g, undefined, undefined, caps, undefined, { floor: 2 });
+    let lowest = Infinity;
+    for (const v of out.h) lowest = Math.min(lowest, v);
+    expect(lowest).toBeGreaterThanOrEqual(2 - 1e-6);
+    // without the floor it would have gone below the board
+    const raw = applyAreas(g, [r], 30, 160, 40, g, undefined, undefined, caps);
+    let rawLowest = Infinity;
+    for (const v of raw.h) rawLowest = Math.min(rawLowest, v);
+    expect(rawLowest).toBeLessThan(0);
   });
 });

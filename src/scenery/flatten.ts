@@ -1,8 +1,8 @@
 import type { Vec2 } from '../core';
 import type { BridgeStyle } from '../terrain/fit';
-import { HeightGrid, cloneGrid, sample, groundDetail, linePass } from '../terrain/heightgrid';
+import { HeightGrid, cloneGrid, sample, groundDetail, linePass, DETAIL_RADIUS } from '../terrain/heightgrid';
 import { distanceField } from '../terrain/distance';
-import { Area, WATER_DROP, corridor, offsetPolyline, polylineLength, projectOnPolyline, roadLine, areaPath, isRoad, isRiver, riverDepth, riverFallMin, riverFallGrade, insetOf, dishShape, bedProfile } from './areas';
+import { Area, WATER_DROP, corridor, offsetPolyline, polylineLength, projectOnPolyline, roadLine, areaPath, isRoad, isRiver, isTrail, riverDepth, riverFallMin, riverFallGrade, insetOf, fixedLevel, hardEdge, trailDig, dishShape, bedProfile, trailHalfWidths, trailMaxHalf, TRAIL_MAX_GRADE, TRAIL_BUMPY, scaleFactor } from './areas';
 import { makeNoise2 } from '../terrain/noise';
 import { roadJunctions } from './junctions';
 
@@ -38,7 +38,9 @@ export function steepestGrade(prof: { s: number[]; z: number[]; pinned?: boolean
 
 /** Default steepest grade for a road (rise per run); each road can set its own. */
 export const ROAD_MAX_GRADE = 0.08;
-export const roadGrade = (a: Area) => (a.grade ?? ROAD_MAX_GRADE * 100) / 100;
+export const roadGrade = (a: Area) => (a.grade ?? (isTrail(a) ? TRAIL_MAX_GRADE : ROAD_MAX_GRADE * 100)) / 100;
+/** How much of the ground's bumps a hiking path keeps (0–1). */
+export const trailBumpy = (a: Area) => Math.max(0, Math.min(1, a.bumpy ?? TRAIL_BUMPY));
 
 const smoothstep = (t: number) => (t <= 0 ? 0 : t >= 1 ? 1 : t * t * (3 - 2 * t));
 
@@ -159,7 +161,8 @@ function median(v: number[]): number {
  */
 export function plotLevel(ref: HeightGrid, a: Area, caps?: Pins): number {
   const poly = areaPath(a);
-  if (a.level !== undefined) return a.level;
+  const fixed = fixedLevel(a);
+  if (fixed !== undefined) return fixed;
   const w = window(ref, poly, 0), within: number[] = [];
   for (let j = w.j0; j <= w.j1; j++) for (let i = w.i0; i <= w.i1; i++) {
     const x = ref.x0 + i * ref.cell, y = ref.y0 + j * ref.cell;
@@ -173,7 +176,7 @@ export function plotLevel(ref: HeightGrid, a: Area, caps?: Pins): number {
 }
 
 /** `dish`: how far below `level` the middle of the bed is (0 = a flat bed at the level). */
-function flattenPolygon(g: HeightGrid, a: Area, level: number, blend: number, tanB: number, span: number, bed: Uint8Array, det: Float32Array, dish = 0) {
+function flattenPolygon(g: HeightGrid, a: Area, level: number, blend: number, tanB: number, span: number, bed: Uint8Array, det: Float32Array, dish = 0, sink = 0, floor = -Infinity) {
   const poly = areaPath(a);
   if (poly.length < 3) return;
   const pad = bankReach(span, tanB, blend) + g.cell;
@@ -207,7 +210,8 @@ function flattenPolygon(g: HeightGrid, a: Area, level: number, blend: number, ta
     }
   }
   const erode = depthU && a.erosion !== false ? bedErosion(a, dish, 'lake') : null;
-  const outA = new Float32Array(nx * ny).fill(NaN), levelA = new Float32Array(nx * ny).fill(level);
+  // a raised platform (negative sink): its banks lead down from its top; a recess's from its level
+  const outA = new Float32Array(nx * ny).fill(NaN), levelA = new Float32Array(nx * ny).fill(level - Math.min(0, sink));
   for (let j = 0; j < ny; j++) for (let i = 0; i < nx; i++) {
     const k = (w.j0 + j) * g.nx + w.i0 + i, n = j * nx + i;
     if (isIn[n]) {
@@ -216,7 +220,9 @@ function flattenPolygon(g: HeightGrid, a: Area, level: number, blend: number, ta
           g.h[k] = level - dish * bedProfile(depthU[n], a.bedShape);
           // erosion: ripples and scour, fading out towards the edge, never above the water
           if (erode) g.h[k] = Math.min(level - 0.2, g.h[k] - erode(g.x0 + (w.i0 + i) * g.cell, g.y0 + (w.j0 + j) * g.cell) * dishShape(depthU[n]));
-        } else g.h[k] = level;
+        } else g.h[k] = level - sink;
+        // never below the printed floor (unless the level itself is): the dish or inset gives way
+        g.h[k] = Math.max(g.h[k], Math.min(level, floor));
         bed[k] = 1;
       }
       continue;
@@ -224,7 +230,8 @@ function flattenPolygon(g: HeightGrid, a: Area, level: number, blend: number, ta
     if (dist[n] > pad) continue;
     if (Number.isFinite(dist[n])) outA[n] = dist[n];
   }
-  layBanks(g, w, outA, levelA, bed, det, tanB, blend);
+  // a hard edge: the bed meets the ground in a sharp step, with no banks
+  if (!hardEdge(a)) layBanks(g, w, outA, levelA, bed, det, tanB, blend);
 }
 
 /**
@@ -234,7 +241,10 @@ function flattenPolygon(g: HeightGrid, a: Area, level: number, blend: number, ta
  * amount instead of the road lagging behind the ground. A short moving average smooths the result
  * (averaging keeps it within the grade).
  */
-export function roadProfile(g: HeightGrid, a: Area, step: number, pins?: Pins): { s: number[]; z: number[]; pinned?: boolean[] } {
+/** Steepest a hiking path climbs: steeper ground (a cliff band) is cut into a narrow stepped cleft. */
+export const TRAIL_STAIR = 0.8;
+
+export function roadProfile(g: HeightGrid, a: Area, step: number, pins?: Pins): { s: number[]; z: number[]; pinned?: boolean[]; notch?: number[] } {
   const pts = roadLine(a), L = polylineLength(pts);
   const n = Math.max(2, Math.ceil(L / step) + 1);
   const s: number[] = [], raw: number[] = [];
@@ -246,19 +256,46 @@ export function roadProfile(g: HeightGrid, a: Area, step: number, pins?: Pins): 
     }
     const p = pts[seg - 1], q = pts[seg], sl = Math.hypot(q[0] - p[0], q[1] - p[1]) || 1, t = Math.min(1, (target - acc) / sl);
     s.push(target);
-    raw.push(a.level ?? sample(g, p[0] + (q[0] - p[0]) * t, p[1] + (q[1] - p[1]) * t));
+    raw.push(fixedLevel(a) ?? sample(g, p[0] + (q[0] - p[0]) * t, p[1] + (q[1] - p[1]) * t));
   }
-  if (a.level !== undefined) return { s, z: raw };
+  if (fixedLevel(a) !== undefined) return { s, z: raw };
   const gr = roadGrade(a);
   const up = [...raw], lo = [...raw];
   for (let k = 1; k < n; k++) { const d = gr * (s[k] - s[k - 1]); up[k] = Math.max(up[k], up[k - 1] - d); lo[k] = Math.min(lo[k], lo[k - 1] + d); }
   for (let k = n - 2; k >= 0; k--) { const d = gr * (s[k + 1] - s[k]); up[k] = Math.max(up[k], up[k + 1] - d); lo[k] = Math.min(lo[k], lo[k + 1] + d); }
   const mid = up.map((u, k) => (u + lo[k]) / 2);
-  // a light smoothing (about one road width) just takes out grid noise; the grade limit does the rest
-  const r = Math.max(1, Math.round((0.5 * corridor(a).road) / (L / (n - 1) || 1)));
+  // a light smoothing (about one road width) just takes out grid noise; the grade limit does the rest.
+  // A hiking path is smoothed over twice the ground-detail radius: that leaves its broad rises and
+  // dips (its steeper grade lets it follow them), and its bumps are added back from the ground's fine
+  // texture when it's laid (see flattenRoad), as much as its bumpiness says.
+  const smoothOver = isTrail(a) ? 2 * DETAIL_RADIUS : 0.5 * corridor(a).road;
+  const r = Math.max(1, Math.round(smoothOver / (L / (n - 1) || 1)));
   const z = mid.map((_, k) => { let sum = 0, c = 0; for (let m = Math.max(0, k - r); m <= Math.min(n - 1, k + r); m++) { sum += mid[m]; c++; } return sum / c; });
   const pinned = pins ? pinToTrack(a, s, z, gr, Array.isArray(pins) ? pins : [pins]) : undefined;
-  return { s, z, pinned };
+  // a hiking path never digs into or builds up the ground by more than its dig depth: up a slope too
+  // steep for its grade it climbs with the ground (in steps) rather than cutting the hill away
+  let notch: number[] | undefined;
+  if (isTrail(a)) {
+    const dig = trailDig(a);
+    for (let k = 0; k < n; k++) if (!pinned?.[k]) z[k] = Math.max(raw[k] - dig, Math.min(raw[k] + dig, z[k]));
+    // Up a cliff band, where even steps wouldn't climb within the dig depth, the path cuts a narrow
+    // stepped cleft (and builds steps at its foot): its profile is held to the stair grade there, the
+    // middle of the two envelopes so cut and fill balance, and `notch` says how much deeper than the dig
+    // depth the bed may go at each station. Elsewhere nothing changes.
+    const upE = z.slice(), loE = z.slice();
+    for (let k = 1; k < n; k++) { const d = TRAIL_STAIR * (s[k] - s[k - 1]); upE[k] = Math.max(upE[k], upE[k - 1] - d); loE[k] = Math.min(loE[k], loE[k - 1] + d); }
+    for (let k = n - 2; k >= 0; k--) { const d = TRAIL_STAIR * (s[k + 1] - s[k]); upE[k] = Math.max(upE[k], upE[k + 1] - d); loE[k] = Math.min(loE[k], loE[k + 1] + d); }
+    notch = z.map(() => 0);
+    let any = false;
+    for (let k = 0; k < n; k++) {
+      if (pinned?.[k]) continue;
+      const m = (upE[k] + loE[k]) / 2;
+      if (Math.abs(m - z[k]) > 1e-6) { z[k] = m; any = true; }
+      notch[k] = Math.max(0, Math.abs(z[k] - raw[k]) - dig);
+    }
+    if (!any) notch = undefined;
+  }
+  return { s, z, pinned, notch };
 }
 
 /** Station positions along the centre line. */
@@ -325,6 +362,43 @@ export const RIVER_MIN_LEVEL = 1.5;
 /** A waterfall on a river: where the water drops, from what level to what, and the way it flows there. */
 export interface Waterfall { s: number; at: Vec2; heading: number; top: number; bottom: number }
 
+/**
+ * The shape of a waterfall, so it reads as rock worn by water rather than a cut: the lip is eroded back
+ * into a horseshoe (furthest back in the middle, where most water goes over) with a ragged edge; the
+ * face is steep rock (about 77°) rather than a vertical wall, and a tall fall drops in two or three
+ * tiers with narrow shelves; below it the water has scoured a plunge pool into the bed.
+ * Distances are along the flow from the drawn lip (downstream positive); `u` is −1..1 across the river.
+ */
+export interface FallShape {
+  /** How far the lip is set back upstream at u. */
+  back: (u: number) => number;
+  /** Horizontal run of the face. */
+  run: number;
+  /** Share of the drop below the lip after `t` (0..1) of the face's run. */
+  face: (t: number) => number;
+  /** Plunge pool: extra depth in the bed, and how far it reaches downstream of the face. */
+  pool: number; poolLen: number;
+  /** Most the lip is set back anywhere (for windows). */
+  maxBack: number;
+}
+
+export function fallShape(f: Waterfall, half: number, ratio = 160): FallShape {
+  const k = 160 / ratio, drop = Math.max(0, f.top - f.bottom);
+  const seed = Math.floor(f.s * 7.31 + f.top * 13.7);
+  const ph = [0, 1, 2].map((i) => (((seed * (i + 3) * 2654435761) >>> 0) % 6283) / 1000);
+  const ragged = (u: number) => 0.5 * Math.sin(5.1 * u + ph[0]) + 0.3 * Math.sin(11.3 * u + ph[1]) + 0.2 * Math.sin(23.7 * u + ph[2]);
+  const horse = Math.min(0.45 * half, 0.3 * drop + 1 * k), rag = Math.min(0.18 * half, 1.2 * k);
+  const back = (u: number) => { const c = Math.max(-1, Math.min(1, u)); return Math.max(0, horse * (1 - c * c) + rag * (0.5 + 0.5 * ragged(c))); };
+  const run = 0.23 * drop + 0.5 * k;
+  const tiers = drop > 14 * k ? 3 : drop > 7 * k ? 2 : 1;
+  const face = (t: number) => {
+    const c = Math.max(0, Math.min(1, t)) * tiers, i = Math.min(tiers - 1, Math.floor(c)), tau = c - i;
+    const r = tiers > 1 ? Math.min(1, tau / 0.78) : tau; // each tier: a riser, then a narrow shelf
+    return (i + r * r * (3 - 2 * r) * 0.15 + r * 0.85) / tiers;
+  };
+  return { back, run, face, pool: Math.min(0.3 * drop, 4 * k), poolLen: Math.max(4 * k, 1.6 * half), maxBack: horse + rag };
+}
+
 /** A lake or pond a river can run into or out of, with its water level. */
 export interface Lake { id: string; poly: Vec2[]; level: number; fixed: boolean }
 
@@ -353,7 +427,8 @@ export function riverProfile(g: HeightGrid, a: Area, step: number, caps?: Pins, 
   const n = Math.max(2, Math.ceil(L / step) + 1);
   const s: number[] = [], ground: number[] = [], at: Vec2[] = [];
   for (let k = 0; k < n; k++) { const d = (L * k) / (n - 1); s.push(d); const p = stationPoint(pts, d); at.push(p); ground.push(sample(g, p[0], p[1])); }
-  if (a.level !== undefined) return { s, z: s.map(() => a.level!), downstream: 1, falls: [], lakeMin: new Map() };
+  const fixedL = fixedLevel(a);
+  if (fixedL !== undefined) return { s, z: s.map(() => fixedL), downstream: 1, falls: [], lakeMin: new Map() };
   const depth = riverDepth(a, ratio);
   // Inside a lake, or inside another river it flows into, the river is that water: its level is the
   // lake's, or the other river's surface at that point.
@@ -461,7 +536,7 @@ export function riverProfile(g: HeightGrid, a: Area, step: number, caps?: Pins, 
  */
 export function waterLevels(ref: HeightGrid, areas: Area[], ratio: number, step: number, caps?: Pins): { lakes: Lake[]; rivers: Map<string, RiverProfile> } {
   const lakes: Lake[] = areas.filter((a) => a.kind === 'water' && a.shape === 'polygon' && a.flatten && a.pts.length >= 3)
-    .map((a) => ({ id: a.id, poly: areaPath(a), level: plotLevel(ref, a, caps), fixed: a.level !== undefined }));
+    .map((a) => ({ id: a.id, poly: areaPath(a), level: plotLevel(ref, a, caps), fixed: fixedLevel(a) !== undefined }));
   const rivers = areas.filter((a) => isRiver(a) && a.pts.length >= 2);
   const geo = new Map(rivers.map((a) => [a.id, { line: roadLine(a, ratio), half: corridor(a, ratio).road / 2 }]));
   // which rivers each river's ends sit in: those are worked out first
@@ -587,43 +662,84 @@ function interp(prof: { s: number[]; z: number[] }, at: number): number {
  * in the middle, rising to the surface at the edges. `skip`: places left to something else (a lake
  * the river runs through lays its own bed there).
  */
-function flattenRoad(g: HeightGrid, a: Area, prof: { s: number[]; z: number[]; bank?: number[] }, blend: number, ratio: number, tanB: number, span: number, bed: Uint8Array, det: Float32Array, o: { sink?: number; dish?: number; skip?: (x: number, y: number) => boolean; skipS?: (s: number) => boolean; recess?: { from: number; to: number; level: number }[] } = {}) {
+function flattenRoad(g: HeightGrid, a: Area, prof: { s: number[]; z: number[]; bank?: number[]; notch?: number[] }, blend: number, ratio: number, tanB: number, span: number, bed: Uint8Array, det: Float32Array, o: { sink?: number; dish?: number; skip?: (x: number, y: number) => boolean; skipS?: (s: number) => boolean; recess?: { from: number; to: number; level: number }[]; falls?: Waterfall[]; down?: 1 | -1; floor?: number } = {}) {
   if (a.pts.length < 2) return;
-  const c = corridor(a, ratio);
+  const c = corridor(a, ratio), trail = isTrail(a);
   const pad = bankReach(span, tanB, blend) + g.cell;
-  const reach = Math.max(c.left, c.right) + pad;
+  const reach = (trail ? trailMaxHalf(a, ratio) : Math.max(c.left, c.right)) + pad;
+  // A hiking path keeps some of the ground's bumps (its fine texture and a gentle seeded roughness),
+  // and its width wanders along it.
+  const bump = trail ? trailBumpy(a) : 0, k160 = scaleFactor(ratio);
+  const dig = trail ? trailDig(a, ratio) : 0, trailBank = 3 * dig + 2 * g.cell;
+  const rough = trail ? makeNoise2(Array.from(a.id).reduce((h, ch) => (h * 31 + ch.charCodeAt(0)) | 0, 7)) : null;
   const line = roadLine(a, ratio);
-  const w = window(g, [...offsetPolyline(line, c.left), ...offsetPolyline(line, -c.right)], pad);
+  const wide = trail ? trailMaxHalf(a, ratio) : 0;
+  const w = window(g, [...offsetPolyline(line, trail ? wide : c.left), ...offsetPolyline(line, -(trail ? wide : c.right))], pad);
   if (w.i0 > w.i1 || w.j0 > w.j1) return;
   const W = w.i1 - w.i0 + 1, H = w.j1 - w.j0 + 1;
   const outA = new Float32Array(W * H).fill(NaN), levelA = new Float32Array(W * H);
   const erode = o.dish && a.erosion !== false ? bedErosion(a, o.dish, 'river') : null;
+  const fallShapes = (o.falls ?? []).map((f) => ({ f, g: fallShape(f, Math.max(c.left, c.right), ratio) }));
   for (let j = w.j0; j <= w.j1; j++) for (let i = w.i0; i <= w.i1; i++) {
     const x = g.x0 + i * g.cell, y = g.y0 + j * g.cell;
     const pr = projectOnPolyline(line, x, y);
     if (pr.d2 > reach * reach) continue;
     if (o.skip?.(x, y)) continue;
     if (o.skipS?.(pr.s)) continue;
-    const half = pr.lateral >= 0 ? c.left : c.right;
+    const tw = trail ? trailHalfWidths(a, ratio, pr.s) : null;
+    const half = tw ? (pr.lateral >= 0 ? tw.left : tw.right) : pr.lateral >= 0 ? c.left : c.right;
     const out = Math.hypot(Math.max(0, Math.abs(pr.lateral) - half), pr.beyond);
     const k = j * g.nx + i, n = (j - w.j0) * W + i - w.i0;
     let level = interp(prof, pr.s);
+    // waterfalls: a horseshoe lip, a steep (tiered) rock face and a plunge pool, instead of a straight step
+    let pool = 0;
+    for (const sh of fallShapes) {
+      const xs = (pr.s - sh.f.s) * (o.down ?? 1);
+      if (xs < -sh.g.maxBack - g.cell || xs > sh.g.run + sh.g.poolLen) continue;
+      const u = pr.lateral / (half || 1), x = xs + sh.g.back(u);
+      if (x <= 0) level = Math.max(level, sh.f.top);
+      else if (x < sh.g.run) level = sh.f.top - (sh.f.top - sh.f.bottom) * sh.g.face(x / sh.g.run);
+      else {
+        level = Math.min(level, sh.f.bottom);
+        const t = (x - sh.g.run) / sh.g.poolLen;
+        // deepest just below the face, shoaling out downstream, deepest in the middle of the river
+        if (t < 1) pool = Math.max(pool, sh.g.pool * smoothstep(t / 0.12) * Math.pow(1 - t, 1.5) * dishShape(1 - Math.abs(u)));
+      }
+    }
     for (const r of o.recess ?? []) if (pr.s >= r.from && pr.s <= r.to) level = Math.min(level, r.level);
-    const bankLevel = prof.bank ? interp({ s: prof.s, z: prof.bank }, pr.s) : level;
+    const bankLevel = (prof.bank ? interp({ s: prof.s, z: prof.bank }, pr.s) : level) - Math.min(0, o.sink ?? 0);
     // (a hair of tolerance: points on the centre line can come out 1e-14 mm "beyond" it)
     if (out <= 1e-6) { // the road bed; where roads overlap, the leading road's (laid first) stays
       if (!bed[k]) {
         const u = 1 - Math.abs(pr.lateral) / (half || 1);
-        let h = level - (o.sink ?? 0) - (o.dish ? o.dish * bedProfile(u, a.bedShape) : 0);
+        let h = level - (o.sink ?? 0) - (o.dish ? o.dish * bedProfile(u, a.bedShape) : 0) - pool;
         // erosion: scour streaks along the flow and pits, fading out towards the banks, never above the water
         if (erode) h = Math.min(level - 0.2, h - erode(pr.s, pr.lateral) * dishShape(u));
-        g.h[k] = h; bed[k] = 1;
+        // a hiking path: the ground's own bumps and some roughness, easing to none at the edges so it
+        // meets its banks cleanly
+        // Across a steep slope the path is a narrow bench: never more than its dig depth from the ground.
+        // In its cleft up a cliff band (see roadProfile) the bed is just the stepped profile, level
+        // across, with none of the cliff's own texture: a clean notch through the rock.
+        const inCleft = trail && !!prof.notch && interp({ s: prof.s, z: prof.notch }, pr.s) > 0.05;
+        if (rough && !inCleft) h += bump * dishShape(Math.min(1, u * 3)) * (det[k] + 0.3 * k160 * rough(x / (25 * k160), y / (25 * k160)));
+        if (trail && !inCleft) h = Math.max(g.h[k] - dig, Math.min(g.h[k] + dig, h));
+        // never below the printed floor (unless the level itself is): the dish or inset gives way
+        g.h[k] = Math.max(h, Math.min(level, o.floor ?? -Infinity)); bed[k] = 1;
+      }
+      continue;
+    }
+    if (trail) {
+      // a path's banks: ease the ground towards its level over a short reach, never moving it more than the dig depth
+      if (!bed[k] && !hardEdge(a) && out < trailBank) {
+        const d = Math.max(-dig, Math.min(dig, bankLevel - g.h[k]));
+        // (not below the floor, unless the ground already was)
+        g.h[k] = Math.max(g.h[k] + d * (1 - smoothstep(out / trailBank)), Math.min(g.h[k], o.floor ?? -Infinity));
       }
       continue;
     }
     outA[n] = out; levelA[n] = bankLevel;
   }
-  layBanks(g, w, outA, levelA, bed, det, tanB, blend);
+  if (!trail && !hardEdge(a)) layBanks(g, w, outA, levelA, bed, det, tanB, blend);
 }
 
 /**
@@ -641,7 +757,7 @@ function flattenRoad(g: HeightGrid, a: Area, prof: { s: number[]; z: number[]; b
  * keep their water at or below `caps.level`, under the bridge deck.
  */
 export function applyAreas(src: HeightGrid, areas: Area[], blend: number, ratio = 160, bankAngle = 40, ref: HeightGrid = src, pins?: TrackPins, grades?: RoadGrade[], caps?: TrackPins, detail?: Float32Array,
-  extra: { bridge?: RoadBridgeSettings; bridgesOut?: RoadBridge[] } = {}): HeightGrid {
+  extra: { bridge?: RoadBridgeSettings; bridgesOut?: RoadBridge[]; /** lowest a bed may go (the print's minimum floor) */ floor?: number } = {}): HeightGrid {
   const todo = areas.filter((a) => a.flatten && a.pts.length >= (a.shape === 'path' ? 2 : 3));
   if (!todo.length) return src;
   const g = cloneGrid(src);
@@ -654,22 +770,23 @@ export function applyAreas(src: HeightGrid, areas: Area[], blend: number, ratio 
   const det = detail && detail.length === g.h.length ? detail : groundDetail(src);
   // roads first, leading roads before the roads that meet them (the first bed laid in a place stays),
   // then plots, which never pave over a road
-  const profiles = roadProfiles(ref, todo, ratio, g.cell, pins);
+  const profiles = roadProfiles(ref, todo, ratio, g.cell, pins, src);
   if (grades) for (const [id, prof] of profiles) {
-    const a = todo.find((x) => x.id === id); if (!a || a.level !== undefined) continue;
+    // (a hiking path climbs with the ground where it's steeper than its grade, by design: no warning)
+    const a = todo.find((x) => x.id === id); if (!a || fixedLevel(a) !== undefined || isTrail(a)) continue;
     const limit = roadGrade(a), steepest = steepestGrade(prof);
     if (steepest > limit * 1.05 + 0.002) grades.push({ id, name: a.name, steepest, limit });
   }
   // Roads crossing rivers and lakes are carried on bridges: the road isn't laid across the span, the
   // water under it is held below the deck, and the ground under the deck is cut away (below).
   const bs = extra.bridge ?? roadBridgeDefaults(ratio);
-  const roadBridges = findRoadBridges(ref, todo, profiles, ratio, g.cell, tanB, b, bs);
+  const roadBridges = findRoadBridges(ref, todo, profiles, ratio, g.cell, tanB, b, bs, extra.floor ?? -Infinity);
   extra.bridgesOut?.push(...roadBridges);
   const spansOf = (id: string) => roadBridges.filter((r) => r.road === id);
   for (const id of profiles.keys()) {
     const a = todo.find((x) => x.id === id); if (!a) continue;
     const sp = spansOf(id);
-    flattenRoad(g, a, profiles.get(id)!, b, ratio, tanB, span, bed, det, { sink: insetOf(a, ratio), skipS: sp.length ? (t) => sp.some((r) => t > r.s0 && t < r.s1) : undefined });
+    flattenRoad(g, a, profiles.get(id)!, b, ratio, tanB, span, bed, det, { floor: extra.floor, sink: insetOf(a, ratio), skipS: sp.length ? (t) => sp.some((r) => t > r.s0 && t < r.s1) : undefined });
   }
   // then rivers, then plots
   const allCaps: TrackPins[] = [...pinList(caps), ...roadBridges.map((r) => r.caps)];
@@ -682,13 +799,22 @@ export function applyAreas(src: HeightGrid, areas: Area[], blend: number, ratio 
     const a = todo.find((x) => x.id === id);
     if (!a) continue;
     const prof = water.rivers.get(id)!;
-    flattenRoad(g, a, prof, b, ratio, tanB, span, bed, det, { dish: Math.max(0, insetOf(a, ratio) - riverDepth(a, ratio)), skip: inLake, recess: fallRecesses(prof, insetOf(a, ratio)) });
+    flattenRoad(g, a, prof, b, ratio, tanB, span, bed, det, { floor: extra.floor, dish: Math.max(0, insetOf(a, ratio) - riverDepth(a, ratio)), skip: inLake, recess: fallRecesses(prof, insetOf(a, ratio)), falls: prof.falls, down: prof.downstream });
   }
   for (const a of todo) if (a.shape === 'polygon') {
     const dish = a.kind === 'water' ? Math.max(0, insetOf(a, ratio) - WATER_DROP) : 0;
-    flattenPolygon(g, a, water.lakes.find((l) => l.id === a.id)?.level ?? plotLevel(ref, a, allCaps), b, tanB, span, bed, det, dish);
+    // a plot's inset sinks its bed below its level with straight sides (a recess for a building's base, say)
+    const sink = a.kind === 'water' ? 0 : insetOf(a, ratio);
+    flattenPolygon(g, a, water.lakes.find((l) => l.id === a.id)?.level ?? plotLevel(ref, a, allCaps), b, tanB, span, bed, det, dish, sink, extra.floor);
   }
-  for (const rb of roadBridges) cutUnderDeck(g, rb, tanB);
+  for (const rb of roadBridges) cutUnderDeck(g, rb, tanB, extra.floor);
+  // Nothing the scenery does takes the ground below the print's floor (unless it already was): beds,
+  // insets and the cut under bridges give way above, and this catches the hair the smooth rounding of
+  // banks can dip below its target.
+  if (extra.floor !== undefined) {
+    const fl = extra.floor;
+    for (let k = 0; k < g.h.length; k++) if (g.h[k] < fl && g.h[k] < src.h[k]) g.h[k] = Math.min(src.h[k], fl);
+  }
   return g;
 }
 
@@ -763,7 +889,7 @@ export interface RoadBridge {
  * Where each road crosses a river or lake: the stretch over the water, plus a run-up at each end long
  * enough for the bank under the deck to reach down to the water, merged across short gaps.
  */
-function findRoadBridges(ref: HeightGrid, areas: Area[], profiles: Map<string, { s: number[]; z: number[] }>, ratio: number, cell: number, tanB: number, blend: number, bs: RoadBridgeSettings): RoadBridge[] {
+function findRoadBridges(ref: HeightGrid, areas: Area[], profiles: Map<string, { s: number[]; z: number[]; notch?: number[] }>, ratio: number, cell: number, tanB: number, blend: number, bs: RoadBridgeSettings, floor = -Infinity): RoadBridge[] {
   const rivers = areas.filter((a) => isRiver(a) && a.pts.length >= 2).map((a) => ({ line: roadLine(a, ratio), half: corridor(a, ratio).road / 2 }));
   const lakes = areas.filter((a) => a.kind === 'water' && a.shape === 'polygon' && a.pts.length >= 3).map((a) => areaPath(a));
   if (!rivers.length && !lakes.length) return [];
@@ -811,7 +937,7 @@ function findRoadBridges(ref: HeightGrid, areas: Area[], profiles: Map<string, {
       out.push({
         road: a.id, name: a.name, s0, s1, start: a0, line: ss.map((t) => stationPoint(line, t)), top, left: c.left, right: c.right,
         deck: bs.deck, parapet: bs.parapet, parapetHeight: bs.parapetHeight, clearance: bs.clearance, piers, pierThickness: bs.pier, style, depth,
-        caps: { points: spanPts, halfWidth: half + 2, level: Math.min(...top) - bs.deck - depth - bs.clearance },
+        caps: { points: spanPts, halfWidth: half + 2, level: Math.max(floor, Math.min(...top) - bs.deck - depth - bs.clearance) },
       });
     }
   }
@@ -823,7 +949,7 @@ function findRoadBridges(ref: HeightGrid, areas: Area[], profiles: Map<string, {
  * road's width, rising beyond it at the bank angle; at the ends of the span it steps up to the road
  * (the abutments, where the deck rests on its bearings).
  */
-function cutUnderDeck(g: HeightGrid, rb: RoadBridge, tanB: number) {
+function cutUnderDeck(g: HeightGrid, rb: RoadBridge, tanB: number, floor = -Infinity) {
   const half = Math.max(rb.left, rb.right) + 1;
   const reach = half + 200;
   let x0 = Infinity, x1 = -Infinity, y0 = Infinity, y1 = -Infinity;
@@ -834,7 +960,8 @@ function cutUnderDeck(g: HeightGrid, rb: RoadBridge, tanB: number) {
   const cum = [0];
   for (let k = 1; k < rb.line.length; k++) cum.push(cum[k - 1] + Math.hypot(rb.line[k][0] - rb.line[k - 1][0], rb.line[k][1] - rb.line[k - 1][1]));
   const spanFrom = rb.s0 - rb.start, spanTo = rb.s1 - rb.start;
-  const under = (t: number) => interp({ s: cum, z: rb.top }, t) - rb.deck - (rb.depth ?? 0) - rb.clearance;
+  // (never below the printed floor: with too little room under the deck the clearance gives way)
+  const under = (t: number) => Math.max(floor, interp({ s: cum, z: rb.top }, t) - rb.deck - (rb.depth ?? 0) - rb.clearance);
   for (let j = j0; j <= j1; j++) for (let i = i0; i <= i1; i++) {
     const x = g.x0 + i * g.cell, y = g.y0 + j * g.cell;
     const pr = projectOnPolyline(rb.line, x, y);
@@ -853,7 +980,7 @@ function cutUnderDeck(g: HeightGrid, rb: RoadBridge, tanB: number) {
  * two surfaces meet exactly and drawing a road never reshapes the ones it meets. Roads are worked out
  * leaders first; if two roads lead each other (a loop of T-junctions) the loop is cut.
  */
-export function roadProfiles(ref: HeightGrid, areas: Area[], ratio: number, cell: number, pins?: Pins): Map<string, { s: number[]; z: number[] }> {
+export function roadProfiles(ref: HeightGrid, areas: Area[], ratio: number, cell: number, pins?: Pins, trailRef: HeightGrid = ref): Map<string, { s: number[]; z: number[]; notch?: number[] }> {
   const step = Math.max(1, cell);
   const roads = areas.filter((a) => isRoad(a) && a.pts.length >= 2);
   const base = pins ? (Array.isArray(pins) ? pins : [pins]) : [];
@@ -867,7 +994,7 @@ export function roadProfiles(ref: HeightGrid, areas: Area[], ratio: number, cell
     const lead = j.kind === 'tee' && j.main ? j.main : [...j.roads].sort((x, y) => order.get(x)! - order.get(y)!)[0];
     for (const id of j.roads) if (id !== lead) follows.set(id, [...(follows.get(id) ?? []), { lead, at: j.at, radius: j.radius }]);
   }
-  const out = new Map<string, { s: number[]; z: number[] }>();
+  const out = new Map<string, { s: number[]; z: number[]; notch?: number[] }>();
   const busy = new Set<string>();
   const profileOf = (id: string): { s: number[]; z: number[] } => {
     const done = out.get(id); if (done) return done;
@@ -884,7 +1011,8 @@ export function roadProfiles(ref: HeightGrid, areas: Area[], ratio: number, cell
         extra.push({ points: [stationPoint(line, d)], halfWidth: half, level: interp(lp, d) });
       }
     }
-    const prof = roadProfile(ref, a, step, [...base, ...extra]);
+    // (hiking paths follow the ground as it is now, mountains raised over tunnels included)
+    const prof = roadProfile(isTrail(a) ? trailRef : ref, a, step, [...base, ...extra]);
     busy.delete(id);
     out.set(id, prof);
     return prof;

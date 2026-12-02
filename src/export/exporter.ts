@@ -1,6 +1,6 @@
 import { riverOf } from '../scenery/flatten';
 import { zip, strToU8 } from 'fflate';
-import { AREA_KINDS, corridor, offsetPolyline, labelPoint, polylineLength, areaSize, roadLine, areaPath } from '../scenery/areas';
+import { AREA_KINDS, corridor, offsetPolyline, labelPoint, polylineLength, areaSize, roadLine, areaPath, trailEdges } from '../scenery/areas';
 import { jsPDF } from 'jspdf';
 import type { Project } from '../project/types';
 import type { BuildOutput, Part } from '../pipeline/build';
@@ -79,7 +79,8 @@ export function drawAssemblyMap(ctx: CanvasRenderingContext2D | OffscreenCanvasR
   // scenery areas: plots, then every road's sidewalk band, then every carriageway on top, so roads
   // that meet merge into one surface
   const ratioM = getCatalog(p.scale).ratio;
-  const roadsM = (p.areas ?? []).filter((a) => a.shape === 'path' && a.kind !== 'river' && a.pts.length >= 2);
+  const roadsM = (p.areas ?? []).filter((a) => a.shape === 'path' && a.kind === 'road' && a.pts.length >= 2);
+  const trailsM = (p.areas ?? []).filter((a) => a.shape === 'path' && a.kind === 'trail' && a.pts.length >= 2);
   const riversM = (p.areas ?? []).filter((a) => a.kind === 'river' && a.pts.length >= 2);
   for (const a of p.areas ?? []) {
     if (a.shape !== 'polygon' || a.pts.length < 3) continue;
@@ -92,7 +93,7 @@ export function drawAssemblyMap(ctx: CanvasRenderingContext2D | OffscreenCanvasR
   for (const a of riversM) { ctx.strokeStyle = AREA_KINDS[a.kind].color; ctx.lineWidth = Math.max(1, corridor(a, ratioM).road * s); strokeLine(roadLine(a, ratioM)); }
   // waterfalls: a white bar across the river at the lip (worked out on the fitted ground, where the
   // river's bed already has its steps)
-  const capsM = bridgeCaps(getCatalog(p.scale), worldPieces(getCatalog(p.scale), p.layout), p.fit, p.tunnels, p.bridges ?? [], out.fit.rise);
+  const capsM = bridgeCaps(getCatalog(p.scale), worldPieces(getCatalog(p.scale), p.layout), p.fit, p.tunnels, p.bridges ?? [], out.fit.rise, p.print.minFloor);
   for (const a of riversM) {
     const half = corridor(a, ratioM).road / 2 + 1;
     for (const f of riverOf(out.fittedGrid, p.areas ?? [], a, ratioM, capsM).falls) {
@@ -111,6 +112,11 @@ export function drawAssemblyMap(ctx: CanvasRenderingContext2D | OffscreenCanvasR
   for (const a of roadsM) {
     ctx.strokeStyle = AREA_KINDS[a.kind].color; ctx.lineWidth = Math.max(1, corridor(a, ratioM).road * s);
     strokeLine(roadLine(a, ratioM));
+  }
+  // hiking paths at their wandering width
+  for (const a of trailsM) {
+    const e = trailEdges(a, ratioM, 3);
+    poly([...e.left, ...[...e.right].reverse()]); ctx.fillStyle = AREA_KINDS.trail.color; ctx.fill();
   }
   ctx.font = `${Math.max(10, Math.round(15 * o.width / 2400))}px sans-serif`; ctx.fillStyle = '#333'; ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
   for (const a of p.areas ?? []) if (a.pts.length >= 2) { const [lx, ly] = labelPoint(a); ctx.fillText(a.name, X(lx), Y(ly)); }
@@ -245,7 +251,7 @@ export function assemblyPDF(dataURL: string, w: number, h: number, p: Project, o
     const ratio = getCatalog(p.scale).ratio;
     y += 4; doc.setFontSize(12); line('Scenery plan'); doc.setFontSize(9);
     for (const a of p.areas) {
-      const size = a.shape === 'path' ? `${(polylineLength(roadLine(a, ratio)) / 10).toFixed(0)} cm ${a.kind === 'river' ? 'river' : 'road'}, ${(corridor(a, ratio).left + corridor(a, ratio).right).toFixed(0)} mm wide` : `${(areaSize(a, ratio) / 100).toFixed(0)} cm²`;
+      const size = a.shape === 'path' ? `${(polylineLength(roadLine(a, ratio)) / 10).toFixed(0)} cm ${a.kind === 'river' ? 'river' : a.kind === 'trail' ? 'hiking path' : 'road'}, ${(corridor(a, ratio).left + corridor(a, ratio).right).toFixed(0)} mm wide` : `${(areaSize(a, ratio) / 100).toFixed(0)} cm²`;
       line(`${AREA_KINDS[a.kind].label}: ${a.name} (${size}${a.flatten ? ', levelled' : ''})${a.notes ? ` - ${a.notes.replace(/\s+/g, ' ')}` : ''}`);
     }
   }

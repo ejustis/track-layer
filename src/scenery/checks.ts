@@ -48,8 +48,10 @@ export function areaIssues(areas: Area[], wps: WorldPiece[], board: Vec2[][], ro
     } else onTrack = track.some((p) => signedDist(p, outline) < half);
     if (onTrack) {
       if (a.kind === 'road') out.push({ area: a.id, level: 'info', text: `${a.name} crosses the track (level crossing)` });
+      else if (a.kind === 'trail') out.push({ area: a.id, level: 'info', text: `${a.name} crosses the track (foot crossing)` });
       else if (a.kind === 'water' || a.kind === 'river') out.push({ area: a.id, level: 'info', text: `${a.name} crosses the track (the track becomes a bridge)` });
       else if (a.kind === 'building') out.push({ area: a.id, level: 'bad', text: `${a.name} overlaps the track` });
+      else if (a.kind === 'plateau' || a.kind === 'mesa' || a.kind === 'butte') out.push({ area: a.id, level: 'info', text: `${a.name} stands over the track: it tunnels through where the rock is high enough, and runs in a cutting where it isn't` });
       else out.push({ area: a.id, level: 'warn', text: `${a.name} reaches over the track; keep scenery clear of the trains` });
     }
     // board
@@ -58,13 +60,14 @@ export function areaIssues(areas: Area[], wps: WorldPiece[], board: Vec2[][], ro
     }
   }
   // roads over water get a bridge (worked out in the fit; reported here so the plan says so)
-  for (const r of areas.filter((x) => x.shape === 'path' && x.kind === 'road' && x.pts.length >= 2)) {
-    const line = roadLine(r, ratio);
+  for (const r of areas.filter((x) => x.shape === 'path' && (x.kind === 'road' || x.kind === 'trail') && x.pts.length >= 2)) {
+    // (every few millimetres, so a long straight stretch can't step over a river between its ends)
+    const line = densifyLine(roadLine(r, ratio), 4);
     for (const w of areas.filter((x) => (x.kind === 'river' && x.pts.length >= 2) || (x.kind === 'water' && x.pts.length >= 3))) {
       const crosses = w.kind === 'river'
         ? (() => { const wl = roadLine(w, ratio), half = corridor(w, ratio).road / 2; return line.some(([x, y]) => { const pr = projectOnPolyline(wl, x, y); return pr.beyond <= 0 && Math.abs(pr.lateral) <= half; }); })()
         : line.some((p) => pointInPolygon(p, areaPath(w))) || polygonsOverlap(areaOutline(r, ratio), areaPath(w));
-      if (crosses) out.push({ area: r.id, level: 'info', text: `${r.name} crosses ${w.name} on a bridge` });
+      if (crosses) out.push({ area: r.id, level: 'info', text: `${r.name} crosses ${w.name} on a ${r.kind === 'trail' ? 'footbridge' : 'bridge'}` });
     }
   }
   const buildings = areas.filter((a) => a.kind === 'building' && a.pts.length >= 3);
@@ -88,3 +91,13 @@ export function coverage(areas: Area[], board: Vec2[][], ratio: number): { board
 }
 
 export const kindOrder = Object.keys(AREA_KINDS) as AreaKind[];
+
+/** Points along a polyline at most `step` mm apart. */
+function densifyLine(line: Vec2[], step: number): Vec2[] {
+  const out: Vec2[] = line.length ? [line[0]] : [];
+  for (let k = 1; k < line.length; k++) {
+    const p = line[k - 1], q = line[k], n = Math.max(1, Math.ceil(Math.hypot(q[0] - p[0], q[1] - p[1]) / step));
+    for (let i = 1; i <= n; i++) out.push([p[0] + ((q[0] - p[0]) * i) / n, p[1] + ((q[1] - p[1]) * i) / n]);
+  }
+  return out;
+}

@@ -30,3 +30,18 @@ export function themePicker(): HTMLElement {
   render();
   return wrap;
 }
+
+/**
+ * Desert terrain colour (0–255 RGB) for a height share `v` (0 lowest, 1 highest) and a steepness
+ * `steep` (0 flat, 1 a cliff): pale sand on the basin floors, warming to orange on the slopes and red
+ * sandstone higher up, with cliffs a deeper red-brown.
+ */
+export function desertColour(v: number, steep: number, band = 0): [number, number, number] {
+  const c = (a: number[], b: number[], t: number) => a.map((x, i) => x + (b[i] - x) * Math.max(0, Math.min(1, t)));
+  const sand = [226, 200, 158], ochre = [214, 150, 92], red = [178, 88, 52], cliff = [140, 64, 40];
+  let col = v < 0.35 ? c(sand, ochre, v / 0.35) : c(ochre, red, (v - 0.35) / 0.5);
+  col = c(col, cliff, steep);
+  // rock strata: a gentle light/dark banding on the slopes
+  const shade = 1 + 0.07 * band * Math.min(1, steep * 2 + v);
+  return [Math.min(255, col[0] * shade), Math.min(255, col[1] * shade), Math.min(255, col[2] * shade)].map(Math.round) as [number, number, number];
+}

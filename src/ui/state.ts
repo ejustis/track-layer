@@ -3,7 +3,7 @@ import type { Project } from '../project/types';
 import { Assets, autosave, saveLandscape, loadLandscape, packFloats, migrate } from '../project/store';
 import { Snapshot, makeSnapshot } from '../project/snapshots';
 import { defaultProject } from '../project/defaults';
-import { projectBoard, projectTerrain, baseTerrain, editsGrid, addEdits, previewCell } from '../project/derive';
+import { projectBoard, projectTerrain, baseTerrain, editsGrid, addEdits, previewCell, withLandforms, landformKey } from '../project/derive';
 import type { Board } from '../board/board';
 import { HeightGrid, applyBrush, BrushKind, sample, makeGrid } from '../terrain/heightgrid';
 import { getCatalog, Catalog } from '../catalog/catalog';
@@ -16,6 +16,7 @@ import type { Tiling } from '../pipeline/tiling';
 import { uid } from '../core';
 import { bridgeCaps } from '../terrain/fit';
 import { trackRise, RiseProfile, RiseGrid, riseGrid, riseAt } from '../terrain/grade';
+import { updateRoutes } from '../scenery/switchbacks';
 import { worldPieces } from '../track/layout';
 import type { TrackPins } from '../scenery/flatten';
 import { modelAreas } from './modelutil';
@@ -59,6 +60,7 @@ export class App {
   layoutVersion = 0;
   /** Bumped whenever the terrain changes (cache key for the track's grade). */
   private terrainSerial = 0;
+  private lfKey = '';
   /** Cells changed by the latest brush step, or null for a full change. */
   dirtyRect: CellRect | null = null;
   autoPreview = true;
@@ -95,7 +97,7 @@ export class App {
   /** Where the track bridges water (river levels stay under the decks), for the 2D/3D markers. */
   get waterCaps(): TrackPins {
     const rise = this.rise, key = this.riseKey();
-    if (this.capsCache?.key !== key) this.capsCache = { key, caps: bridgeCaps(this.cat, worldPieces(this.cat, this.project.layout), this.project.fit, this.project.tunnels, this.project.bridges ?? [], rise) };
+    if (this.capsCache?.key !== key) this.capsCache = { key, caps: bridgeCaps(this.cat, worldPieces(this.cat, this.project.layout), this.project.fit, this.project.tunnels, this.project.bridges ?? [], rise, this.project.print.minFloor) };
     return this.capsCache.caps;
   }
 
@@ -134,7 +136,8 @@ export class App {
   get terrain(): HeightGrid {
     if (!this.terrainCache) {
       if (!this.baseCache) this.baseCache = baseTerrain(this.project, this.assets, this.board, this.previewCell);
-      this.terrainCache = addEdits(this.baseCache, editsGrid(this.project, this.assets, this.board));
+      this.terrainCache = addEdits(withLandforms(this.project, this.baseCache), editsGrid(this.project, this.assets, this.board));
+      this.lfKey = landformKey(this.project);
     }
     return this.terrainCache;
   }
@@ -154,9 +157,15 @@ export class App {
 
   changed(kinds: ChangeKind[]) {
     let previewStale = false;
+    // a plateau, mesa or butte changed: the terrain itself changes (and every view of it)
+    if (kinds.includes('areas') && !kinds.includes('terrain') && this.terrainCache && this.lfKey !== landformKey(this.project)) kinds = [...kinds, 'terrain'];
     for (const k of kinds) {
       if (k === 'board' || k === 'project') { this.boardCache = null; this.baseCache = null; this.terrainCache = null; this.terrainSerial++; }
-      if (k === 'terrain') { this.baseCache = null; this.terrainCache = null; this.terrainSerial++; }
+      if (k === 'terrain') {
+        // landform-only change: the base terrain stays, the terrain is rebuilt on it
+        if (!(kinds.includes('areas') && this.lfKey !== landformKey(this.project))) this.baseCache = null;
+        this.terrainCache = null; this.terrainSerial++;
+      }
       if (k === 'board' || k === 'terrain' || k === 'terrain-edit' || k === 'project') this.terrainVersion++;
       if (k === 'layout' || k === 'board' || k === 'settings' || k === 'project') this.layoutVersion++;
       if (k === 'areas' || k === 'project') this.areasVersion++;
@@ -176,6 +185,8 @@ export class App {
       if (k === 'project') { this.build = null; this.lastTiling = null; }
       this.pending.add(k);
     }
+    // roads and paths with switchbacks: re-wind them when their line or the ground under them changes
+    if (!this.stroke && kinds.some((k) => k === 'areas' || k === 'terrain' || k === 'project' || k === 'board')) this.rewind();
     if (previewStale && !this.stroke) this.schedulePreview();
     if (kinds.some((k) => !['selection', 'build', 'preview', 'terrain-edit'].includes(k))) this.scheduleSave();
     if (!this.raf) this.raf = requestAnimationFrame(() => {
@@ -242,7 +253,14 @@ export class App {
     this.project.terrain.editsAsset = id;
     this.project.terrain.editsLattice = { cell: e.cell, nx: e.nx, ny: e.ny };
     this.scheduleSave();
+    this.rewind();
     this.schedulePreview(50);
+  }
+
+  /** Re-work the switchback routes that need it (a derived part of the areas: not an undo step). */
+  private rewind() {
+    if (!this.project.areas.some((a) => a.switchbacks || a.route)) return;
+    if (updateRoutes(this.project.areas, this.terrain, this.cat.ratio, `${this.terrainSerial}:${this.previewCell}`)) { this.areasVersion++; this.pending.add('areas'); }
   }
 
   get stroking(): boolean { return !!this.stroke; }

@@ -2,7 +2,10 @@ import type { Project } from './types';
 import { defaultProject } from './defaults';
 import { getCatalog, Scale } from '../catalog/catalog';
 import { buildChain, Move } from '../track/solver';
-import { newArea, Area, AreaKind } from '../scenery/areas';
+import { newArea, Area, AreaKind, primitiveOutline } from '../scenery/areas';
+import { desertNoise } from '../terrain/noise';
+import { updateRoutes } from '../scenery/switchbacks';
+import { projectBoard, projectTerrain } from './derive';
 import type { Vec2, Pose } from '../core';
 
 /**
@@ -52,17 +55,20 @@ function riverValley(): Project {
   p.fit.formationHeight = 22;
   p.inventory = { '20-000': 1, '20-100': 2, '20-020': 1 };
   p.layout = oval('N', { x: 352, y: 101, h: 0 }, 'S248', 2, 'R249-45', 4);
-  // the south crossing on a timber trestle; the north one and Mill lane's bridge are plate girders
-  p.fit.bridgeStyle = 'girder';
-  p.fit.bridgeClearance = 8; // room under the decks to see the trestle bents
+  // the south crossing on a timber trestle, the north one a truss; Mill lane's road bridge is a plate
+  // girder. (Everything downstream of a crossing runs under its deck, so a deep girder or a big
+  // clearance there would sink the river's whole lower course.)
+  p.fit.bridgeStyle = 'truss';
+  p.fit.bridgeClearance = 5;
   p.bridges = [{ id: 'demo-trestle', x: 640, y: 101, rot: 0, length: 130, width: 50, style: 'trestle' }];
   const r = 160;
   p.areas = [
     area('river', 'Mill river', [[700, 692], [640, 560], [560, 400], [600, 250], [660, 130], [610, 8]], r, { width: 34 }),
     area('foliage', 'Riverside wood', [[690, 470], [760, 420], [790, 300], [730, 220], [670, 290], [640, 390]], r),
+    area('trail', 'Woodland path', [[500, 350], [640, 330], [700, 360], [760, 340], [830, 380], [900, 400]], r, {}),
     area('foliage', 'North wood', [[300, 520], [380, 560], [440, 540], [420, 490], [340, 480]], r),
     area('road', 'Valley lane', [[8, 300], [200, 280], [420, 200], [470, 40]], r, { lanes: 1, width: 25 }),
-    area('road', 'Mill lane', [[285, 325], [470, 300], [660, 262]], r, { lanes: 1, width: 25 }),
+    area('road', 'Mill lane', [[285, 325], [470, 300], [660, 262]], r, { lanes: 1, width: 25, bridgeStyle: 'girder' }),
     area('building', 'Farmhouse', box(250, 340, 45, 30, -8), r),
     area('building', 'Barn', box(330, 300, 55, 35, -14), r),
     area('field', 'Wheat field', [[800, 400], [920, 400], [920, 500], [800, 500]], r),
@@ -80,7 +86,8 @@ function mountainViaduct(): Project {
   p.layout = oval('N', { x: 376, y: 76, h: 0 }, 'S248', 1, 'R249-45', 4);
   p.tunnels = [{ id: 'demo-tunnel', x: 873, y: 325, rot: 90, length: 260, width: 100 }];
   p.bridges = [{ id: 'demo-viaduct', x: 500, y: 574, rot: 180, length: 230, width: 56, style: 'viaduct' }];
-  p.fit.bridgeClearance = 20; // a deep gorge under the viaduct's arches
+  // a gorge under the viaduct's arches: as deep as the track's height allows over the printed floor
+  p.fit.bridgeClearance = 12;
   const r = 160;
   p.areas = [
     area('river', 'Gorge stream', [[540, 630], [500, 580], [470, 470], [480, 400]], r, { width: 22 }),
@@ -89,6 +96,7 @@ function mountainViaduct(): Project {
     area('foliage', 'Pine forest', [[180, 380], [300, 450], [360, 360], [300, 230], [200, 250]], r),
     area('building', 'Station', box(540, 130, 80, 28, 0), r),
     area('road', 'Station road', [[540, 160], [600, 250], [700, 300]], r, { lanes: 1, width: 25 }),
+    area('trail', 'Gorge walk', [[300, 470], [380, 520], [470, 520], [560, 470], [620, 430]], r, { bridgeStyle: 'truss' }),
   ];
   return p;
 }
@@ -117,8 +125,59 @@ function riversideTown(): Project {
   return p;
 }
 
+/** An ellipse outline, for drawing buttes and mesas to size. */
+function ellipseArea(kind: AreaKind, name: string, cx: number, cy: number, w: number, l: number, rot: number, ratio: number, extra: Partial<Area> = {}): Area {
+  const prim = { type: 'ellipse' as const, cx, cy, w, l, rot };
+  return { ...area(kind, name, primitiveOutline(prim), ratio, extra), curve: undefined, prim };
+}
+
+/**
+ * N scale: a desert basin like northern Arizona's red-rock country. Mesas and buttes stand on a flat
+ * floor cut by dry washes, below the rim of a plateau; a river drops off the rim over a waterfall and
+ * crosses the line twice, and the track tunnels through a butte on its east curve.
+ */
+function arizona(): Project {
+  const p = base('N', 'Demo: Painted Desert (Arizona)');
+  p.board.spec = { width: 1500, length: 900, corners: [0, 1, 2, 3].map(() => ({ style: 'round' as const, radius: 40 })) };
+  // the basin floor sits a little below the track, so there's room under the bridges for the river
+  p.terrain = { source: 'generated', flatHeight: 14, noise: { ...desertNoise(23), baseHeight: 14 }, palette: 'desert' };
+  p.fit.formationHeight = 20;
+  p.fit.bridgeStyle = 'trestle';
+  p.fit.bridgeClearance = 6; // room to see the trestle bents over the river
+  p.inventory = { '20-000': 2, '20-110': 2 };
+  p.layout = oval('N', { x: 378, y: 130, h: 0 }, 'S248', 3, 'R282-45', 4);
+  p.bridges = [{ id: 'demo-truss', x: 637, y: 130, rot: 0, length: 130, width: 50, style: 'truss' }];
+  const r = 160;
+  p.areas = [
+    // the rim of the plateau along the north edge, with pines on top
+    area('plateau', 'Mogollon Rim', [[60, 780], [400, 770], [760, 790], [1100, 775], [1440, 785], [1440, 862], [60, 862]], r, { rough: 8 }),
+    area('foliage', 'Ponderosa pines', [[1080, 815], [1300, 805], [1380, 860], [1120, 868]], r),
+    // the river comes off the rim over a waterfall, winds between the buttes and leaves to the south
+    area('river', 'Little Colorado', [[820, 875], [800, 790], [760, 690], [705, 560], [760, 420], [700, 280], [640, 140], [600, 12]], r, { width: 26 }),
+    // monument valley: two mittens and a mesa on the basin floor, inside the loop
+    ellipseArea('butte', 'West Mitten', 470, 520, 64, 52, 15, r),
+    ellipseArea('butte', 'East Mitten', 585, 395, 58, 50, -20, r),
+    area('mesa', 'Rain God Mesa', [[910, 350], [1060, 340], [1090, 420], [1040, 495], [925, 480]], r, { rough: 5 }),
+    // a big butte on the east curve: the track tunnels through it
+    ellipseArea('butte', 'Spider Rock', 1395, 412, 112, 124, 0, r, { height: 72 }),
+    area('foliage', 'Juniper scrub', [[200, 250], [300, 238], [325, 320], [232, 342]], r),
+    area('foliage', 'Mesquite', [[820, 560], [900, 545], [915, 610], [840, 625]], r),
+    // Route 66 along the south edge, over the river on a road bridge, with a trading post
+    area('road', 'Route 66', [[380, 52], [800, 48], [1200, 55], [1470, 50]], r, { lanes: 1, width: 25 }),
+    area('building', 'Trading post', box(900, 88, 60, 26, 0), r),
+    // a walking trail from the trading post across the line and up to the mesa's foot
+    area('trail', 'Mesa trail', [[960, 66], [985, 180], [995, 255], [975, 300]], r, {}),
+    // a walking trail up the rim to the pines, wound into switchbacks on the steep slope below the rim
+    area('trail', 'Rim trail', [[1230, 722], [1235, 790], [1240, 845]], r, { curve: undefined, switchbacks: true }),
+  ];
+  // (the app re-winds it when it opens; worked out here too so the project is complete on its own)
+  updateRoutes(p.areas, projectTerrain(p, new Map(), projectBoard(p), 2), r, 'demo');
+  return p;
+}
+
 export const DEMOS: Demo[] = [
-  { id: 'river-valley', name: 'River valley', scale: 'N', blurb: 'An N-scale oval in rolling country. A river winds through the valley; the track crosses it on a timber trestle and a girder bridge, and a farm lane crosses it on a road bridge. The track climbs gently with the ground. There is a mill pond, woods, a farm and a level crossing.', make: riverValley },
-  { id: 'mountain-viaduct', name: 'Mountain viaduct', scale: 'N', blurb: 'An N-scale mountain line: a tunnel through one end, a long stone viaduct of arches over a gorge stream, and a beck that tumbles over a waterfall into a tarn.', make: mountainViaduct },
+  { id: 'river-valley', name: 'River valley', scale: 'N', blurb: 'An N-scale oval in rolling country. A river winds through the valley; the track crosses it on a timber trestle and a truss bridge, and a farm lane crosses it on a girder road bridge and a woodland path on a footbridge. The track climbs gently with the ground. There is a mill pond, woods, a farm and a level crossing.', make: riverValley },
+  { id: 'mountain-viaduct', name: 'Mountain viaduct', scale: 'N', blurb: 'An N-scale mountain line: a tunnel through one end, a long stone viaduct of arches over a gorge stream, and a beck that tumbles over a waterfall into a tarn, and a walking path up the gorge.', make: mountainViaduct },
+  { id: 'painted-desert', name: 'Painted Desert (Arizona)', scale: 'N', blurb: 'An N-scale oval in red-rock desert: a flat basin cut by dry washes under the rim of a plateau, with mesas and buttes like Monument Valley. The track tunnels through a butte, and a river drops off the rim over a waterfall and crosses the line on a timber trestle and a truss bridge. Route 66 runs past a trading post.', make: arizona },
   { id: 'riverside-town', name: 'Riverside town', scale: 'HO', blurb: 'A large HO oval beside a broad river (crossed twice on truss bridges), with a small town of streets, sidewalks and buildings inside the loop.', make: riversideTown },
 ];
