@@ -1,8 +1,8 @@
-import type { Vec2 } from '../core';
+import { type Vec2, insideRow } from '../core';
 import type { BridgeStyle } from '../terrain/fit';
 import { HeightGrid, cloneGrid, sample, groundDetail, linePass, DETAIL_RADIUS } from '../terrain/heightgrid';
 import { distanceField } from '../terrain/distance';
-import { Area, WATER_DROP, corridor, offsetPolyline, polylineLength, projectOnPolyline, roadLine, areaPath, isRoad, isRiver, isTrail, riverDepth, riverFallMin, riverFallGrade, insetOf, fixedLevel, hardEdge, trailDig, dishShape, bedProfile, trailHalfWidths, trailMaxHalf, TRAIL_MAX_GRADE, TRAIL_BUMPY, scaleFactor } from './areas';
+import { Area, WATER_DROP, corridor, offsetPolyline, polylineLength, projectOnPolyline, polylineProjector, roadLine, areaPath, isRoad, isRiver, isTrail, riverDepth, riverFallMin, riverFallGrade, insetOf, fixedLevel, hardEdge, trailDig, dishShape, bedProfile, trailHalfWidths, trailMaxHalf, TRAIL_MAX_GRADE, TRAIL_BUMPY, scaleFactor } from './areas';
 import { makeNoise2 } from '../terrain/noise';
 import { roadJunctions } from './junctions';
 
@@ -130,6 +130,13 @@ function inside(poly: Vec2[], x: number, y: number): boolean {
 }
 
 /** Grid index window covering a bounding box grown by `pad` (clamped to the grid). */
+/** Bounding box [x0, y0, x1, y1] of a polygon, a hair larger, for a quick reject before `inside`. */
+function bounds(poly: Vec2[]): [number, number, number, number] {
+  let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
+  for (const [x, y] of poly) { if (x < x0) x0 = x; if (x > x1) x1 = x; if (y < y0) y0 = y; if (y > y1) y1 = y; }
+  return [x0 - 1e-6, y0 - 1e-6, x1 + 1e-6, y1 + 1e-6];
+}
+
 function window(g: HeightGrid, pts: Vec2[], pad: number) {
   let x0 = Infinity, x1 = -Infinity, y0 = Infinity, y1 = -Infinity;
   for (const [x, y] of pts) { x0 = Math.min(x0, x); x1 = Math.max(x1, x); y0 = Math.min(y0, y); y1 = Math.max(y1, y); }
@@ -164,9 +171,10 @@ export function plotLevel(ref: HeightGrid, a: Area, caps?: Pins): number {
   const fixed = fixedLevel(a);
   if (fixed !== undefined) return fixed;
   const w = window(ref, poly, 0), within: number[] = [];
-  for (let j = w.j0; j <= w.j1; j++) for (let i = w.i0; i <= w.i1; i++) {
-    const x = ref.x0 + i * ref.cell, y = ref.y0 + j * ref.cell;
-    if (inside(poly, x, y)) within.push(ref.h[j * ref.nx + i]);
+  const row = new Uint8Array(Math.max(0, w.i1 - w.i0 + 1));
+  for (let j = w.j0; j <= w.j1; j++) {
+    insideRow(poly, ref.y0 + j * ref.cell, row.length, (i) => ref.x0 + (w.i0 + i) * ref.cell, row);
+    for (let i = w.i0; i <= w.i1; i++) if (row[i - w.i0]) within.push(ref.h[j * ref.nx + i]);
   }
   // small plots may fall between grid nodes: sample the ground at the corners instead
   if (!within.length) for (const [x, y] of poly) within.push(sample(ref, x, y));
@@ -184,10 +192,7 @@ function flattenPolygon(g: HeightGrid, a: Area, level: number, blend: number, ta
   if (w.i0 > w.i1 || w.j0 > w.j1) return;
   const nx = w.i1 - w.i0 + 1, ny = w.j1 - w.j0 + 1;
   const isIn = new Uint8Array(nx * ny);
-  for (let j = 0; j < ny; j++) for (let i = 0; i < nx; i++) {
-    const x = g.x0 + (w.i0 + i) * g.cell, y = g.y0 + (w.j0 + j) * g.cell;
-    if (inside(poly, x, y)) isIn[j * nx + i] = 1;
-  }
+  for (let j = 0; j < ny; j++) insideRow(poly, g.y0 + (w.j0 + j) * g.cell, nx, (i) => g.x0 + (w.i0 + i) * g.cell, isIn, j * nx);
   // (far enough to reach the middle of the plot too, for a dished bed)
   const reachIn = dish > 0 ? Math.max(pad, (w.i1 - w.i0 + w.j1 - w.j0) * g.cell) : pad;
   const dist = distanceField({ nx, ny, cell: g.cell, x0: g.x0 + w.i0 * g.cell, y0: g.y0 + w.j0 * g.cell }, [[...poly, poly[0]]], [], reachIn);
@@ -680,10 +685,11 @@ function flattenRoad(g: HeightGrid, a: Area, prof: { s: number[]; z: number[]; b
   const outA = new Float32Array(W * H).fill(NaN), levelA = new Float32Array(W * H);
   const erode = o.dish && a.erosion !== false ? bedErosion(a, o.dish, 'river') : null;
   const fallShapes = (o.falls ?? []).map((f) => ({ f, g: fallShape(f, Math.max(c.left, c.right), ratio) }));
+  const project = polylineProjector(line, reach);
   for (let j = w.j0; j <= w.j1; j++) for (let i = w.i0; i <= w.i1; i++) {
     const x = g.x0 + i * g.cell, y = g.y0 + j * g.cell;
-    const pr = projectOnPolyline(line, x, y);
-    if (pr.d2 > reach * reach) continue;
+    const pr = project(x, y);
+    if (!pr) continue;
     if (o.skip?.(x, y)) continue;
     if (o.skipS?.(pr.s)) continue;
     const tw = trail ? trailHalfWidths(a, ratio, pr.s) : null;
@@ -794,7 +800,8 @@ export function applyAreas(src: HeightGrid, areas: Area[], blend: number, ratio 
   // (main rivers before the streams that flow into them, so where they meet the main river's bed stays)
   // A river's or lake's inset is how deep its bed goes below its banks in the middle; the water
   // surface already sits its depth below them, so the bed is dished that much less below the water.
-  const inLake = (x: number, y: number) => water.lakes.some((l) => inside(l.poly, x, y));
+  const lakeBoxes = water.lakes.map((l) => bounds(l.poly));
+  const inLake = (x: number, y: number) => water.lakes.some((l, n) => { const b = lakeBoxes[n]; return x >= b[0] && x <= b[2] && y >= b[1] && y <= b[3] && inside(l.poly, x, y); });
   for (const id of water.rivers.keys()) {
     const a = todo.find((x) => x.id === id);
     if (!a) continue;
@@ -962,9 +969,10 @@ function cutUnderDeck(g: HeightGrid, rb: RoadBridge, tanB: number, floor = -Infi
   const spanFrom = rb.s0 - rb.start, spanTo = rb.s1 - rb.start;
   // (never below the printed floor: with too little room under the deck the clearance gives way)
   const under = (t: number) => Math.max(floor, interp({ s: cum, z: rb.top }, t) - rb.deck - (rb.depth ?? 0) - rb.clearance);
+  const project = polylineProjector(rb.line);
   for (let j = j0; j <= j1; j++) for (let i = i0; i <= i1; i++) {
     const x = g.x0 + i * g.cell, y = g.y0 + j * g.cell;
-    const pr = projectOnPolyline(rb.line, x, y);
+    const pr = project(x, y) ?? projectOnPolyline(rb.line, x, y);
     if (pr.beyond > 0 || pr.s < spanFrom || pr.s > spanTo) continue;
     const cap = under(pr.s) + Math.max(0, Math.abs(pr.lateral) - half) * tanB;
     const k = j * g.nx + i;

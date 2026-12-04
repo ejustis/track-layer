@@ -254,3 +254,19 @@ Measured on the default 1000 × 650 mm N board (oval, tunnel object, terrain max
 | T.8 | **A path up a cliff band cuts a stepped cleft**: after the dig clamp, the profile is held to `TRAIL_STAIR` (0.8) by the middle of its two envelopes (cut at the top, steps built at the foot), `notch` = how much further than the dig depth that goes; where it's above 0.05 mm the bed is the profile level across, with no bumps and no clamp to the ground. The 3D path ribbon is lifted by 0.25 + ½ × slope × the terrain mesh's spacing. | Within a 2 mm dig, a path straight up a mesa's 27 mm cliff was the cliff face itself, and its ribbon (draped on a finer grid than the 6 mm terrain mesh) disappeared into the mesh on the slope: the "broken" trail. A narrow cleft is what real trails up mesas do, and it leaves the rest of the mesa alone. |
 | R.24 | **Water defaults for epoxy** (supersede R.18's numbers): river surface 1.5 mm (N) below its banks, lakes 1.5 mm below their surroundings, default inset min(6 mm × 160/ratio, 0.2 × width). Deepest resin = inset − surface drop ≈ 4.5 mm (N), ≈ 8 mm (HO). | Scenic water resins pour about 3 mm at a time; the old defaults (up to 20 mm insets) asked for 9–19 mm deep pours, which need deep-pour casting resin, cure slowly, run hot and use a lot of resin. Painting the bed dark in the middle reads as deep water at 4–5 mm. |
 | F.5 | **The print's minimum floor bounds everything the fit and scenery cut** (`fitTerrain(…, floor)`, `applyAreas(…, { floor })`): beds never below min(level, floor); water caps under track and road bridges at least the floor; the ground cut under any bridge at least the floor; the bank rounding where a bridge's ground meets open track floored; and a last pass in `applyAreas` lifts any cell it took below the floor (unless the ground already was). The build warns per bridge whose under-deck level is below floor + 1 mm. | A river runs under every bridge downstream of it, so one low deck (a girder's 5 mm, a big clearance) sank a whole lower course, and a 7 mm inset then dished it 2–8 mm below the board. A floor rule at each cut, plus a final guard, is simpler than proving every path stays above it. |
+
+## Scenery performance pass
+Measured on the demo layouts at editing (preview) resolution with `npm run bench` (`tests/bench/demos.bench.test.ts`). The fitted terrain is bit-identical before and after, at preview and full resolution.
+
+| Step | Before | After |
+|---|---|---|
+| Fit, River valley | 1.5–1.7 s | 0.43–0.6 s |
+| Fit, Mountain viaduct | 1.9–2.0 s | 0.6–0.76 s |
+| Fit, Painted Desert | 1.3–1.4 s | 0.28–0.47 s |
+| Fit, Riverside town | 2.0–2.3 s | 0.31–0.5 s |
+| Terrain with landforms, Painted Desert | 0.21–0.24 s | 0.07–0.1 s |
+
+| # | Decision | Why |
+|---|---|---|
+| SP.1 | **Grid scans against a road or river line use `polylineProjector`**, an exact branch and bound over runs of 16 segments, seeded with the previous cell's nearest segment. It tests the survivors in index order with the same arithmetic, so its answers (ties included) equal `projectOnPolyline`'s. | `flattenRoad` measured every cell in the corridor's bounding box against every segment of the line: about 65 % of a scenery-heavy fit. |
+| SP.2 | **Polygon fills use `insideRow`**: each row's edge crossings are worked out once and walked in order, instead of a point-in-polygon test per cell (plots, lakes, landforms). The lake check in rivers rejects by bounding box first. | Same answers as `pointInPolygon`, for O(edges + cells) per row. |

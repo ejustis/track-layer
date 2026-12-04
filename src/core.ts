@@ -48,6 +48,26 @@ export function pointInPolygon(p: Vec2, poly: Polygon): boolean {
   return inside;
 }
 
+/**
+ * `pointInPolygon` for a row of points at height `y`, x = `xAt(0..n-1)` (non-decreasing): writes 1/0
+ * into `mask[off + i]`. The edge crossings of the row are worked out once with the same arithmetic,
+ * so each answer is exactly what `pointInPolygon` gives, at a fraction of the cost.
+ */
+export function insideRow(poly: Polygon, y: number, n: number, xAt: (i: number) => number, mask: Uint8Array, off = 0): void {
+  const xs: number[] = [];
+  for (let i = 0, j = poly.length - 1; i < poly.length; j = i++) {
+    const a = poly[i], b = poly[j];
+    if ((a[1] > y) !== (b[1] > y)) xs.push(((b[0] - a[0]) * (y - a[1])) / (b[1] - a[1]) + a[0]);
+  }
+  xs.sort((p, q) => p - q);
+  // inside when an odd number of crossings lie strictly right of x
+  for (let i = 0, p = 0; i < n; i++) {
+    const x = xAt(i);
+    while (p < xs.length && xs[p] <= x) p++;
+    mask[off + i] = (xs.length - p) & 1;
+  }
+}
+
 /** Point-in-region for an outline with holes (even-odd over all rings). */
 export function pointInRings(p: Vec2, rings: Polygon[]): boolean {
   let c = 0;

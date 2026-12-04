@@ -513,8 +513,8 @@ export function dedupe(pts: Vec2[], tol = 1): Vec2[] {
  * Nearest point on a polyline: distance along it, signed lateral offset (+ = left), squared distance,
  * and how far the point lies beyond the polyline's ends (0 alongside it).
  */
-export function projectOnPolyline(pts: Vec2[], x: number, y: number): { s: number; lateral: number; d2: number; beyond: number } {
-  let best = { s: 0, lateral: 0, d2: Infinity, beyond: 0 }, acc = 0;
+export function projectOnPolyline(pts: Vec2[], x: number, y: number): Projection {
+  let bd2 = Infinity, bs = 0, blat = 0, bbey = 0, acc = 0;
   const last = pts.length - 1;
   for (let i = 1; i < pts.length; i++) {
     const ax = pts[i - 1][0], ay = pts[i - 1][1], dx = pts[i][0] - ax, dy = pts[i][1] - ay;
@@ -523,7 +523,7 @@ export function projectOnPolyline(pts: Vec2[], x: number, y: number): { s: numbe
     const t = Math.max(0, Math.min(1, raw));
     const px = ax + dx * t, py = ay + dy * t;
     const d2 = (x - px) ** 2 + (y - py) ** 2;
-    if (d2 < best.d2) {
+    if (d2 < bd2) {
       const cross = ((x - ax) * -dy + (y - ay) * dx) / L; // signed distance from the segment's line
       // Past either end of the whole line: lateral from the end segment's line, plus how far past.
       // Alongside a segment: exactly its signed distance (no rounding, so `beyond` is exactly 0).
@@ -532,9 +532,91 @@ export function projectOnPolyline(pts: Vec2[], x: number, y: number): { s: numbe
       if (i === 1 && raw < 0) beyond = -raw * L;
       else if (i === last && raw > 1) beyond = (raw - 1) * L;
       else if (raw < 0 || raw > 1) lateral = (cross >= 0 ? 1 : -1) * Math.sqrt(d2);
-      best = { s: acc + t * L, lateral, d2, beyond };
+      bd2 = d2; bs = acc + t * L; blat = lateral; bbey = beyond;
     }
     acc += L;
   }
-  return best;
+  return { s: bs, lateral: blat, d2: bd2, beyond: bbey };
+}
+
+export type Projection = { s: number; lateral: number; d2: number; beyond: number };
+
+const CHUNK = 16;
+
+/**
+ * `projectOnPolyline` for many nearby points against one line (a grid scan), when only points within
+ * `reach` of it matter. Exact branch and bound: the last answer's segment gives an upper bound, and
+ * runs of segments (and single segments) whose bounding box is further away than that are skipped.
+ * The rest are tested in index order with the same arithmetic, so the result, ties included, is
+ * exactly what `projectOnPolyline` gives. Returns null when the line is further than `reach`.
+ */
+export function polylineProjector(pts: Vec2[], reach = Infinity): (x: number, y: number) => Projection | null {
+  const n = pts.length - 1; // segments 1..n
+  if (n < 1) return () => null;
+  const P = new Float64Array(2 * pts.length);
+  pts.forEach((p, i) => { P[2 * i] = p[0]; P[2 * i + 1] = p[1]; });
+  const cum = new Float64Array(n + 1), box = new Float64Array(4 * (n + 1));
+  let acc = 0;
+  for (let i = 1; i <= n; i++) {
+    cum[i] = acc;
+    const ax = P[2 * i - 2], ay = P[2 * i - 1], bx = P[2 * i], by = P[2 * i + 1], dx = bx - ax, dy = by - ay;
+    acc += Math.sqrt(dx * dx + dy * dy) || 1;
+    box[4 * i] = Math.min(ax, bx); box[4 * i + 1] = Math.min(ay, by); box[4 * i + 2] = Math.max(ax, bx); box[4 * i + 3] = Math.max(ay, by);
+  }
+  const nc = Math.ceil(n / CHUNK), cbox = new Float64Array(4 * nc);
+  for (let c = 0; c < nc; c++) {
+    let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
+    for (let i = c * CHUNK + 1; i <= Math.min(n, (c + 1) * CHUNK); i++) {
+      x0 = Math.min(x0, box[4 * i]); y0 = Math.min(y0, box[4 * i + 1]); x1 = Math.max(x1, box[4 * i + 2]); y1 = Math.max(y1, box[4 * i + 3]);
+    }
+    cbox[4 * c] = x0; cbox[4 * c + 1] = y0; cbox[4 * c + 2] = x1; cbox[4 * c + 3] = y1;
+  }
+  // squared distance from a point to a box (a lower bound on the distance to anything in it; the cut
+  // below gets a hair of slack so rounding can never reject the true nearest)
+  const boxD2 = (b: Float64Array, k: number, x: number, y: number) => {
+    const ex = Math.max(b[k] - x, 0, x - b[k + 2]), ey = Math.max(b[k + 1] - y, 0, y - b[k + 3]);
+    return ex * ex + ey * ey;
+  };
+  const segD2 = (i: number, x: number, y: number) => {
+    const ax = P[2 * i - 2], ay = P[2 * i - 1], dx = P[2 * i] - ax, dy = P[2 * i + 1] - ay;
+    const L2 = dx * dx + dy * dy;
+    const raw = L2 ? ((x - ax) * dx + (y - ay) * dy) / L2 : 0;
+    const t = Math.max(0, Math.min(1, raw));
+    const px = ax + dx * t, py = ay + dy * t;
+    return (x - px) ** 2 + (y - py) ** 2;
+  };
+  const r2 = reach * reach;
+  let hint = 1;
+  return (x, y) => {
+    const ub = Math.min(r2, segD2(hint, x, y));
+    const cut = ub + 1e-9 * (1 + ub);
+    let bd2 = Infinity, bi = 0, braw = 0;
+    for (let c = 0; c < nc; c++) {
+      if (boxD2(cbox, 4 * c, x, y) > cut) continue;
+      const end = Math.min(n, (c + 1) * CHUNK);
+      for (let i = c * CHUNK + 1; i <= end; i++) {
+        if (boxD2(box, 4 * i, x, y) > cut) continue;
+        const ax = P[2 * i - 2], ay = P[2 * i - 1], dx = P[2 * i] - ax, dy = P[2 * i + 1] - ay;
+        const L2 = dx * dx + dy * dy;
+        const raw = L2 ? ((x - ax) * dx + (y - ay) * dy) / L2 : 0;
+        const t = Math.max(0, Math.min(1, raw));
+        const px = ax + dx * t, py = ay + dy * t;
+        const d2 = (x - px) ** 2 + (y - py) ** 2;
+        if (d2 < bd2) { bd2 = d2; bi = i; braw = raw; }
+      }
+    }
+    if (!bi) return null;
+    hint = bi;
+    if (bd2 > r2) return null;
+    // the same finishing arithmetic as projectOnPolyline, for the winning segment
+    const i = bi, raw = braw;
+    const ax = P[2 * i - 2], ay = P[2 * i - 1], dx = P[2 * i] - ax, dy = P[2 * i + 1] - ay;
+    const L = Math.sqrt(dx * dx + dy * dy) || 1, t = Math.max(0, Math.min(1, raw));
+    const cross = ((x - ax) * -dy + (y - ay) * dx) / L;
+    let lateral = cross, beyond = 0;
+    if (i === 1 && raw < 0) beyond = -raw * L;
+    else if (i === n && raw > 1) beyond = (raw - 1) * L;
+    else if (raw < 0 || raw > 1) lateral = (cross >= 0 ? 1 : -1) * Math.sqrt(bd2);
+    return { s: cum[i] + t * L, lateral, d2: bd2, beyond };
+  };
 }
