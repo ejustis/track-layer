@@ -82,3 +82,56 @@ export function distanceField(g: Lattice, lines: Vec2[][], points: Vec2[] = [], 
   for (let k = 0; k < d.length; k++) { const v = d[k] * g.cell; d[k] = v > maxDist ? Infinity : v; }
   return d;
 }
+
+/** Like dt1d, but also records which sample each output came from (arg[q] = p). */
+function dt1dArg(f: Float64Array, n: number, d: Float64Array, arg: Int32Array, v: Int32Array, z: Float64Array): void {
+  let k = -1;
+  for (let q = 0; q < n; q++) {
+    if (f[q] >= INF) continue;
+    if (k < 0) { k = 0; v[0] = q; z[0] = -INF; z[1] = INF; continue; }
+    let s: number;
+    for (;;) {
+      const p = v[k];
+      s = (f[q] + q * q - (f[p] + p * p)) / (2 * q - 2 * p);
+      if (s <= z[k]) k--; else break;
+    }
+    k++; v[k] = q; z[k] = s; z[k + 1] = INF;
+  }
+  if (k < 0) { for (let q = 0; q < n; q++) { d[q] = INF; arg[q] = -1; } return; }
+  k = 0;
+  for (let q = 0; q < n; q++) {
+    while (z[k + 1] < q) k++;
+    const p = v[k];
+    d[q] = (q - p) * (q - p) + f[p];
+    arg[q] = p;
+  }
+}
+
+/**
+ * Nearest seed for every cell: `seed[k]` is a value index (or -1 for no seed). Returns the distance in
+ * cells and the value index of the nearest seed (-1 where there are none). Exact, O(cells).
+ */
+export function nearestSeed(nx: number, ny: number, seed: Int32Array): { dist: Float32Array; idx: Int32Array } {
+  const n = Math.max(nx, ny);
+  const f = new Float64Array(n), d = new Float64Array(n), z = new Float64Array(n + 1);
+  const v = new Int32Array(n), arg = new Int32Array(n);
+  const tmp = new Float64Array(nx * ny), rowOf = new Int32Array(nx * ny);
+  for (let i = 0; i < nx; i++) {
+    for (let j = 0; j < ny; j++) f[j] = seed[j * nx + i] >= 0 ? 0 : INF;
+    dt1dArg(f, ny, d, arg, v, z);
+    for (let j = 0; j < ny; j++) { tmp[j * nx + i] = d[j]; rowOf[j * nx + i] = arg[j]; }
+  }
+  const dist = new Float32Array(nx * ny), idx = new Int32Array(nx * ny);
+  for (let j = 0; j < ny; j++) {
+    for (let i = 0; i < nx; i++) f[i] = tmp[j * nx + i];
+    dt1dArg(f, nx, d, arg, v, z);
+    for (let i = 0; i < nx; i++) {
+      const k = j * nx + i;
+      if (d[i] >= INF / 2 || arg[i] < 0) { dist[k] = Infinity; idx[k] = -1; continue; }
+      const col = arg[i], row = rowOf[j * nx + col];
+      dist[k] = Math.sqrt(d[i]);
+      idx[k] = row >= 0 ? seed[row * nx + col] : -1;
+    }
+  }
+  return { dist, idx };
+}

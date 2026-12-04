@@ -1,12 +1,13 @@
 import type { ManifoldToplevel, Manifold, CrossSection } from 'manifold-3d';
-import { Area, offsetPolyline } from '../scenery/areas';
-import type { RoadBridge } from '../scenery/flatten';
+import { Area } from '../scenery/areas';
 import { Vec2, Vec3, Polygon, bbox, pointInRings } from '../core';
 import { getCatalog, Scale } from '../catalog/catalog';
 import { Layout, worldPieces, railJoints } from '../track/layout';
 import { HeightGrid, sample, erode, gridRange, makeGrid } from '../terrain/heightgrid';
-import { fitTerrain, FitParams, FitResult, TunnelObject, BridgeObject, bridgeSettings } from '../terrain/fit';
+import { fitTerrain, FitParams, FitResult, TunnelObject, BridgeObject, bridgeSettings, underDeckFor } from '../terrain/fit';
 import { distanceField } from '../terrain/distance';
+import { riseAt, MAX_JOINT_BREAK } from '../terrain/grade';
+import { trackBridges, roadBridgesStyled, deckPieces, deckHulls, supportHulls, pocketHulls, STYLE_NAMES, StyledBridge, Hull, cumLength, frameAt } from './bridgestyles';
 import { time } from '../perf';
 import { computeTiling, Printer, Tiling, AvoidPoint, Tile } from './tiling';
 import { heightfieldSolid, heightfieldSolidAdaptive, corridor, toTriMesh, TriMesh, manifoldFromTriMesh, disc, extrudeBetween } from '../geometry/mesh';
@@ -67,7 +68,7 @@ export interface Part {
 export interface BuildOutput {
   parts: Part[];
   tiling: Tiling;
-  fit: Pick<FitResult, 'runs' | 'levels' | 'samples' | 'centrelines' | 'tunnelLines' | 'bridgeLines' | 'bridges' | 'roadGrades' | 'roadBridges'>;
+  fit: Pick<FitResult, 'runs' | 'levels' | 'samples' | 'centrelines' | 'tunnelLines' | 'bridgeLines' | 'bridges' | 'roadGrades' | 'roadBridges' | 'rise' | 'riseGrid'>;
   fittedGrid: HeightGrid;
   joints: JointFeature[];
   fixings: FixingFeature[];
@@ -201,9 +202,26 @@ export async function buildParts(wasm: ManifoldToplevel, input: BuildInput, prog
   const { print, printer, joints: J, fixing: FX, lids: LIDS } = input;
   progress('Fitting terrain to track', 0.02);
   const wps = worldPieces(cat, input.layout);
-  const fit = time('fitTerrain', () => fitTerrain(cat, input.terrain, wps, input.fit, input.tunnels ?? [], input.areas ?? [], input.bridges ?? []));
+  const fit = time('fitTerrain', () => fitTerrain(cat, input.terrain, wps, input.fit, input.tunnels ?? [], input.areas ?? [], input.bridges ?? [], print.minFloor));
   const lv = fit.levels;
   const grid = fit.grid;
+  // a bridge whose underside leaves less room than the floor needs: the water and ground under it can't
+  // go low enough, so they stop at the floor and the clearance is less than asked for
+  for (const b of fit.bridges) {
+    const low = underDeckFor(cat, input.fit, lv, b.style) + Math.min(0, ...b.deckRise.flat());
+    if (low < print.minFloor + 1) {
+      warnings.push(`${roomText(low)} under a ${b.style} bridge${b.water ? ' over water' : ''}: the ground and water under it stop at the minimum floor (${print.minFloor} mm), so it has less clearance than set. Raise "Ground level at the track", lower the bridge clearance${b.style === 'girder' ? ', or use a style without girders under the deck' : ''}.`);
+      break;
+    }
+  }
+  for (const rb of fit.roadBridges ?? []) {
+    const low = Math.min(...rb.top) - rb.deck - (rb.depth ?? 0) - rb.clearance;
+    if (low < print.minFloor + 1) {
+      warnings.push(`${roomText(low)} under the bridge carrying ${rb.name}: the ground and water under it stop at the minimum floor (${print.minFloor} mm), so it has less clearance than set. Lower the bridge clearance (Fit tab)${rb.style === 'girder' ? ', or give it a style without girders under the deck' : ''}.`);
+      break;
+    }
+  }
+  if (fit.rise.worstBreak > MAX_JOINT_BREAK + 1e-4) warnings.push(`The track's grade changes by ${(fit.rise.worstBreak * 100).toFixed(1)}% at a rail joint (more than ${(MAX_JOINT_BREAK * 100).toFixed(0)}%); lower the steepest grade or smooth the ground there`);
   const roadHW = C.roadbedWidth / 2;
   const allTrackPts = densify(fit.centrelines, grid.cell);
   const tunnelPts = densify(fit.tunnelLines, grid.cell);
@@ -243,13 +261,14 @@ export async function buildParts(wasm: ManifoldToplevel, input: BuildInput, prog
   }
   for (const run of fit.runs) for (const p of run.portals) avoid.push({ p: [p.x, p.y], r: 40, w: 10, why: 'portal' });
   // seams through a bridge's abutment would split its deck pocket; through a pier, the pier
-  for (const br of fit.bridges) {
-    for (const line of br.deck) for (const q of [line[0], line[line.length - 1]]) avoid.push({ p: q, r: 25, w: 8, why: 'bridge abutment' });
-    for (const q of br.piers) avoid.push({ p: [q.x, q.y], r: 20, w: 8, why: 'bridge pier' });
-  }
-  for (const rb of fit.roadBridges ?? []) {
-    for (const q of [rb.line[0], rb.line[rb.line.length - 1]]) avoid.push({ p: q, r: 25, w: 8, why: 'road bridge abutment' });
-    for (const q of rb.piers) avoid.push({ p: [q.x, q.y], r: 20, w: 8, why: 'road bridge pier' });
+  const BS = bridgeSettings(cat, input.fit);
+  const styled: StyledBridge[] = [...trackBridges(fit.bridges, lv, BS), ...roadBridgesStyled(fit.roadBridges ?? [], BS)];
+  for (const sb of styled) {
+    const line = sb.path.line, cum = cumLength(line);
+    for (const q of [line[0], line[line.length - 1]]) avoid.push({ p: q, r: 25, w: 8, why: sb.road ? 'road bridge abutment' : 'bridge abutment' });
+    // bents and arch piers are close together: keep seams off them but don't insist
+    const pierR = sb.path.style === 'trestle' || sb.path.style === 'viaduct' ? 8 : 20;
+    for (const d of sb.supports) avoid.push({ p: frameAt(sb.path, cum, d).p, r: pierR, w: sb.path.style === 'trestle' || sb.path.style === 'viaduct' ? 4 : 8, why: sb.road ? 'road bridge pier' : 'bridge pier' });
   }
   for (const mi of modelInfo) avoid.push({ p: [(mi.b.min[0] + mi.b.max[0]) / 2, (mi.b.min[1] + mi.b.max[1]) / 2], r: Math.max(mi.b.max[0] - mi.b.min[0], mi.b.max[1] - mi.b.min[1]) / 2 + 8, w: 6, why: 'model' });
   for (const p of railJoints(wps)) avoid.push({ p, r: 8, w: 2, why: 'rail joiner' });
@@ -262,7 +281,7 @@ export async function buildParts(wasm: ManifoldToplevel, input: BuildInput, prog
     const crosses = tiling.xs.slice(1, -1).some((x) => x > mi.b.min[0] && x < mi.b.max[0]) || tiling.ys.slice(1, -1).some((y) => y > mi.b.min[1] && y < mi.b.max[1]);
     if (crosses && !mi.m.separate) warnings.push(`Model "${mi.m.name}" crosses a tile seam (move it, or set it to print as a separate part)`);
   }
-  const fitOut = { runs: fit.runs, levels: lv, samples: fit.samples, centrelines: fit.centrelines, tunnelLines: fit.tunnelLines, bridgeLines: fit.bridgeLines, bridges: fit.bridges, roadGrades: fit.roadGrades, roadBridges: fit.roadBridges };
+  const fitOut = { runs: fit.runs, levels: lv, samples: fit.samples, centrelines: fit.centrelines, tunnelLines: fit.tunnelLines, bridgeLines: fit.bridgeLines, bridges: fit.bridges, roadGrades: fit.roadGrades, roadBridges: fit.roadBridges, rise: fit.rise, riseGrid: fit.riseGrid };
   if (input.previewOnly) {
     return { parts: [], tiling, fit: fitOut, fittedGrid: grid, joints: [], fixings: [], hardware: [], lidTiles: [], separateModels: [], warnings };
   }
@@ -304,8 +323,12 @@ export async function buildParts(wasm: ManifoldToplevel, input: BuildInput, prog
   const seatCS0 = corridor(wasm, fit.centrelines, roadHW + input.fit.seatTolerance);
   const motorDiscs = wirePoints.filter((w) => w.kind === 'motor').map((w) => disc(w.p, 8, 16));
   const seatCS = motorDiscs.length ? seatCS0.add(new wasm.CrossSection(motorDiscs, 'Positive')) : seatCS0;
-  const seat = extrudeBetween(seatCS, lv.roadbedBottom, lv.railTop + 0.5);
-  const envelope = extrudeBetween(corridor(wasm, fit.centrelines, C.clearance.width / 2), lv.railTop, lv.clearanceTop);
+  // On a grade, flat solids along the track are lifted by the track's rise where they stand (refined
+  // first so long faces bend with it); vertices on the board stay put.
+  const RG = fit.riseGrid, graded = RG.max > 0;
+  const lift = (m: Manifold): Manifold => (graded ? m.refineToLength(4).warp((v) => { if (v[2] > 0.25) v[2] += riseAt(RG, v[0], v[1]); }) : m);
+  const seat = lift(extrudeBetween(seatCS, lv.roadbedBottom, lv.railTop + 0.5));
+  const envelope = lift(extrudeBetween(corridor(wasm, fit.centrelines, C.clearance.width / 2), lv.railTop, lv.clearanceTop));
   // The bore is built per tile from short convex pieces: the hull of the bore profile (walls plus
   // a 45° roof) at both ends of each ~8 mm piece of tunnel centreline. Pieces are stretched 1 mm
   // past their ends so bends leave no gaps.
@@ -320,7 +343,7 @@ export async function buildParts(wasm: ManifoldToplevel, input: BuildInput, prog
       const L = Math.hypot(c[0] - a[0], c[1] - a[1]) || 1;
       const ux = (c[0] - a[0]) / L, uy = (c[1] - a[1]) / L, nx = -uy, ny = ux;
       const pts: Vec3[] = [];
-      for (const [px, py, ext] of [[a[0], a[1], -1], [c[0], c[1], 1]]) for (const [u, z] of prof) pts.push([px + ux * ext + nx * u, py + uy * ext + ny * u, z]);
+      for (const [px, py, ext] of [[a[0], a[1], -1], [c[0], c[1], 1]]) { const zr = riseAt(RG, px, py); for (const [u, z] of prof) pts.push([px + ux * ext + nx * u, py + uy * ext + ny * u, z + zr]); }
       return wasm.Manifold.hull(pts);
     });
     return wasm.Manifold.union(hulls);
@@ -335,71 +358,21 @@ export async function buildParts(wasm: ManifoldToplevel, input: BuildInput, prog
   }
 
   // ----- bridges -----
-  // Each bridge is a printed deck (a slab the roadbed sits on, with low parapets either side) resting
-  // in a pocket cut into the formation at each end. Longer bridges stand on piers printed with the
-  // tiles; the deck splits over each pier so every piece fits the printer.
-  const BS = bridgeSettings(cat, input.fit);
+  // Each bridge (track or road) is a printed deck in its style resting in a pocket cut into the ground
+  // at each end. Its supports (plain piers, trestle bents or a viaduct's arched wall) are printed with
+  // the tiles, up to just under the deck; the deck splits over the supports so every piece fits the
+  // printer. All of it is built from convex pieces that follow the deck's grade.
+  const hullUnion = (hs: Hull[]): Manifold | null => (hs.length ? wasm.Manifold.union(hs.map((h) => wasm.Manifold.hull(h))) : null);
   const deckLines = fit.bridges.flatMap((b) => b.deck);
   const deckHW = lv.deckHalfWidth;
-  const pocketCS = deckLines.length ? ribbon(wasm, deckLines, deckHW + print.tolerance, -(deckHW + print.tolerance), print.tolerance) : null;
-  const pocket = pocketCS ? extrudeBetween(pocketCS, lv.deckBottom - print.tolerance, lv.railTop + 0.5) : null;
-  const pierRects: Vec2[][] = [];
-  for (const b of fit.bridges) for (const q of b.piers) {
-    const c = Math.cos((q.h * Math.PI) / 180), sn = Math.sin((q.h * Math.PI) / 180), u = BS.pier / 2, v = deckHW + 1;
-    pierRects.push(([[-u, -v], [u, -v], [u, v], [-u, v]] as Vec2[]).map(([a, bb]) => [q.x + a * c - bb * sn, q.y + a * sn + bb * c]));
-  }
-  // piers stop just under the deck so it sits on them, not on the bearings alone
-  const piers = pierRects.length ? extrudeBetween(new wasm.CrossSection(pierRects, 'Positive'), 0, lv.deckBottom - print.tolerance) : null;
+  const supports = hullUnion(styled.flatMap((sb) => supportHulls(sb.path, BS, sb.from, sb.to, sb.supports, print.tolerance)));
+  const pockets = hullUnion(styled.flatMap((sb) => pocketHulls(sb, BS, print.tolerance, sb.road ? sb.path.parapetHeight + 2 : lv.railTop - lv.roadbedBottom + 0.5)));
   for (const b of fit.bridges) {
     if (b.deck.length > 1) warnings.push(`A bridge's track branches: its deck is printed as ${b.deck.length} pieces`);
   }
-
-  // Road bridges: a deck following the road's grade (built from short convex pieces, like the bore),
-  // the full width of the road and its sidewalks, with low parapets along both edges, resting in a
-  // pocket at each end.
-  const roadDeckPieces = (rb: RoadBridge, grow: number, below: number, above: number, from: number, to: number): Manifold[] => {
-    const out: Manifold[] = [];
-    for (let k = 1; k < rb.line.length; k++) {
-      const a = rb.line[k - 1], c = rb.line[k], L = Math.hypot(c[0] - a[0], c[1] - a[1]);
-      if (L < 1e-6) continue;
-      const ux = (c[0] - a[0]) / L, uy = (c[1] - a[1]) / L, nx = -uy, ny = ux, ext = grow > 0 ? grow : 0.3;
-      const pts: Vec3[] = [];
-      for (const [p, z, e] of [[a, rb.top[k - 1], k === 1 ? -grow : -ext], [c, rb.top[k], k === rb.line.length - 1 ? grow : ext]] as [Vec2, number, number][]) {
-        for (const o of [from, to]) for (const dz of [-below, above]) pts.push([p[0] + ux * e + nx * o, p[1] + uy * e + ny * o, z + dz]);
-      }
-      out.push(wasm.Manifold.hull(pts));
-    }
-    return out;
-  };
   const roadBridges = fit.roadBridges ?? [];
-  // road bridge piers: a block across the road's width under each pier position, up to just under
-  // the deck (printed with the tiles, like the track's)
-  const roadPierRects: Vec2[][] = [];
-  const roadPierSolids: Manifold[] = [];
-  for (const rb of roadBridges) for (const q of rb.piers) {
-    const c = Math.cos((q.h * Math.PI) / 180), sn = Math.sin((q.h * Math.PI) / 180), u = rb.pierThickness / 2;
-    const rect = ([[-u, -rb.right - 1], [u, -rb.right - 1], [u, rb.left + 1], [-u, rb.left + 1]] as Vec2[]).map(([a, b]) => [q.x + a * c - b * sn, q.y + a * sn + b * c] as Vec2);
-    roadPierRects.push(rect);
-    roadPierSolids.push(extrudeBetween(new wasm.CrossSection([rect], 'Positive'), 0, q.top - rb.deck - print.tolerance));
-  }
-  const roadPiers = roadPierSolids.length ? wasm.Manifold.union(roadPierSolids) : null;
-  /** The part of a road bridge's deck between two distances along its deck line. */
-  const sliceDeck = (rb: RoadBridge, d0: number, d1: number): RoadBridge => {
-    const cum = [0];
-    for (let k = 1; k < rb.line.length; k++) cum.push(cum[k - 1] + Math.hypot(rb.line[k][0] - rb.line[k - 1][0], rb.line[k][1] - rb.line[k - 1][1]));
-    const at = (d: number): [Vec2, number] => {
-      for (let k = 1; k < rb.line.length; k++) if (cum[k] >= d || k === rb.line.length - 1) {
-        const t = Math.max(0, Math.min(1, (d - cum[k - 1]) / (cum[k] - cum[k - 1] || 1)));
-        return [[rb.line[k - 1][0] + (rb.line[k][0] - rb.line[k - 1][0]) * t, rb.line[k - 1][1] + (rb.line[k][1] - rb.line[k - 1][1]) * t], rb.top[k - 1] + (rb.top[k] - rb.top[k - 1]) * t];
-      }
-      return [rb.line[0], rb.top[0]];
-    };
-    const [p0, z0] = at(d0), [p1, z1] = at(d1), line: Vec2[] = [p0], top = [z0];
-    for (let k = 0; k < rb.line.length; k++) if (cum[k] > d0 + 1e-6 && cum[k] < d1 - 1e-6) { line.push(rb.line[k]); top.push(rb.top[k]); }
-    line.push(p1); top.push(z1);
-    return { ...rb, line, top };
-  };
-  const roadPockets = roadBridges.length ? wasm.Manifold.union(roadBridges.flatMap((rb) => roadDeckPieces(rb, print.tolerance, rb.deck + print.tolerance, rb.parapetHeight + 2, -rb.right - print.tolerance, rb.left + print.tolerance))) : null;
+  // the hollowing leaves solid ground under the supports
+  const supportKeep: Vec2[][] = supports ? polysOf(supports.project().offset(1, 'Miter', 2)) : [];
 
   // ----- cavity height grid (hollowing) -----
   let cavity: Float32Array | null = null;
@@ -411,26 +384,27 @@ export async function buildParts(wasm: ManifoldToplevel, input: BuildInput, prog
     cavity = new Float32Array(er.h.length);
     for (let k = 0; k < cavity.length; k++) cavity[k] = er.h[k] - print.wall;
     const floorCap = lv.roadbedBottom - print.minFloor;
+    const Rk = (k: number) => (graded ? RG.h[k] : 0); // the rise lattice is on the fitted grid
     const dTrack = distanceField(grid, fit.centrelines, [], roadHW + input.fit.shoulder + print.wall + 2);
-    for (let k = 0; k < cavity.length; k++) if (dTrack[k] <= roadHW + input.fit.shoulder + print.wall) cavity[k] = Math.min(cavity[k], floorCap);
+    for (let k = 0; k < cavity.length; k++) if (dTrack[k] <= roadHW + input.fit.shoulder + print.wall) cavity[k] = Math.min(cavity[k], floorCap + Rk(k));
     for (const rb of roadBridges) {
       const hw = Math.max(rb.left, rb.right) + print.tolerance + print.wall;
       const dR = distanceField(grid, [rb.line], [], hw + 2);
-      const cap = Math.min(...rb.top) - rb.deck - print.tolerance - print.minFloor;
+      const cap = Math.min(...rb.top) - rb.deck - (rb.depth ?? 0) - print.tolerance - print.minFloor;
       for (let k = 0; k < cavity.length; k++) if (dR[k] <= hw) cavity[k] = Math.min(cavity[k], cap);
     }
     if (deckLines.length) {
       // keep a full floor under the deck pockets
       const dD = distanceField(grid, deckLines, [], deckHW + print.wall + 2);
-      const pocketCap = lv.deckBottom - print.tolerance - print.minFloor;
-      for (let k = 0; k < cavity.length; k++) if (dD[k] <= deckHW + print.tolerance + print.wall) cavity[k] = Math.min(cavity[k], pocketCap);
+      const pocketCap = lv.deckBottom - BS.girderDepth - print.tolerance - print.minFloor;
+      for (let k = 0; k < cavity.length; k++) if (dD[k] <= deckHW + print.tolerance + print.wall) cavity[k] = Math.min(cavity[k], pocketCap + Rk(k));
     }
     if (tunnelPts.length) {
       const R = lv.boreHalfWidth + print.wall + (LIDS.mode === 'removable' ? LIDS.margin + print.wall : 0);
       const dT = distanceField(grid, fit.tunnelLines, [], R + 2);
       for (let k = 0; k < cavity.length; k++) {
-        if (dT[k] <= lv.boreHalfWidth + print.wall) cavity[k] = Math.min(cavity[k], floorCap);
-        else if (dT[k] <= R) cavity[k] = Math.min(cavity[k], zSplit - 4 - print.wall);
+        if (dT[k] <= lv.boreHalfWidth + print.wall) cavity[k] = Math.min(cavity[k], floorCap + Rk(k));
+        else if (dT[k] <= R) cavity[k] = Math.min(cavity[k], zSplit - 4 - print.wall + Rk(k));
       }
     }
     for (const mi of modelInfo) {
@@ -551,10 +525,8 @@ export async function buildParts(wasm: ManifoldToplevel, input: BuildInput, prog
       }
     }
     solid = stage(`${tile.id} models + seat`, () => solid.subtract(seat).subtract(envelope));
-    if (piers) solid = solid.add(piers);
-    if (roadPiers) solid = solid.add(roadPiers);
-    if (pocket) solid = stage(`${tile.id} bridge pockets`, () => solid.subtract(pocket));
-    if (roadPockets) solid = stage(`${tile.id} road bridge pockets`, () => solid.subtract(roadPockets));
+    if (supports) solid = stage(`${tile.id} bridge supports`, () => solid.add(supports));
+    if (pockets) solid = stage(`${tile.id} bridge pockets`, () => solid.subtract(pockets));
     const bore = boreFor(fb);
     if (bore) solid = stage(`${tile.id} bore`, () => solid.subtract(bore));
     for (const mi of modelInfo) if (mi.m.mode === 'add' && !mi.m.separate && !mi.m.protectTrack && inTile(mi)) addModel(mi);
@@ -602,7 +574,7 @@ export async function buildParts(wasm: ManifoldToplevel, input: BuildInput, prog
       const keep: Vec2[][] = [...cut.keep];
       for (const w of wirePoints) keep.push(disc(w.p, print.wireHole / 2 + roadHW + print.wall, 20));
       for (const p of regPts.slice(0, 3)) keep.push(disc(p, LIDS.pinDiameter / 2 + print.wall + 2, 16));
-      keep.push(...pierRects, ...roadPierRects);
+      keep.push(...supportKeep);
       if (labelAt) keep.push([[labelAt[0] - labelW / 2, labelAt[1] - labelH / 2], [labelAt[0] + labelW / 2, labelAt[1] - labelH / 2], [labelAt[0] + labelW / 2, labelAt[1] + labelH / 2], [labelAt[0] - labelW / 2, labelAt[1] + labelH / 2]]);
       const ribs = ribsFor(tile.bounds);
       let keepCS = new wasm.CrossSection(keep, 'Positive');
@@ -636,7 +608,7 @@ export async function buildParts(wasm: ManifoldToplevel, input: BuildInput, prog
     if (lidCSWorld && !TF) {
       const lidCS = lidCSWorld.intersect(fp);
       if (!lidCS.isEmpty()) {
-        const lidCut = extrudeBetween(lidCS, zSplit, topZ + 3);
+        const lidCut = lift(extrudeBetween(lidCS, zSplit, topZ + 3));
         let lid = solid.intersect(lidCut);
         let base = solid.subtract(lidCut);
         if (!lid.isEmpty() && lid.volume() > 1) {
@@ -730,53 +702,31 @@ export async function buildParts(wasm: ManifoldToplevel, input: BuildInput, prog
     pushPart(face, 'tunnel-portal', 'portal', undefined, [`Print ${portalCount}; glue at each portal`], portalCount);
   }
 
-  // bridge decks
-  if (globalParts && fit.bridges.length) {
+  // bridge decks (track and road), one part per piece between supports
+  if (globalParts) {
     let n = 0;
-    for (const b of fit.bridges) {
-      for (const line of b.deck) {
-        // split the deck line at each pier on it
-        const cum = [0];
-        for (let k = 1; k < line.length; k++) cum.push(cum[k - 1] + Math.hypot(line[k][0] - line[k - 1][0], line[k][1] - line[k - 1][1]));
-        const L = cum[cum.length - 1];
-        const cuts = b.piers.map((q) => projectAlong(line, cum, [q.x, q.y])).filter((c) => c.d < 1 && c.s > 1 && c.s < L - 1).map((c) => c.s).sort((x, y) => x - y);
-        const stops = [0, ...cuts, L];
-        for (let k = 0; k + 1 < stops.length; k++) {
-          const piece = subLine(line, cum, stops[k] + (k ? print.tolerance / 2 : 0), stops[k + 1] - (k + 2 < stops.length ? print.tolerance / 2 : 0));
-          if (piece.length < 2) continue;
-          const slab = extrudeBetween(ribbon(wasm, [piece], deckHW, -deckHW), lv.deckBottom, lv.roadbedBottom);
-          const wallCS = ribbon(wasm, [piece], deckHW, deckHW - BS.parapet).add(ribbon(wasm, [piece], -(deckHW - BS.parapet), -deckHW));
-          const walls = extrudeBetween(wallCS, lv.roadbedBottom - 0.01, lv.roadbedBottom + BS.parapetHeight);
-          const deck = slab.add(walls);
+    const roadIdx = new Map<string, number>();
+    for (const sb of styled) {
+      const pieces = deckPieces(sb, print.tolerance);
+      const style = STYLE_NAMES[sb.path.style];
+      let i = 0;
+      if (sb.road && !roadIdx.has(sb.road + sb.from)) roadIdx.set(sb.road + sb.from, roadIdx.size + 1);
+      for (const pc of pieces) {
+        const deck = hullUnion(deckHulls(pc.path, BS));
+        if (!deck) continue;
+        const rest = pc.ends === 'both' ? 'Rests in the pockets at both ends' : pc.ends === 'one' ? 'Rests on a pocket and a support; glue or pin over the support' : 'Rests on a support at each end; glue or pin over them';
+        if (sb.road) {
+          const ri = roadIdx.get(sb.road + sb.from)!;
+          const name = pieces.length > 1 ? `road-bridge-${ri}-${String.fromCharCode(97 + i)}` : `road-bridge-${ri}`;
+          pushPart(deck, name, 'bridge', undefined, [`${sb.name}: ${style.toLowerCase()} deck ${pc.length.toFixed(0)} mm long, ${(sb.path.left + sb.path.right).toFixed(0)} mm wide`, rest]);
+        } else {
           n++;
-          const span = stops[k + 1] - stops[k];
-          pushPart(deck, `bridge-${n}`, 'bridge', undefined, [
-            `Deck ${span.toFixed(0)} mm long${b.water ? ' over water' : ''}`,
-            k === 0 && stops.length === 2 ? 'Rests in the pockets at both ends' : 'Rests on a pocket and a pier; glue or pin over the pier',
-          ]);
+          pushPart(deck, `bridge-${n}`, 'bridge', undefined, [`${style} deck ${pc.length.toFixed(0)} mm long${sb.water ? ' over water' : ''}`, rest]);
         }
+        i++;
       }
     }
   }
-
-  // road bridge decks
-  if (globalParts) roadBridges.forEach((rb, i) => {
-    // one deck piece between each pair of supports (the abutments and the piers), with a hair of gap over each pier
-    let len = 0;
-    for (let k = 1; k < rb.line.length; k++) len += Math.hypot(rb.line[k][0] - rb.line[k - 1][0], rb.line[k][1] - rb.line[k - 1][1]);
-    const stops = [0, ...rb.piers.map((q) => q.at).sort((a, b) => a - b), len];
-    for (let k = 0; k + 1 < stops.length; k++) {
-      const piece = sliceDeck(rb, stops[k] + (k ? print.tolerance / 2 : 0), stops[k + 1] - (k + 2 < stops.length ? print.tolerance / 2 : 0));
-      const slab = roadDeckPieces(piece, 0, rb.deck, 0, -rb.right, rb.left);
-      const walls = [...roadDeckPieces(piece, 0, 0.01, rb.parapetHeight, rb.left - rb.parapet, rb.left), ...roadDeckPieces(piece, 0, 0.01, rb.parapetHeight, -rb.right, -rb.right + rb.parapet)];
-      const deck = wasm.Manifold.union([...slab, ...walls]);
-      const name = stops.length > 2 ? `road-bridge-${i + 1}-${String.fromCharCode(97 + k)}` : `road-bridge-${i + 1}`;
-      pushPart(deck, name, 'bridge', undefined, [
-        `${rb.name}: deck ${(stops[k + 1] - stops[k]).toFixed(0)} mm long, ${(rb.left + rb.right).toFixed(0)} mm wide`,
-        stops.length === 2 ? 'Rests in the pockets at both ends of the road' : 'Rests on a pocket or a pier at each end; glue or pin over the piers',
-      ]);
-    }
-  });
 
   // thin printed drilling-template pieces, one per tile
   if (globalParts && FX.style !== 'glue' && FX.templatePieces) {
@@ -807,52 +757,9 @@ export async function buildParts(wasm: ManifoldToplevel, input: BuildInput, prog
   return { parts, tiling, fit: fitOut, fittedGrid: grid, joints: jointFeatures, fixings: TF ? [] : fixings, hardware: TF ? jointHardware(jointFeatures, J) : hardware, lidTiles, separateModels, warnings, testFit: testInfo };
 }
 
-/**
- * Strip between two offsets of each polyline (left of the drawing direction positive), with square
- * ends pushed `extend` mm past the line's ends. Unlike `corridor` there are no round joints, so the
- * ends stay square (bridge decks and their pockets must not poke past their bearings).
- */
-function ribbon(wasm: ManifoldToplevel, lines: Vec2[][], left: number, right: number, extend = 0): CrossSection {
-  const polys: Vec2[][] = [];
-  for (const raw of lines) {
-    if (raw.length < 2) continue;
-    const line = raw.map((p) => [p[0], p[1]] as Vec2);
-    const stretch = (i: number, j: number) => {
-      const a = line[i], b = line[j], L = Math.hypot(a[0] - b[0], a[1] - b[1]) || 1;
-      line[i] = [a[0] + ((a[0] - b[0]) / L) * extend, a[1] + ((a[1] - b[1]) / L) * extend];
-    };
-    if (extend) { stretch(0, 1); stretch(line.length - 1, line.length - 2); }
-    const l = offsetPolyline(line, left), r = offsetPolyline(line, right);
-    polys.push([...r, ...l.reverse()]); // counter-clockwise when left > right
-  }
-  return new wasm.CrossSection(polys, 'Positive');
-}
-
-/** Nearest point on a polyline (with its cumulative lengths): distance along it and how far off it. */
-function projectAlong(line: Vec2[], cum: number[], p: Vec2): { s: number; d: number } {
-  let best = { s: 0, d: Infinity };
-  for (let k = 1; k < line.length; k++) {
-    const a = line[k - 1], b = line[k], dx = b[0] - a[0], dy = b[1] - a[1], L2 = dx * dx + dy * dy;
-    const t = L2 ? Math.max(0, Math.min(1, ((p[0] - a[0]) * dx + (p[1] - a[1]) * dy) / L2)) : 0;
-    const d = Math.hypot(p[0] - a[0] - dx * t, p[1] - a[1] - dy * t);
-    if (d < best.d) best = { s: cum[k - 1] + t * Math.sqrt(L2), d };
-  }
-  return best;
-}
-
-/** The part of a polyline between arc lengths s0 and s1. */
-function subLine(line: Vec2[], cum: number[], s0: number, s1: number): Vec2[] {
-  const at = (s: number): Vec2 => {
-    for (let k = 1; k < line.length; k++) if (cum[k] >= s || k === line.length - 1) {
-      const t = Math.max(0, Math.min(1, (s - cum[k - 1]) / (cum[k] - cum[k - 1] || 1)));
-      return [line[k - 1][0] + (line[k][0] - line[k - 1][0]) * t, line[k - 1][1] + (line[k][1] - line[k - 1][1]) * t];
-    }
-    return line[0];
-  };
-  const out: Vec2[] = [at(s0)];
-  for (let k = 0; k < line.length; k++) if (cum[k] > s0 + 1e-6 && cum[k] < s1 - 1e-6) out.push(line[k]);
-  out.push(at(s1));
-  return out;
+/** How much room a bridge leaves above the board for the ground and water under it, in words. */
+function roomText(low: number): string {
+  return low < 0 ? `The clearance asked for would put the ground ${(-low).toFixed(1)} mm below the board` : `There is only ${low.toFixed(1)} mm above the board`;
 }
 
 /** Count lid register pins across all lid parts and update the hardware list and the pin part's quantity. */

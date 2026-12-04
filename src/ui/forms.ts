@@ -24,6 +24,13 @@ export function numRow(label: string, value: number, set: (v: number) => void, o
   return el('div', { class: 'row' }, el('label', {}, label + (o.unit ? ` (${o.unit})` : '')), input, o.hint ? hint(o.hint) : null);
 }
 
+/** A number that may be left empty (undefined), e.g. "set it, or leave it to the drag". */
+export function optNumRow(label: string, value: number | undefined, set: (v: number | undefined) => void, o: { unit?: string; hint?: string; placeholder?: string; min?: number } = {}) {
+  const input = el('input', { type: 'number', step: 'any', min: o.min, placeholder: o.placeholder ?? 'any', value: value === undefined ? '' : String(+value.toFixed(2)) }) as HTMLInputElement;
+  input.addEventListener('change', () => { const v = parseFloat(input.value); set(Number.isFinite(v) ? v : undefined); });
+  return el('div', { class: 'row' }, el('label', {}, label + (o.unit ? ` (${o.unit})` : '')), input, o.hint ? hint(o.hint) : null);
+}
+
 export function textRow(label: string, value: string, set: (v: string) => void) {
   const input = el('input', { type: 'text', value }) as HTMLInputElement;
   input.addEventListener('change', () => set(input.value));

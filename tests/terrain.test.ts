@@ -3,7 +3,8 @@ import { writeArrayBuffer } from 'geotiff';
 import { decodeGeoTIFF } from '../src/terrain/imports';
 import { resampleImage, makeGrid, applyBrush, sample } from '../src/terrain/heightgrid';
 import { generateTerrain, defaultNoise } from '../src/terrain/noise';
-import { fitTerrain, defaultFit, levelsFor } from '../src/terrain/fit';
+import { fitTerrain, levelsFor } from '../src/terrain/fit';
+import { flatFit } from './helpers';
 import { getCatalog } from '../src/catalog/catalog';
 import { buildChain } from '../src/track/solver';
 import { worldPieces } from '../src/track/layout';
@@ -46,7 +47,7 @@ describe('terrain', () => {
     const g = makeGrid(1200, 600, 2, 0, 0, 5);
     // a hill over the middle of the line
     for (let j = 0; j < g.ny; j++) for (let i = 0; i < g.nx; i++) { const x = i * 2; g.h[j * g.nx + i] = 5 + Math.max(0, 100 - Math.abs(x - 600) * 0.5); }
-    const fp = defaultFit(N);
+    const fp = flatFit(N);
     const r = fitTerrain(N, g, worldPieces(N, { pieces }), fp);
     expect(sample(r.grid, 150, 300)).toBeCloseTo(fp.formationHeight); // embankment raised to the formation
     expect(r.runs.length).toBe(1);
@@ -66,15 +67,15 @@ describe('bank smoothing', () => {
     const g = makeGrid(1200, 400, 1, 0, 0, 12);
     for (let j = 0; j < g.ny; j++) for (let i = 0; i < g.nx; i++) g.h[j * g.nx + i] = Math.min(70, 12 + Math.max(0, j - 100) * 0.36);
     const wps = worldPieces(N, { pieces });
-    const sharp = fitTerrain(N, g, wps, { ...defaultFit(N), bankBlend: 0 }).grid;
-    const soft = fitTerrain(N, g, wps, defaultFit(N)).grid;
+    const sharp = fitTerrain(N, g, wps, { ...flatFit(N), bankBlend: 0 }).grid;
+    const soft = fitTerrain(N, g, wps, flatFit(N)).grid;
     const col = (gr: typeof g) => Array.from({ length: 200 }, (_, j) => gr.h[(100 + j) * gr.nx + 600]);
     const a = col(sharp), b = col(soft);
     for (let j = 0; j < 200; j++) expect(b[j]).toBeLessThanOrEqual(a[j] + 1e-4); // never less clearance
     // largest change in slope between neighbouring cells: a sharp crease vs a gentle curve
     const crease = (v: number[]) => { let m = 0; for (let j = 1; j < v.length - 1; j++) m = Math.max(m, Math.abs(v[j + 1] - 2 * v[j] + v[j - 1])); return m; };
     expect(crease(b.slice(0, 120))).toBeLessThan(crease(a.slice(0, 120)) * 0.3); // bank region only (the hill has its own edge)
-    expect(b[0]).toBeCloseTo(defaultFit(N).formationHeight); // track bed still flat
+    expect(b[0]).toBeCloseTo(flatFit(N).formationHeight); // track bed still flat
   });
 });
 
@@ -82,7 +83,7 @@ describe('bore', () => {
   it('contains the whole clearance box', () => {
     for (const scale of ['N', 'HO'] as const) {
       const cat = getCatalog(scale);
-      const lv = levelsFor(cat, defaultFit(cat));
+      const lv = levelsFor(cat, flatFit(cat));
       const half = cat.constants.clearance.width / 2;
       const roofAtCorner = lv.boreWallTop + (lv.boreHalfWidth - half);
       expect(roofAtCorner).toBeGreaterThanOrEqual(lv.clearanceTop);
@@ -96,7 +97,7 @@ describe('tunnel objects', () => {
   const line = () => buildChain(N, { x: 100, y: 300, h: 0 }, Array.from({ length: 4 }, () => ({ piece: 'S248', mirror: false }))).pieces;
   it('make a tunnel and raise a mountain on flat ground', () => {
     const g = makeGrid(1200, 600, 2, 0, 0, 12);
-    const fp = defaultFit(N);
+    const fp = flatFit(N);
     const lv = levelsFor(N, fp);
     const r = fitTerrain(N, g, worldPieces(N, { pieces: line() }), fp, [{ id: 't', x: 600, y: 300, rot: 0, length: 300, width: 100 }]);
     expect(r.runs.length).toBe(1);
@@ -108,7 +109,7 @@ describe('tunnel objects', () => {
   });
   it('"Force tunnel" on low ground raises the terrain too', () => {
     const g = makeGrid(1200, 600, 2, 0, 0, 12);
-    const fp = defaultFit(N);
+    const fp = flatFit(N);
     const pieces = line();
     pieces[1].section = 'tunnel';
     const r = fitTerrain(N, g, worldPieces(N, { pieces }), fp);

@@ -1,9 +1,18 @@
 import type { Vec2 } from '../core';
 import { Handle, bezierPath, resample, radius3, limitCurvature } from './curves';
 
+import type { BridgeStyle } from '../terrain/fit';
+
 /** Scenery area kinds that can be marked out on the map. */
-export type AreaKind = 'building' | 'road' | 'river' | 'foliage' | 'water' | 'field' | 'other';
+export type AreaKind = 'building' | 'road' | 'trail' | 'river' | 'foliage' | 'water' | 'field' | 'plateau' | 'mesa' | 'butte' | 'other';
 export type Sidewalks = 'none' | 'left' | 'right' | 'both';
+export type FlattenMode = 'level' | 'inset';
+
+/**
+ * A shape drawn to size: a rectangle (with optionally rounded corners) or an ellipse (a circle when
+ * w = l), centred at (cx, cy) and turned `rot` degrees. w is across (x before turning), l along y.
+ */
+export interface Primitive { type: 'rect' | 'ellipse'; cx: number; cy: number; w: number; l: number; rot: number; /** rectangles: corner radius */ radius?: number }
 
 /**
  * A planned area of the map. Polygons cover a region (a building plot, a wood, a pond); paths are
@@ -29,6 +38,42 @@ export interface Area {
   sidewalkWidth?: number;
   /** Roads: steepest grade in percent (default 8). */
   grade?: number;
+  /**
+   * How the ground under the area is flattened: to a level (automatic, or `level` if set), or sunk an
+   * `inset` below its surroundings with straight sides. Unset: inset for roads, rivers and water, level
+   * for the rest (and level for any area that already has a fixed `level`).
+   */
+  flattenMode?: FlattenMode;
+  /** Where the flattened area meets the ground: banks easing out at the bank angle (default), or a sharp step. */
+  edge?: 'smooth' | 'hard';
+  /** Drawn as a rectangle or an ellipse: its size, kept when it's moved or turned (dragging a corner drops it). */
+  prim?: Primitive;
+  /**
+   * Roads and hiking paths: wind up slopes too steep for them in switchbacks, automatically. The line
+   * drawn (pts) stays as drawn and editable; the road follows `route`, worked out from it and the
+   * terrain whenever either changes.
+   */
+  switchbacks?: boolean;
+  /** The wound centre line (set by the app when switchbacks are on). */
+  route?: Vec2[];
+  /** Hiking paths: most the path digs into or builds up the ground (mm), so it never reshapes the hills it crosses. */
+  dig?: number;
+  /** Plateaus, mesas and buttes: how far the flat top stands above the ground around it (mm). */
+  height?: number;
+  /** Plateaus, mesas and buttes: the top at this height above the board instead (mm). */
+  top?: number;
+  /** Plateaus, mesas and buttes: share of the height that is sheer cliff (the rest is a talus slope), 0–1. */
+  cliff?: number;
+  /** Plateaus, mesas and buttes: rock strata as ledges on the cliff (default on). */
+  strata?: boolean;
+  /** Plateaus, mesas and buttes: how ragged the rim is, in mm (how far it wanders from the drawn outline). */
+  rough?: number;
+  /** Hiking paths: how much the width wanders, as a share of the width (0–0.8; default TRAIL_WIDTH_VARY). */
+  widthVary?: number;
+  /** Hiking paths: how much of the ground's bumps the path keeps (0 = smooth, 1 = all; default TRAIL_BUMPY). */
+  bumpy?: number;
+  /** Roads: how a bridge over water is built (unset: the Fit tab's default bridge style). */
+  bridgeStyle?: BridgeStyle;
   /** Rivers: how far the water surface sits below the banks (mm; default RIVER_DROP scaled). */
   depth?: number;
   /** Rivers: turn steep stretches into waterfalls (default on). */
@@ -70,10 +115,14 @@ export interface KindInfo {
 export const AREA_KINDS: Record<AreaKind, KindInfo> = {
   building: { label: 'Building', shape: 'polygon', flatten: true, curve: false, token: '--area-building', color: '#b5654a' },
   road: { label: 'Road', shape: 'path', flatten: true, curve: true, token: '--area-road', color: '#5b5f66' },
+  trail: { label: 'Hiking path', shape: 'path', flatten: true, curve: true, token: '--area-trail', color: '#a8865a' },
   river: { label: 'River', shape: 'path', flatten: true, curve: true, token: '--area-water', color: '#3b7fc4' },
   foliage: { label: 'Foliage', shape: 'polygon', flatten: false, curve: true, token: '--area-foliage', color: '#3f8a3a' },
   water: { label: 'Water', shape: 'polygon', flatten: true, curve: true, token: '--area-water', color: '#3b7fc4' },
   field: { label: 'Field', shape: 'polygon', flatten: false, curve: false, token: '--area-field', color: '#c9a640' },
+  plateau: { label: 'Plateau', shape: 'polygon', flatten: false, curve: true, token: '--area-plateau', color: '#b08a5c' },
+  mesa: { label: 'Mesa', shape: 'polygon', flatten: false, curve: true, token: '--area-mesa', color: '#b8693f' },
+  butte: { label: 'Butte', shape: 'polygon', flatten: false, curve: true, token: '--area-butte', color: '#9c4f2e' },
   other: { label: 'Other', shape: 'polygon', flatten: false, curve: false, token: '--area-other', color: '#8a6fb3' },
 };
 
@@ -81,15 +130,25 @@ export const AREA_KINDS: Record<AreaKind, KindInfo> = {
 export const ROAD_LANE_WIDTH_N: Record<1 | 2, number> = { 1: 25, 2: 45 };
 export const SIDEWALK_WIDTH_N = 10;
 /** Water surfaces sit this far below the surrounding ground by default. */
-export const WATER_DROP = 2;
+export const WATER_DROP = 1.5;
 /** N-scale river width and how far its water sits below the banks (other scales are scaled). */
 export const RIVER_WIDTH_N = 30;
-export const RIVER_DROP_N = 3;
+export const RIVER_DROP_N = 1.5;
+/** N-scale hiking path width (about 1.3 m), how much it wanders (share of the width) and how bumpy it is. */
+export const TRAIL_WIDTH_N = 8;
+export const TRAIL_WIDTH_VARY = 0.35;
+export const TRAIL_BUMPY = 0.6;
+/** Steepest grade of a hiking path, percent (paths follow the ground closely). */
+export const TRAIL_MAX_GRADE = 30;
+/** N-scale: most a hiking path digs into or builds up the ground (scaled for other scales). */
+export const TRAIL_DIG_N = 2;
+export const trailDig = (a: Area, ratio = 160) => Math.max(0, a.dig ?? TRAIL_DIG_N * scaleFactor(ratio));
 
 export const scaleFactor = (ratio: number) => 160 / ratio;
 export const laneWidth = (lanes: 1 | 2, ratio: number) => Math.round(ROAD_LANE_WIDTH_N[lanes] * scaleFactor(ratio));
 export const sidewalkDefault = (ratio: number) => Math.round(SIDEWALK_WIDTH_N * scaleFactor(ratio));
 export const riverWidthDefault = (ratio: number) => Math.round(RIVER_WIDTH_N * scaleFactor(ratio));
+export const trailWidthDefault = (ratio: number) => Math.round(TRAIL_WIDTH_N * scaleFactor(ratio));
 export const riverDepth = (a: Area, ratio = 160) => a.depth ?? Math.round(RIVER_DROP_N * scaleFactor(ratio) * 10) / 10;
 /** N-scale smallest drop shown as a waterfall (other scales are scaled); smaller ones stay rapids. */
 export const RIVER_FALL_MIN_N = 4;
@@ -98,9 +157,13 @@ export const riverFallGrade = (a: Area) => (a.fallGrade ?? 25) / 100;
 
 /** Kinds that are sunk into the ground by an inset (rather than set to a level). */
 export const hasInset = (a: Area) => a.kind === 'road' || a.kind === 'river' || a.kind === 'water';
-/** Water is inset by default this share of its width (a 34 mm river: 12 mm), up to WATER_INSET_MAX_N (scaled). */
-export const WATER_INSET_SHARE = 0.35;
-export const WATER_INSET_MAX_N = 20;
+/**
+ * Water is inset by default this share of its width (a 26 mm river: 5.2 mm), up to WATER_INSET_MAX_N
+ * (scaled). Kept shallow for an epoxy pour: with the water 1.5 mm below the banks the deepest resin is
+ * about 4.5 mm in N (one or two pours); the shelf-and-drop-off bed keeps it thin near the banks.
+ */
+export const WATER_INSET_SHARE = 0.2;
+export const WATER_INSET_MAX_N = 6;
 
 /** Width of a water feature: a river's, or twice the largest circle that fits in a lake (its narrow width). */
 export function waterWidth(a: Area, ratio = 160): number {
@@ -131,7 +194,43 @@ export function defaultInset(a: Area, ratio = 160): number {
   if (a.kind !== 'river' && a.kind !== 'water') return 0;
   return Math.round(Math.min(WATER_INSET_MAX_N * scaleFactor(ratio), WATER_INSET_SHARE * waterWidth(a, ratio)) * 10) / 10;
 }
-export const insetOf = (a: Area, ratio = 160) => (hasInset(a) ? Math.max(0, a.inset ?? defaultInset(a, ratio)) : 0);
+/** Level or inset: the area's own choice, else inset for roads, rivers and water (unless they carry an older fixed level). */
+export const flattenMode = (a: Area): FlattenMode => a.flattenMode ?? (a.level !== undefined ? 'level' : hasInset(a) ? 'inset' : 'level');
+/** The fixed level the area is flattened to, if it's levelled to one (undefined: automatic). */
+export const fixedLevel = (a: Area): number | undefined => (flattenMode(a) === 'level' ? a.level : undefined);
+/**
+ * How far the area is sunk into the ground (inset mode only). Negative raises it instead: a platform
+ * standing that far above its level with straight sides. Water can only be sunk.
+ */
+export const insetOf = (a: Area, ratio = 160) => {
+  if (flattenMode(a) !== 'inset') return 0;
+  const v = a.inset ?? defaultInset(a, ratio);
+  return isWater(a) ? Math.max(0, v) : v;
+};
+/** Most an inset may sink (or, negative, raise) an area, in mm. */
+export const INSET_LIMIT = 60;
+/** Banks (smooth) or a sharp step (hard) where the flattened area meets the ground. */
+export const hardEdge = (a: Area) => a.edge === 'hard';
+
+/** Outline of a primitive: a rectangle (corners rounded by `radius`) or an ellipse, counter-clockwise. */
+export function primitiveOutline(p: Primitive): Vec2[] {
+  const c = Math.cos((p.rot * Math.PI) / 180), s = Math.sin((p.rot * Math.PI) / 180), hw = Math.abs(p.w) / 2, hl = Math.abs(p.l) / 2;
+  const local: Vec2[] = [];
+  if (p.type === 'ellipse') {
+    const n = Math.max(24, Math.min(96, Math.round((Math.PI * (hw + hl)) / 4)));
+    for (let k = 0; k < n; k++) { const t = (2 * Math.PI * k) / n; local.push([hw * Math.cos(t), hl * Math.sin(t)]); }
+  } else {
+    const r = Math.max(0, Math.min(p.radius ?? 0, hw, hl));
+    if (r < 0.05) local.push([-hw, -hl], [hw, -hl], [hw, hl], [-hw, hl]);
+    else {
+      const m = Math.max(4, Math.ceil(r));
+      for (const [cx, cy, a0] of [[hw - r, -hl + r, -90], [hw - r, hl - r, 0], [-hw + r, hl - r, 90], [-hw + r, -hl + r, 180]] as [number, number, number][]) {
+        for (let k = 0; k <= m; k++) { const t = ((a0 + (90 * k) / m) * Math.PI) / 180; local.push([cx + r * Math.cos(t), cy + r * Math.sin(t)]); }
+      }
+    }
+  }
+  return local.map(([u, v]) => [p.cx + u * c - v * s, p.cy + u * s + v * c]);
+}
 /**
  * Shape of a dished bed across its width: 0 at the water's edge, 1 at the deepest point, for `u`
  * from 0 (at the edge) to 1 (in the middle). A rounded bottom (1 − (1 − u)²), not a V.
@@ -152,8 +251,12 @@ export function bedProfile(u: number, shape: 'shelf' | 'bowl' = 'shelf'): number
   return shelf + (1 - BED_SHELF_DEPTH) * dishShape((u - BED_SHELF_WIDTH) / (1 - BED_SHELF_WIDTH));
 }
 
-/** A road (a path area that's a road, not a river). */
+/** A road (a path area that's a road or a hiking path, not a river): graded, joins other roads, crosses water on a bridge. */
 export const isRoad = (a: Area) => a.shape === 'path' && a.kind !== 'river';
+/** A raised, flat-topped landform: a plateau, a mesa or a butte. */
+export const isLandform = (a: Area) => a.shape === 'polygon' && (a.kind === 'plateau' || a.kind === 'mesa' || a.kind === 'butte');
+/** A hiking path: a narrow, bumpy road of varying width. */
+export const isTrail = (a: Area) => a.shape === 'path' && a.kind === 'trail';
 /** A river (a path area of water). */
 export const isRiver = (a: Area) => a.shape === 'path' && a.kind === 'river';
 /** Any water: a river, or a lake / pond outline. */
@@ -161,12 +264,12 @@ export const isWater = (a: Area) => a.kind === 'water' || a.kind === 'river';
 
 /** Carriageway width of a path area. */
 export function roadWidth(a: Area, ratio = 160): number {
-  return a.width ?? (a.kind === 'river' ? riverWidthDefault(ratio) : laneWidth(a.lanes ?? 2, ratio));
+  return a.width ?? (a.kind === 'river' ? riverWidthDefault(ratio) : a.kind === 'trail' ? trailWidthDefault(ratio) : laneWidth(a.lanes ?? 2, ratio));
 }
 
 /** Corridor half-widths either side of a road's centre line (left = to the left of the drawing direction). */
 export function corridor(a: Area, ratio = 160): { left: number; right: number; road: number; sidewalk: number } {
-  const road = roadWidth(a, ratio), sw = a.kind !== 'river' && a.sidewalks && a.sidewalks !== 'none' ? (a.sidewalkWidth ?? sidewalkDefault(ratio)) : 0;
+  const road = roadWidth(a, ratio), sw = a.kind === 'road' && a.sidewalks && a.sidewalks !== 'none' ? (a.sidewalkWidth ?? sidewalkDefault(ratio)) : 0;
   const s = a.sidewalks ?? 'none';
   return { road, sidewalk: sw, left: road / 2 + (s === 'left' || s === 'both' ? sw : 0), right: road / 2 + (s === 'right' || s === 'both' ? sw : 0) };
 }
@@ -256,10 +359,12 @@ export function areaPath(a: Area): Vec2[] {
  * builds road geometry from this line; `pts` are only the control points the user drags.
  */
 export function roadLine(a: Area, ratio = 160): Vec2[] {
-  const line = areaPath(a);
+  // with switchbacks on, the road follows its wound route (worked out from the line drawn, see switchbacks.ts)
+  const routed = hasRoute(a);
+  const line = routed ? a.route! : areaPath(a);
   if (a.shape !== 'path' || line.length < 3) return line;
   const c = corridor(a, ratio), rMin = 1.25 * Math.max(c.left, c.right) + 1;
-  const key = `${rMin}:${a.curve ? 1 : 0}:${JSON.stringify(a.pts)}:${JSON.stringify(a.handles ?? null)}`;
+  const key = routed ? `${rMin}:route:${JSON.stringify(a.route)}` : `${rMin}:${a.curve ? 1 : 0}:${JSON.stringify(a.pts)}:${JSON.stringify(a.handles ?? null)}`;
   const hit = roadLineCache.get(key);
   if (hit) return hit;
   // corners become arcs; then anything a curve bends tighter than the road allows (a handle dragged
@@ -274,9 +379,17 @@ export function roadLine(a: Area, ratio = 160): Vec2[] {
 }
 const roadLineCache = new Map<string, Vec2[]>();
 
+/** A road or path that follows a wound route (switchbacks on, and one worked out). */
+export const hasRoute = (a: Area) => a.shape === 'path' && a.kind !== 'river' && !!a.switchbacks && !!a.route && a.route.length >= 2;
+/** The centre line as drawn (ignoring any switchback route): what the switchbacks are worked out from. */
+export const drawnLine = (a: Area, ratio = 160) => roadLine({ ...a, switchbacks: false }, ratio);
+/** Smallest radius a road or path can turn on (its hairpin bends). */
+export const turnRadius = (a: Area, ratio = 160) => { const c = corridor(a, ratio); return 1.25 * Math.max(c.left, c.right) + 1; };
+
 /** Outline of an area as a polygon (a road's outline includes its sidewalks). */
 export function areaOutline(a: Area, ratio = 160): Vec2[] {
   if (a.shape === 'polygon') return areaPath(a);
+  if (isTrail(a)) { const e = trailEdges(a, ratio); return [...e.left, ...e.right.reverse()]; }
   const c = corridor(a, ratio), line = roadLine(a, ratio);
   return [...offsetPolyline(line, c.left), ...offsetPolyline(line, -c.right).reverse()];
 }
@@ -333,7 +446,48 @@ export function newArea(id: string, kind: AreaKind, pts: Vec2[], ratio: number, 
   if (k.curve) a.curve = true;
   if (kind === 'road') { a.lanes = lanes; a.width = laneWidth(lanes, ratio); a.sidewalks = 'none'; a.sidewalkWidth = sidewalkDefault(ratio); }
   if (kind === 'river') a.width = riverWidthDefault(ratio);
+  if (kind === 'trail') a.width = trailWidthDefault(ratio);
   return a;
+}
+
+/** A smooth wobble in −1..1 along a path, seeded from a string (the same everywhere it's drawn or built). */
+export function wobble(seed: string, s: number, scale = 1): number {
+  let h = 2166136261;
+  for (let i = 0; i < seed.length; i++) { h ^= seed.charCodeAt(i); h = Math.imul(h, 16777619); }
+  const ph = (k: number) => (((h >>> (k * 5)) & 1023) / 1023) * Math.PI * 2;
+  // three waves, about 35, 80 and 170 mm long in N scale
+  return (0.5 * Math.sin(s / (5.6 * scale) + ph(0)) + 0.32 * Math.sin(s / (12.7 * scale) + ph(1)) + 0.18 * Math.sin(s / (27 * scale) + ph(2)));
+}
+
+/**
+ * Half-widths of a hiking path either side of its centre line at distance s along it: the nominal
+ * half-width, wandering by up to `widthVary` of it, each side on its own so the path meanders a little
+ * inside its corridor. Never narrower than 35 % of the nominal.
+ */
+export function trailHalfWidths(a: Area, ratio: number, s: number): { left: number; right: number } {
+  const half = roadWidth(a, ratio) / 2, v = Math.max(0, Math.min(0.8, a.widthVary ?? TRAIL_WIDTH_VARY)), sc = scaleFactor(ratio);
+  const side = (tag: string) => half * Math.max(0.35, 1 + v * wobble(a.id + tag, s, sc));
+  return { left: side('L'), right: side('R') };
+}
+
+/** Widest a hiking path gets either side of its centre line. */
+export const trailMaxHalf = (a: Area, ratio: number) => (roadWidth(a, ratio) / 2) * (1 + Math.max(0, Math.min(0.8, a.widthVary ?? TRAIL_WIDTH_VARY)));
+
+/** The two edges of a hiking path (left and right of the drawing direction), sampled every `step` mm. */
+export function trailEdges(a: Area, ratio = 160, step = 2): { left: Vec2[]; right: Vec2[]; centre: Vec2[] } {
+  const line = roadLine(a, ratio), left: Vec2[] = [], right: Vec2[] = [], centre: Vec2[] = [];
+  let acc = 0;
+  for (let i = 1; i < line.length; i++) {
+    const p = line[i - 1], q = line[i], L = Math.hypot(q[0] - p[0], q[1] - p[1]);
+    if (L < 1e-9) continue;
+    const nx = -(q[1] - p[1]) / L, ny = (q[0] - p[0]) / L, n = Math.max(1, Math.ceil(L / step));
+    for (let k = i === 1 ? 0 : 1; k <= n; k++) {
+      const t = k / n, x = p[0] + (q[0] - p[0]) * t, y = p[1] + (q[1] - p[1]) * t, w = trailHalfWidths(a, ratio, acc + L * t);
+      centre.push([x, y]); left.push([x + nx * w.left, y + ny * w.left]); right.push([x - nx * w.right, y - ny * w.right]);
+    }
+    acc += L;
+  }
+  return { left, right, centre };
 }
 
 /** Indices of the points `dedupe` keeps (so per-point data like handles can follow). */

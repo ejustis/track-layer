@@ -1,22 +1,27 @@
 import * as THREE from 'three';
 import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js';
+import { ConvexGeometry } from 'three/examples/jsm/geometries/ConvexGeometry.js';
+import { mergeGeometries } from 'three/examples/jsm/utils/BufferGeometryUtils.js';
+import { trackBridges, roadBridgesStyled, deckPieces, deckHulls, supportHulls, Hull } from '../pipeline/bridgestyles';
+import { riseOnPath } from '../terrain/grade';
 import type { App } from './state';
+import { desertColour } from './theme';
 import type { TriMesh } from '../geometry/mesh';
 import { corridor, extrudeBetween, manifoldFromTriMesh, heightfieldSolid } from '../geometry/mesh';
 import { uid, Vec3 } from '../core';
 import { time } from '../perf';
 import { worldPieces } from '../track/layout';
 import { sampleSeg } from '../track/geometry';
-import { levelsFor } from '../terrain/fit';
+import { levelsFor, bridgeSettings } from '../terrain/fit';
 import { unpackMesh } from '../project/store';
 import { transformPoint, modelFootprint } from './modelutil';
 import type { Part } from '../pipeline/build';
-import { sample, HeightGrid } from '../terrain/heightgrid';
-import { AREA_KINDS, AreaKind, corridor as roadCorridor, offsetPolyline, centroid, roadLine, areaPath, projectOnPolyline, areaOutline, labelPoint, isRoad, isRiver } from '../scenery/areas';
+import { sample, HeightGrid, slopeAt } from '../terrain/heightgrid';
+import { AREA_KINDS, AreaKind, corridor as roadCorridor, offsetPolyline, centroid, roadLine, areaPath, projectOnPolyline, areaOutline, labelPoint, isRoad, isRiver, isTrail, trailHalfWidths, isLandform } from '../scenery/areas';
 import type { Vec2 } from '../core';
 import type { TrainSim } from '../sim/sim';
 import { roadJunctions } from '../scenery/junctions';
-import { riverOf, waterLevelsCached } from '../scenery/flatten';
+import { riverOf, waterLevelsCached, fallShape } from '../scenery/flatten';
 import type { VehiclePose } from '../sim/train';
 import { segPoseAt, segLength } from '../track/geometry';
 
@@ -24,6 +29,7 @@ export type Tool3D = 'orbit' | 'distance' | 'angle' | 'bbox' | 'gap';
 
 const MAT = {
   terrain: new THREE.MeshStandardMaterial({ color: 0x8aa66b, roughness: 0.95, flatShading: false, side: THREE.DoubleSide }),
+  terrainDesert: new THREE.MeshStandardMaterial({ color: 0xffffff, vertexColors: true, roughness: 0.97, side: THREE.DoubleSide }),
   tile: new THREE.MeshStandardMaterial({ color: 0xc9c2b4, roughness: 0.8, side: THREE.DoubleSide }),
   lid: new THREE.MeshStandardMaterial({ color: 0xb08d57, roughness: 0.8, side: THREE.DoubleSide }),
   part: new THREE.MeshStandardMaterial({ color: 0x5f8fbf, roughness: 0.7, side: THREE.DoubleSide }),
@@ -200,7 +206,22 @@ export class View3D {
       const step = Math.max(1, Math.ceil(Math.max(grid.nx, grid.ny) / 450));
       const nx = Math.ceil(grid.nx / step), ny = Math.ceil(grid.ny / step);
       const inside = this.insideMask(nx, ny, grid.x0, grid.y0, grid.cell * step, grid.cell * step);
-      const key = `${nx}x${ny}:${grid.cell}:${step}:${grid.x0},${grid.y0}`;
+      const desert = app.project.terrain.palette === 'desert';
+      const key = `${nx}x${ny}:${grid.cell}:${step}:${grid.x0},${grid.y0}:${desert ? 'd' : 't'}`;
+      // desert colours per vertex: by height, steepness and rock strata
+      const colourise = (geo: THREE.BufferGeometry) => {
+        if (!desert) { geo.deleteAttribute('color'); return; }
+        const pos = geo.getAttribute('position') as THREE.BufferAttribute, nrm = geo.getAttribute('normal') as THREE.BufferAttribute;
+        let lo = Infinity, hi = -Infinity;
+        for (let i = 0; i < pos.count; i++) { const z = pos.getZ(i); if (z < lo) lo = z; if (z > hi) hi = z; }
+        const span = hi - lo || 1, band = 4 * (160 / app.cat.ratio), col = new Float32Array(pos.count * 3);
+        for (let i = 0; i < pos.count; i++) {
+          const z = pos.getZ(i), steep = Math.min(1, Math.max(0, (1 - Math.abs(nrm.getZ(i))) * 2.2));
+          const [r, g2, b] = desertColour((z - lo) / span, steep, Math.sin((z / band) * Math.PI * 2));
+          col[i * 3] = r / 255; col[i * 3 + 1] = g2 / 255; col[i * 3 + 2] = b / 255;
+        }
+        geo.setAttribute('color', new THREE.BufferAttribute(col, 3));
+      };
       const tm = this.terrainMesh;
       if (tm && tm.key === key && this.maskCache?.mask === inside && tm.mesh.parent) {
         // same lattice: just move the vertices
@@ -212,6 +233,7 @@ export class View3D {
         attr.needsUpdate = true;
         tm.mesh.geometry.computeVertexNormals();
         tm.mesh.geometry.computeBoundingSphere();
+        colourise(tm.mesh.geometry);
       } else {
         const g = this.groups.terrain; this.clear(g);
         const pos = new Float32Array(nx * ny * 3);
@@ -229,7 +251,8 @@ export class View3D {
         const geo = new THREE.BufferGeometry();
         geo.setAttribute('position', new THREE.BufferAttribute(pos, 3));
         geo.setIndex(idx); geo.computeVertexNormals();
-        const mesh = new THREE.Mesh(geo, MAT.terrain);
+        colourise(geo);
+        const mesh = new THREE.Mesh(geo, desert ? MAT.terrainDesert : MAT.terrain);
         mesh.name = 'terrain';
         g.add(mesh);
         this.terrainMesh = { mesh, key, step };
@@ -256,12 +279,14 @@ export class View3D {
     const app = this.app, cat = app.cat;
     const lv = levelsFor(cat, app.project.fit);
     const hw = cat.constants.roadbedWidth / 2;
-    for (const wp of worldPieces(cat, app.project.layout)) for (const s of wp.paths) {
+    const rise = app.preview?.fit.rise ?? app.rise;
+    worldPieces(cat, app.project.layout).forEach((wp, wi) => wp.paths.forEach((s, si) => {
       const pts = sampleSeg(s, 4);
       const pos: number[] = []; const idx: number[] = [];
       pts.forEach((p, k) => {
         const nx = -Math.sin((p.h * Math.PI) / 180), ny = Math.cos((p.h * Math.PI) / 180);
-        pos.push(p.x + nx * hw, p.y + ny * hw, lv.railTop, p.x - nx * hw, p.y - ny * hw, lv.railTop);
+        const z = lv.railTop + riseOnPath(rise, wi, si, k / Math.max(1, pts.length - 1));
+        pos.push(p.x + nx * hw, p.y + ny * hw, z, p.x - nx * hw, p.y - ny * hw, z);
         if (k) { const a = (k - 1) * 2; idx.push(a, a + 1, a + 3, a, a + 3, a + 2); }
       });
       const geo = new THREE.BufferGeometry();
@@ -269,7 +294,7 @@ export class View3D {
       const m = new THREE.Mesh(geo, MAT.track);
       m.userData = { kind: 'track' };
       g.add(m);
-    }
+    }));
   }
 
   /** Bridge decks (with parapets) and piers from the fit preview, where the printed decks will go. */
@@ -278,53 +303,29 @@ export class View3D {
     const g = this.groups.bridges; this.clear(g);
     const fit = this.app.preview?.fit ?? this.app.build?.fit;
     g.visible = !(this.showTiles && this.app.build);
-    // road bridge decks: the slab under the road over the span, and its parapets
-    for (const rb of fit?.roadBridges ?? []) {
-      for (let k = 1; k < rb.line.length; k++) {
-        const a = rb.line[k - 1], c = rb.line[k], L = Math.hypot(c[0] - a[0], c[1] - a[1]); if (L < 1e-6) continue;
-        const nx = -(c[1] - a[1]) / L, ny = (c[0] - a[0]) / L;
-        const quad = (o0: number, o1: number, b0: number, b1: number) => {
-          const pos: number[] = [];
-          for (const [p, z] of [[a, rb.top[k - 1]], [c, rb.top[k]]] as [Vec2, number][]) for (const o of [o0, o1]) for (const dz of [b0, b1]) pos.push(p[0] + nx * o, p[1] + ny * o, z + dz);
-          const geo = new THREE.BufferGeometry(); geo.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3));
-          // a box between the two ends: 8 corners (end a: 0–3, end c: 4–7)
-          geo.setIndex([0, 1, 3, 0, 3, 2, 4, 6, 7, 4, 7, 5, 0, 4, 5, 0, 5, 1, 2, 3, 7, 2, 7, 6, 0, 2, 6, 0, 6, 4, 1, 5, 7, 1, 7, 3]);
-          geo.computeVertexNormals();
-          const m = new THREE.Mesh(geo, MAT.bridge); m.userData = { kind: 'bridge' }; g.add(m);
-        };
-        quad(-rb.right, rb.left, -rb.deck, -0.05);
-        quad(rb.left - rb.parapet, rb.left, 0, rb.parapetHeight);
-        quad(-rb.right, -rb.right + rb.parapet, 0, rb.parapetHeight);
-      }
-      for (const q of rb.piers) {
-        const h = Math.max(0.5, q.top - rb.deck);
-        const m = new THREE.Mesh(new THREE.BoxGeometry(rb.pierThickness, rb.left + rb.right + 2, h), MAT.bridge);
-        const off = (rb.left - rb.right) / 2, nx = -Math.sin((q.h * Math.PI) / 180), ny = Math.cos((q.h * Math.PI) / 180);
-        m.position.set(q.x + nx * off, q.y + ny * off, h / 2); m.rotation.z = (q.h * Math.PI) / 180; m.userData = { kind: 'bridge' }; g.add(m);
-      }
+    if (!fit) return;
+    // decks and supports in their styles, the same convex pieces the build prints
+    const bs = bridgeSettings(this.app.cat, this.app.project.fit);
+    const styled = [...trackBridges(fit.bridges ?? [], fit.levels, bs), ...roadBridgesStyled(fit.roadBridges ?? [], bs)];
+    const hulls: Hull[] = [];
+    for (const sb of styled) {
+      for (const pc of deckPieces(sb, 0)) hulls.push(...deckHulls(pc.path, bs));
+      hulls.push(...supportHulls(sb.path, bs, sb.from, sb.to, sb.supports, 0));
     }
-    if (!fit?.bridges?.length) return;
-    const lv = fit.levels, hw = lv.deckHalfWidth, ho = this.app.cat.scale === 'HO';
-    const parapet = ho ? 2.4 : 1.6, wallH = ho ? 5 : 3, pier = ho ? 24 : 16;
-    const slab = (line: Vec2[], left: number, right: number, z0: number, z1: number) => {
-      const L = offsetPolyline(line, left), R = offsetPolyline(line, right);
-      const shape = new THREE.Shape([...R, ...L.reverse()].map(([x, y]) => new THREE.Vector2(x, y)));
-      const geo = new THREE.ExtrudeGeometry(shape, { depth: z1 - z0, bevelEnabled: false });
-      const m = new THREE.Mesh(geo, MAT.bridge); m.position.z = z0; m.userData = { kind: 'bridge' }; g.add(m);
-    };
-    for (const b of fit.bridges) {
-      for (const line of b.deck) {
-        if (line.length < 2) continue;
-        slab(line, hw, -hw, lv.deckBottom, lv.roadbedBottom);
-        slab(line, hw, hw - parapet, lv.roadbedBottom, lv.roadbedBottom + wallH);
-        slab(line, -(hw - parapet), -hw, lv.roadbedBottom, lv.roadbedBottom + wallH);
-      }
-      for (const q of b.piers) {
-        const h = Math.max(0.5, lv.deckBottom);
-        const m = new THREE.Mesh(new THREE.BoxGeometry(pier, 2 * hw + 2, h), MAT.bridge);
-        m.position.set(q.x, q.y, h / 2); m.rotation.z = (q.h * Math.PI) / 180; m.userData = { kind: 'bridge' }; g.add(m);
-      }
+    const geos: THREE.BufferGeometry[] = [];
+    for (const h of hulls) {
+      try {
+        const geo = new ConvexGeometry(h.map(([x, y, z]) => new THREE.Vector3(x, y, z)));
+        geo.deleteAttribute('uv');
+        geos.push(geo);
+      } catch { /* a degenerate piece: skip it */ }
     }
+    if (!geos.length) return;
+    const merged = mergeGeometries(geos.map((x) => (x.index ? x.toNonIndexed() : x)), false);
+    geos.forEach((x) => x.dispose());
+    if (!merged) return;
+    merged.computeVertexNormals();
+    const m = new THREE.Mesh(merged, MAT.bridge); m.userData = { kind: 'bridge' }; g.add(m);
   }
 
   /**
@@ -373,15 +374,32 @@ export class View3D {
             // the water at its surface level (the bed below may be dished: see the river's inset)
             const prof = riverOf(app.terrain, areas, a, ratio, app.waterCaps);
             let acc = 0;
-            const surface = center.map((q, i) => { if (i) acc += Math.hypot(q[0] - center[i - 1][0], q[1] - center[i - 1][1]); return interpProfile(prof, acc); });
+            // (near a waterfall the surface follows the fall's shape: it goes over the set-back lip and down the face)
+            const fsh = prof.falls.map((f) => ({ f, g: fallShape(f, c.road / 2, ratio) }));
+            const surface = center.map((q, i) => {
+              if (i) acc += Math.hypot(q[0] - center[i - 1][0], q[1] - center[i - 1][1]);
+              let z = interpProfile(prof, acc);
+              for (const { f, g: fg } of fsh) {
+                const x = (acc - f.s) * prof.downstream + fg.back(0);
+                if (x > 0 && x < fg.run) z = f.top - (f.top - f.bottom) * fg.face(x / fg.run);
+                else if (x >= fg.run && x < fg.run + fg.maxBack + 1) z = Math.min(z, f.bottom);
+              }
+              return z;
+            });
             strip(c.road / 2, -c.road / 2, 0.2, colorOf('river'), false, surface);
             // waterfalls: a white curtain from the lip down to the pool below
             for (const f of riverOf(app.terrain, areas, a, ratio, app.waterCaps).falls) {
-              const nx = -Math.sin(f.heading) * c.road / 2, ny = Math.cos(f.heading) * c.road / 2;
-              const top = f.top + 0.4, bot = f.bottom + 0.2;
+              // the water sheet follows the rock: from the horseshoe lip down the face, tier by tier
+              const half = c.road / 2, fs = fallShape(f, half, ratio), dx = Math.cos(f.heading), dy = Math.sin(f.heading);
+              const nx = -Math.sin(f.heading), ny = Math.cos(f.heading), NU = 12, NT = 8, pos: number[] = [], idx: number[] = [];
+              for (let i = 0; i <= NU; i++) for (let t = 0; t <= NT; t++) {
+                const uu = -1 + (2 * i) / NU, bk = fs.back(uu), x = (fs.run * t) / NT - bk;
+                pos.push(f.at[0] + nx * half * uu * 0.98 + dx * x, f.at[1] + ny * half * uu * 0.98 + dy * x, f.top + 0.4 - (f.top - f.bottom) * fs.face(t / NT));
+                if (i && t) { const p0 = (i - 1) * (NT + 1) + t - 1, p1 = i * (NT + 1) + t - 1; idx.push(p0, p1, p1 + 1, p0, p1 + 1, p0 + 1); }
+              }
               const geo = new THREE.BufferGeometry();
-              geo.setAttribute('position', new THREE.Float32BufferAttribute([f.at[0] + nx, f.at[1] + ny, top, f.at[0] - nx, f.at[1] - ny, top, f.at[0] - nx, f.at[1] - ny, bot, f.at[0] + nx, f.at[1] + ny, bot], 3));
-              geo.setIndex([0, 1, 2, 0, 2, 3]); geo.computeVertexNormals();
+              geo.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3));
+              geo.setIndex(idx); geo.computeVertexNormals();
               const m = new THREE.Mesh(geo, new THREE.MeshStandardMaterial({ color: 0xf4f8ff, roughness: 0.4, transparent: true, opacity: 0.85, side: THREE.DoubleSide }));
               m.userData = { kind: 'area', id: a.id, name: `${a.name} falls` }; g.add(m);
             }
@@ -393,6 +411,27 @@ export class View3D {
             for (const rb of rbs) { const pr = projectOnPolyline(rb.line, q[0], q[1]); if (pr.beyond <= 0 && pr.d2 < 1) { let acc = 0; const cum = rb.line.map((p, i) => (i ? (acc += Math.hypot(p[0] - rb.line[i - 1][0], p[1] - rb.line[i - 1][1])) : 0)); return interpProfile({ s: cum, z: rb.top }, pr.s); } }
             return NaN;
           }) : undefined;
+          if (isTrail(a)) {
+            // a hiking path: its wandering width, draped on the (bumpy) ground a little inside each edge
+            const meshCell = grid.cell * Math.max(1, Math.ceil(Math.max(grid.nx, grid.ny) / 450));
+            let acc = 0;
+            const pos: number[] = [], idx: number[] = [];
+            center.forEach((q, i) => {
+              if (i) acc += Math.hypot(q[0] - center[i - 1][0], q[1] - center[i - 1][1]);
+              const p0 = center[Math.max(0, i - 1)], p1 = center[Math.min(center.length - 1, i + 1)], L = Math.hypot(p1[0] - p0[0], p1[1] - p0[1]) || 1;
+              const nx = -(p1[1] - p0[1]) / L, ny = (p1[0] - p0[0]) / L, w = trailHalfWidths(a, ratio, acc);
+              const pts: Vec2[] = [[q[0] + nx * w.left, q[1] + ny * w.left], q, [q[0] - nx * w.right, q[1] - ny * w.right]];
+              const inner: Vec2[] = [[q[0] + nx * w.left * 0.8, q[1] + ny * w.left * 0.8], q, [q[0] - nx * w.right * 0.8, q[1] - ny * w.right * 0.8]];
+              // lifted clear of the terrain mesh, which is coarser than the ground it's sampled from: on a
+              // steep slope the mesh's flat triangles stand proud of the true ground by up to slope × spacing
+              const lift = 0.25 + Math.min(4, Math.tan((slopeAt(grid, q[0], q[1]) * Math.PI) / 180)) * meshCell * 0.5;
+              pts.forEach((p, m) => pos.push(p[0], p[1], (deckTop && Number.isFinite(deckTop[i]) ? deckTop[i] : sample(grid, inner[m][0], inner[m][1])) + lift));
+              if (i) { const b = (i - 1) * 3; idx.push(b, b + 1, b + 4, b, b + 4, b + 3, b + 1, b + 2, b + 5, b + 1, b + 5, b + 4); }
+            });
+            const geo = new THREE.BufferGeometry(); geo.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3)); geo.setIndex(idx); geo.computeVertexNormals();
+            const m = new THREE.Mesh(geo, mat(colorOf('trail'))); m.userData = { kind: 'area', id: a.id, name: a.name }; g.add(m);
+            continue;
+          }
           strip(c.road / 2, -c.road / 2, 0.3, colorOf('road'), false, deckTop);
           const s = a.sidewalks ?? 'none', sw = colorOf('sidewalk'), curb = 0.6 * k160;
           if (s === 'left' || s === 'both') strip(c.road / 2 + c.sidewalk, c.road / 2, curb, sw, true, deckTop);
@@ -411,7 +450,7 @@ export class View3D {
           for (const v of [p, q, r]) pos.push(v[0], v[1], lakeLevel !== undefined ? lakeLevel + 0.2 : sample(grid, v[0], v[1]) + (a.kind === 'water' ? 0.2 : 0.35));
         });
         const geo = new THREE.BufferGeometry(); geo.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3)); geo.computeVertexNormals();
-        const surf = new THREE.Mesh(geo, mat(colorOf(a.kind), a.kind === 'water' ? 0.8 : a.kind === 'foliage' ? 0.9 : 0.85));
+        const surf = new THREE.Mesh(geo, mat(colorOf(a.kind), a.kind === 'water' ? 0.8 : a.kind === 'foliage' ? 0.9 : isLandform(a) ? 0.45 : 0.85));
         surf.userData = { kind: 'area', id: a.id, name: a.name }; g.add(surf);
         if (a.kind === 'building') {
           const c = centroid(outline);
@@ -425,7 +464,7 @@ export class View3D {
       }
       // pave each junction: a disc reaching the corners where the roads' edges meet, which neither road's
       // own surface covers
-      const roadsHere = areas.filter((r) => isRoad(r) && r.pts.length >= 2);
+      const roadsHere = areas.filter((r) => isRoad(r) && !isTrail(r) && r.pts.length >= 2);
       for (const j of roadJunctions(roadsHere, ratio)) {
         const half = (id: string) => { const r = roadsHere.find((x) => x.id === id); return r ? roadCorridor(r, ratio).road / 2 : 0; };
         let R: number, c: Vec2 = j.at;
@@ -476,7 +515,7 @@ export class View3D {
   /** See-through terrain so the train shows in tunnels. */
   applyXray() {
     const x = this.previewMode && !!this.app.project.preview?.xray;
-    for (const m of [MAT.terrain, MAT.tile]) { m.transparent = x; m.opacity = x ? 0.35 : 1; m.depthWrite = !x; m.needsUpdate = true; }
+    for (const m of [MAT.terrain, MAT.terrainDesert, MAT.tile]) { m.transparent = x; m.opacity = x ? 0.35 : 1; m.depthWrite = !x; m.needsUpdate = true; }
   }
 
   /** Thin ribbon along a polyline, a little above the rails. */
@@ -515,7 +554,7 @@ export class View3D {
       const motor = wp.wirePoints.find((w) => w.kind === 'motor')?.p ?? [wp.ends[0].x, wp.ends[0].y];
       const against = ahead?.outcome === 'against' && ahead.turnout === pi;
       const marker = new THREE.Mesh(new THREE.CylinderGeometry(5 * k, 5 * k, 8 * k, 20), new THREE.MeshStandardMaterial({ color: against ? 0xd62828 : r ? 0xe9a23b : 0x3d9a50, roughness: 0.5 }));
-      marker.rotation.x = Math.PI / 2; marker.position.set(motor[0], motor[1], lv.railTop + 4 * k);
+      marker.rotation.x = Math.PI / 2; marker.position.set(motor[0], motor[1], lv.railTop + this.app.riseAt(motor[0], motor[1]) + 4 * k);
       marker.userData = { kind: 'turnout', id, name: `Turnout ${n + 1}` };
       g.add(marker);
     });
@@ -540,7 +579,7 @@ export class View3D {
       if (ahead.outcome !== 'loop' && ahead.outcome !== 'far') {
         const end = ahead.points[ahead.points.length - 1];
         const stop = new THREE.Mesh(new THREE.SphereGeometry(6 * k, 16, 12), new THREE.MeshBasicMaterial({ color: 0xd62828 }));
-        stop.position.set(end[0], end[1], lv.railTop + 6 * k); g.add(stop);
+        stop.position.set(end[0], end[1], lv.railTop + this.app.riseAt(end[0], end[1]) + 6 * k); g.add(stop);
       }
     }
     this.aheadShown = ahead;
@@ -587,8 +626,12 @@ export class View3D {
     this.groups.train.children.forEach((grp, i) => {
       const p = poses[i]; if (!p) { grp.visible = false; return; }
       grp.visible = true;
-      grp.position.set(p.x, p.y, lv.railTop);
-      grp.rotation.set(0, 0, (p.h * Math.PI) / 180);
+      // on a grade the vehicle sits at the track's height and tips with it
+      const z = lv.railTop + this.app.riseAt(p.x, p.y);
+      const hx = Math.cos((p.h * Math.PI) / 180), hy = Math.sin((p.h * Math.PI) / 180), half = p.vehicle.length / 2;
+      const pitch = Math.atan2(this.app.riseAt(p.x + hx * half, p.y + hy * half) - this.app.riseAt(p.x - hx * half, p.y - hy * half), 2 * half || 1);
+      grp.position.set(p.x, p.y, z);
+      grp.rotation.set(0, -pitch, (p.h * Math.PI) / 180, 'ZYX');
       const body = grp.children.find((c) => c.userData.part === 'body') as THREE.Mesh | undefined;
       if (body) (body.material as THREE.MeshStandardMaterial).emissive.setHex(this.vehicleTight(p) ? 0xaa0000 : 0x000000);
     });
@@ -603,8 +646,9 @@ export class View3D {
       if (p) {
         const k = 160 / this.app.cat.ratio, lv = levelsFor(this.app.cat, this.app.project.fit);
         const hx = Math.cos((p.h * Math.PI) / 180), hy = Math.sin((p.h * Math.PI) / 180);
-        this.chaseTarget.set(p.x + hx * 60 * k, p.y + hy * 60 * k, lv.railTop + 10 * k);
-        const want = new THREE.Vector3(p.x - hx * 220 * k, p.y - hy * 220 * k, lv.railTop + 110 * k);
+        const zr = lv.railTop + this.app.riseAt(p.x, p.y);
+        this.chaseTarget.set(p.x + hx * 60 * k, p.y + hy * 60 * k, zr + 10 * k);
+        const want = new THREE.Vector3(p.x - hx * 220 * k, p.y - hy * 220 * k, zr + 110 * k);
         this.camera.position.lerp(want, Math.min(1, dt * 3));
         this.controls.target.lerp(this.chaseTarget, Math.min(1, dt * 4));
       }
@@ -801,7 +845,7 @@ export class View3D {
       for (const i of [h.face.a, h.face.b, h.face.c]) cands.push(new THREE.Vector3().fromBufferAttribute(pos, i).applyMatrix4(h.object.matrixWorld));
     }
     const cat = this.app.cat, lv = levelsFor(cat, this.app.project.fit);
-    for (const wp of worldPieces(cat, this.app.project.layout)) for (const e of wp.ends) cands.push(new THREE.Vector3(e.x, e.y, lv.railTop));
+    for (const wp of worldPieces(cat, this.app.project.layout)) for (const e of wp.ends) cands.push(new THREE.Vector3(e.x, e.y, lv.railTop + this.app.riseAt(e.x, e.y)));
     for (const r of this.app.board.rings) for (const [x, y] of r) cands.push(new THREE.Vector3(x, y, 0));
     let best = h.point.clone(), bd = 4;
     for (const c of cands) { const d = c.distanceTo(h.point); if (d < bd) { bd = d; best = c; } }
@@ -814,7 +858,7 @@ export class View3D {
     const lv = levelsFor(this.app.cat, this.app.project.fit);
     const n = h.face ? h.face.normal.clone().transformDirection(h.object.matrixWorld) : new THREE.Vector3(0, 0, 1);
     const slope = (Math.acos(Math.min(1, Math.abs(n.z))) * 180) / Math.PI;
-    let s = `Height above board ${this.fmt(h.point.z)}\nAbove rail top ${this.fmt(h.point.z - lv.railTop)}\nSlope ${slope.toFixed(1)}°`;
+    let s = `Height above board ${this.fmt(h.point.z)}\nAbove rail top ${this.fmt(h.point.z - lv.railTop - this.app.riseAt(h.point.x, h.point.y))}\nSlope ${slope.toFixed(1)}°`;
     if (this.picks.length === 1 && this.tool === 'distance') {
       const a = this.picks[0].p, b = this.snap(h);
       s += `\n${this.distText(a, b)}`;
@@ -917,6 +961,9 @@ export class View3D {
     const tl = app.preview?.fit.tunnelLines ?? [];
     // before tiles are built, tunnel sections are not bored yet, so leave them out
     if (!built && tl.length) env = env.subtract(extrudeBetween(corridor(wasm, tl, cat.constants.clearance.width / 2 + 2), lv.railTop, lv.clearanceTop + 1));
+    // on a grade the envelope climbs with the track
+    const rg = app.riseGrid;
+    if (rg.max > 0) env = env.refineToLength(4).warp((v) => { v[2] += app.riseAt(v[0], v[1]); });
     const grp = built ? this.groups.parts : this.groups.terrain;
     grp.traverse((o) => { if ((o as THREE.Mesh).isMesh) solids.push(o); });
     if (!(app.build && this.showTiles)) this.groups.models.traverse((o) => { if ((o as THREE.Mesh).isMesh && (o.userData.kind === 'model')) solids.push(o); });

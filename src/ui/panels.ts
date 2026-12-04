@@ -18,7 +18,10 @@ import { uid, Vec3, dist, distToSegment, Vec2 } from '../core';
 import { AREA_KINDS, AreaKind } from '../scenery/areas';
 import type { PlacedModel, ModelShape, JointStyle, FixingStyle } from '../project/types';
 import { sample } from '../terrain/heightgrid';
-import { levelsFor, defaultFit, defaultBankBlend, bridgeSettings, TunnelObject, BridgeObject } from '../terrain/fit';
+import { desertNoise, defaultNoise } from '../terrain/noise';
+import { levelsFor, defaultFit, defaultBankBlend, bridgeSettings, TunnelObject, BridgeObject, BridgeStyle, BRIDGE_STYLES, bridgeStyleOf, underDeckFor } from '../terrain/fit';
+import { MAX_GRADE_LIMIT, MAX_JOINT_BREAK, steepestTrackGrade } from '../terrain/grade';
+import { worldPieces as worldPiecesOf } from '../track/layout';
 import { localBounds, worldCorners, pruneLibrary } from './modelutil';
 import { sampleSeg } from '../track/geometry';
 import { icon, IconName } from './icons';
@@ -308,8 +311,19 @@ export class Panels {
         sliderRow('Ridges', n.ridge, 0, 1, 0.05, (v) => set((q) => { q.noise.ridge = v; })),
         sliderRow('Mountain mask', n.mountainMask, 0, 1, 0.05, (v) => set((q) => { q.noise.mountainMask = v; })),
         sliderRow('Octaves', n.octaves, 1, 8, 1, (v) => set((q) => { q.noise.octaves = v; })),
+        h3('Desert'),
+        el('div', { class: 'btns' },
+          btn('Desert preset', () => set((q) => { q.noise = { ...desertNoise(q.noise.seed) }; q.palette = 'desert'; }), '', 'Broad flat basins, stepped rock slopes and dry washes, in desert colours (like northern Arizona). Add plateaus, mesas and buttes on the Scenery tab.'),
+          btn('Rolling hills preset', () => set((q) => { q.noise = { ...defaultNoise, seed: q.noise.seed }; q.palette = undefined; }))),
+        sliderRow('Basin floors', n.basin ?? 0, 0, 1, 0.05, (v) => set((q) => { q.noise.basin = v || undefined; })),
+        hint('Presses the low ground flat into broad basin floors, leaving the high ground standing.'),
+        numRow('Rock terraces', n.terrace ?? 0, (v) => set((q) => { q.noise.terrace = v > 0 ? Math.min(40, v) : undefined; }), { unit: 'mm', hint: 'Slopes erode into steps along the rock strata, this tall. 0 for none.' }),
+        (n.terrace ?? 0) > 0 ? sliderRow('Terrace sharpness', n.terraceSharp ?? 0.6, 0, 1, 0.05, (v) => set((q) => { q.noise.terraceSharp = v; })) : null,
+        sliderRow('Dry washes', n.washes ?? 0, 0, 1, 0.05, (v) => set((q) => { q.noise.washes = v || undefined; })),
+        hint('Narrow, flat-bottomed dry stream beds (arroyos) winding across the low ground.'),
       );
     }
+    out.push(selRow<'temperate' | 'desert'>('Colours', t.palette ?? 'temperate', [['temperate', 'Green country'], ['desert', 'Desert sand and red rock']], (v) => set((q) => { q.palette = v === 'temperate' ? undefined : v; }), 'How the terrain is coloured in the plan and the 3D view (the print is one colour).'));
     if (t.source === 'heightmap') {
       out.push(el('div', { class: 'btns' }, btn('Load PNG / GeoTIFF…', () => this.importHeightmap(), 'primary')),
         hint('Hand-made: 8- or 16-bit greyscale PNG (white = high). Real-world: a GeoTIFF from SRTM, USGS 3DEP or similar, already cropped to the area.'));
@@ -467,7 +481,9 @@ export class Panels {
       numRow('Shoulder', f.shoulder, (v) => set((q) => { q.shoulder = v; }), { unit: 'mm' }),
       numRow('Bank angle', f.bankAngle, (v) => set((q) => { q.bankAngle = Math.min(80, Math.max(10, v)); }), { unit: '°' }),
       numRow('Bank smoothing', f.bankBlend ?? defaultBankBlend(app.cat), (v) => set((q) => { q.bankBlend = Math.min(200, Math.max(0, v)); }), { unit: 'mm', hint: 'Rounds the foot of each bank into the shoulder and its top into the natural ground, so track beside a hill or mountain sits in a soft valley instead of a sharp notch. 0 gives hard edges.' }),
-      el('div', { class: 'muted' }, `Rail top ${lv.railTop.toFixed(1)} mm · bore ${(2 * lv.boreHalfWidth).toFixed(0)} mm wide, apex ${lv.boreTop.toFixed(1)} mm above the board`),
+      numRow('Steepest track grade', f.maxGrade ?? 0, (v) => set((q) => { q.maxGrade = Math.round(Math.min(MAX_GRADE_LIMIT, Math.max(0, v)) * 10) / 10; }), { unit: '%', min: 0, max: MAX_GRADE_LIMIT, step: 0.1, hint: `The track rises and falls with the ground, never steeper than this (0–${MAX_GRADE_LIMIT} %), so cuts and embankments are shallower. Each piece is a straight ramp, the grade changes by at most ${(MAX_JOINT_BREAK * 100).toFixed(0)} % at a rail joint, and turnouts and crossings sit level. Ground high enough for a tunnel keeps its tunnel. 0 keeps the whole track at the ground level above.` }),
+      this.gradeSummary(),
+      el('div', { class: 'muted' }, `Rail top ${lv.railTop.toFixed(1)} mm${app.rise.max > 0.05 ? `–${(lv.railTop + app.rise.max).toFixed(1)} mm` : ''} · bore ${(2 * lv.boreHalfWidth).toFixed(0)} mm wide, apex ${lv.boreTop.toFixed(1)} mm above the board${app.rise.max > 0.05 ? ' where the track is lowest' : ''}`),
       h3('Tunnels'),
       el('div', { class: 'btns' }, btn('Add tunnel…', () => this.ed.setTool('tunnel'), this.ed.tool === 'tunnel' ? 'active primary' : 'primary')),
       hint(`Click on the track in the 2D view to drop a tunnel. Track inside it always becomes tunnel, and the terrain is raised to at least ${(lv.boreTop + f.roofMin + 2).toFixed(0)} mm there so there's a mountain to bore through. Drag to move, R to turn, Delete to remove.`),
@@ -493,10 +509,19 @@ export class Panels {
       app.previewState.error ? el('div', { class: 'bad' }, app.previewState.error) : null);
     if (app.preview) {
       const runs = app.preview.fit.runs, brs = app.preview.fit.bridges ?? [];
-      out.push(el('div', { class: 'muted' }, `${runs.length} tunnel(s)${runs.length ? `: ${runs.map((r) => `${r.length.toFixed(0)} mm`).join(', ')}` : ''} · ${brs.length} bridge(s)${brs.length ? `: ${brs.map((b) => `${b.length.toFixed(0)} mm${b.water ? ' over water' : ''}${b.piers.length ? ` on ${b.piers.length} pier(s)` : ''}`).join(', ')}` : ''} · ${app.preview.tiling.tiles.length} tiles`));
+      out.push(el('div', { class: 'muted' }, `${runs.length} tunnel(s)${runs.length ? `: ${runs.map((r) => `${r.length.toFixed(0)} mm`).join(', ')}` : ''} · ${brs.length} bridge(s)${brs.length ? `: ${brs.map((b) => `${b.style ?? 'girder'} ${b.length.toFixed(0)} mm${b.water ? ' over water' : ''}${b.piers.length ? ` on ${b.piers.length} pier(s)` : ''}`).join(', ')}` : ''} · ${app.preview.tiling.tiles.length} tiles`));
     }
     out.push(this.progressEl());
     return out;
+  }
+
+  /** How the track climbs, from the current grade profile. */
+  private gradeSummary(): Node | null {
+    const app = this.app, r = app.rise;
+    if (!(app.project.fit.maxGrade ?? 0) || !app.project.layout.pieces.length) return null;
+    if (r.max <= 0.05) return el('div', { class: 'muted' }, 'The track stays at the ground level above (the ground under it is no higher).');
+    const steep = steepestTrackGrade(r, worldPiecesOf(app.cat, app.project.layout));
+    return el('div', { class: 'muted' }, `The track climbs up to ${r.max.toFixed(1)} mm above that level; steepest ${(steep * 100).toFixed(1)} %.`);
   }
 
   private tunnelList(): Nodes {
@@ -537,16 +562,18 @@ export class Panels {
         numRow('Length (along the track)', b.length, (v) => setB((q) => { q.length = Math.max(20, v); }), { unit: 'mm' }),
         numRow('Width', b.width, (v) => setB((q) => { q.width = Math.max(2 * lv.deckHalfWidth, v); }), { unit: 'mm', hint: 'Track inside the rectangle is carried on the deck.' }),
         numRow('Rotation', b.rot, (v) => setB((q) => { q.rot = v; }), { unit: '°' }),
+        selRow<BridgeStyle | 'default'>('Style', b.style ?? 'default', [['default', `Default (${BRIDGE_STYLES.find(([k]) => k === bridgeStyleOf(f))![1]})`], ...BRIDGE_STYLES], (v) => setB((q) => { q.style = v === 'default' ? undefined : v; }), 'Also styles a bridge over water that this one covers.'),
         el('div', { class: 'btns' }, btn('Delete bridge', () => { app.edit(['settings'], (p) => { p.bridges = p.bridges.filter((x) => x.id !== b.id); }); app.select(null); })),
       );
     }
     out.push(
+      selRow<BridgeStyle>('Bridge style', bridgeStyleOf(f), BRIDGE_STYLES, (v) => set((q) => { q.bridgeStyle = v; }), 'How bridges are built unless they set their own: Girder (plate girders under the deck), Truss (truss sides over the track), Trestle (timber bents) or Viaduct (masonry arches). To give a bridge over water its own style, drop a bridge on it and pick one. Roads set theirs on the Scenery tab.'),
       numRow('Deck thickness', bs.deck, (v) => set((q) => { q.bridgeDeck = Math.min(20, Math.max(1.5, v)); }), { unit: 'mm', hint: 'The printed deck the roadbed sits on. It rests in a pocket in the ground at each end.' }),
       numRow('Clearance under the deck', bs.clearance, (v) => set((q) => { q.bridgeClearance = Math.min(80, Math.max(0, v)); }), { unit: 'mm', hint: 'Water and ground under a bridge stay at least this far below the deck.' }),
       numRow('Longest span', bs.span, (v) => set((q) => { q.bridgeSpan = Math.max(40, v); }), { unit: 'mm', hint: 'Longer bridges stand on piers, printed with the tiles; the deck splits over each pier.' }),
-      el('div', { class: 'muted' }, `Deck ${(2 * lv.deckHalfWidth).toFixed(0)} mm wide, underside ${lv.deckBottom.toFixed(1)} mm above the board; water under it at most ${lv.underDeck.toFixed(1)} mm.`),
+      el('div', { class: 'muted' }, `Deck ${(2 * lv.deckHalfWidth).toFixed(0)} mm wide, underside ${lv.deckBottom.toFixed(1)} mm above the board; water under it at most ${underDeckFor(app.cat, f, lv, bridgeStyleOf(f)).toFixed(1)} mm${bridgeStyleOf(f) === 'girder' ? ` (the girders reach ${bs.girderDepth} mm below the deck)` : ''}. On a grade these heights rise with the track.`),
     );
-    if (lv.underDeck < 2) out.push(el('div', { class: 'warn' }, 'There is almost no room under the deck: raise "Ground level at the track", or make the deck thinner or the clearance smaller.'));
+    if (underDeckFor(app.cat, f, lv, bridgeStyleOf(f)) < app.project.print.minFloor + 1) out.push(el('div', { class: 'warn' }, 'There is almost no room under the deck: raise "Ground level at the track", or make the deck thinner or the clearance smaller.'));
     return out;
   }
 
@@ -653,7 +680,7 @@ export class Panels {
     const nx = -Math.sin((best.h * Math.PI) / 180), ny = Math.cos((best.h * Math.PI) / 180);
     const side = Math.sign((m.pos[0] - best.x) * nx + (m.pos[1] - best.y) * ny) || 1;
     const lv = levelsFor(cat, app.project.fit);
-    app.edit(['models'], (p) => { const q = p.models.placed.find((x) => x.id === m.id)!; q.pos[0] = best!.x + nx * this.trackOffset * side; q.pos[1] = best!.y + ny * this.trackOffset * side; q.rot[2] = best!.h; q.pos[2] = lv.formation; });
+    app.edit(['models'], (p) => { const q = p.models.placed.find((x) => x.id === m.id)!; q.pos[0] = best!.x + nx * this.trackOffset * side; q.pos[1] = best!.y + ny * this.trackOffset * side; q.rot[2] = best!.h; q.pos[2] = lv.formation + app.riseAt(best!.x, best!.y); });
   }
 
   private snapToEdge(m: PlacedModel) {

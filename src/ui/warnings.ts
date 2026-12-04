@@ -4,6 +4,7 @@ import type { TrainSim } from '../sim/sim';
 import type { TabId } from './panels';
 import { worldPieces } from '../track/layout';
 import { roadEarthworks, RoadGrade } from '../scenery/flatten';
+import { MAX_JOINT_BREAK } from '../terrain/grade';
 
 export interface Warning {
   level: 'bad' | 'warn';
@@ -57,6 +58,9 @@ export function collectWarnings(app: App, ed: Editor2D, sim: TrainSim): Warning[
     if (chk.openEnds.length) out.push({ level: 'warn', group: 'Track', tab: 'track', text: `${chk.openEnds.length} open end${chk.openEnds.length === 1 ? '' : 's'}: the track doesn't close` });
     const short = chk.inventory.rows.filter((r) => r.short > 0);
     if (short.length) out.push({ level: 'warn', group: 'Track', tab: 'track', text: `More pieces than you own: ${short.map((r) => `${r.short} × ${r.piece}`).join(', ')}` });
+    // the grade: a joint where the change of grade is more than the joiners take
+    const rise = (app.build ?? app.preview)?.fit.rise;
+    if (rise && rise.worstBreak > MAX_JOINT_BREAK + 1e-4) out.push({ level: 'warn', group: 'Track', tab: 'fit', text: `The grade changes by ${(rise.worstBreak * 100).toFixed(1)}% at a rail joint (more than ${(MAX_JOINT_BREAK * 100).toFixed(0)}%): the piece either side may not sit flat in its seat. Lower the steepest grade, or smooth the ground there.` });
   }
   // scenery
   for (const x of ed.areaIssues()) {

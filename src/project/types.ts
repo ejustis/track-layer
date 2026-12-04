@@ -53,6 +53,8 @@ export interface TerrainSettings {
   source: 'flat' | 'generated' | 'heightmap';
   flatHeight: number;
   noise: NoiseParams;
+  /** Colours for the terrain in the views: green country (default) or desert sand and red rock. */
+  palette?: 'temperate' | 'desert';
   heightmap?: { asset: string; name: string; width: number; height: number; fit: FitMode; vertical: number; base: number; geo?: { min: number; max: number } };
   editsAsset?: string;     // brush edits stored as a delta grid
   editsLattice?: { cell: number; nx: number; ny: number }; // grid the edits were painted on (origin 0,0)

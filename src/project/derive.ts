@@ -6,6 +6,9 @@ import { Board, parametricBoard, insetBoard, boardBounds } from '../board/board'
 import { HeightGrid, makeGrid, resampleImage, sample, cloneGrid } from '../terrain/heightgrid';
 import { generateTerrain } from '../terrain/noise';
 import { time } from '../perf';
+import { applyLandforms } from '../scenery/landforms';
+import { isLandform } from '../scenery/areas';
+import { getCatalog } from '../catalog/catalog';
 
 export function projectBoard(p: Project, wasm?: ManifoldToplevel): Board {
   let b: Board = p.board.mode === 'imported' && p.board.imported ? p.board.imported : parametricBoard(p.board.spec);
@@ -72,7 +75,15 @@ export function addEdits(base: HeightGrid, edits: HeightGrid | null): HeightGrid
   return g;
 }
 
-/** Terrain before fitting, with brush edits, at a given cell size (default: full resolution). */
+/** Terrain before fitting, with plateaus, mesas and buttes and brush edits, at a given cell size (default: full resolution). */
 export function projectTerrain(p: Project, assets: Assets, board: Board, cell = p.print.cell): HeightGrid {
-  return addEdits(baseTerrain(p, assets, board, cell), editsGrid(p, assets, board));
+  return addEdits(withLandforms(p, baseTerrain(p, assets, board, cell)), editsGrid(p, assets, board));
 }
+
+/** The base terrain with the project's plateaus, mesas and buttes raised on it. */
+export function withLandforms(p: Project, base: HeightGrid): HeightGrid {
+  return applyLandforms(base, p.areas ?? [], getCatalog(p.scale).ratio);
+}
+
+/** What the landforms depend on, to know when the terrain must be rebuilt. */
+export const landformKey = (p: Project) => JSON.stringify((p.areas ?? []).filter(isLandform).map((a) => [a.id, a.kind, a.pts, a.handles, a.curve, a.height, a.top, a.cliff, a.strata, a.rough]));
