@@ -118,3 +118,26 @@ describe('hiking paths', () => {
     expect(issues.some((i) => i.area === 't' && /footbridge/.test(i.text))).toBe(true);
   });
 });
+
+describe('hiking paths drape over the ground the other scenery leaves', () => {
+  it("a path beside a road's deep cut is cut away with it, not left standing on a wall", async () => {
+    const { makeGrid } = await import('../src/terrain/heightgrid');
+    const { applyAreas } = await import('../src/scenery/flatten');
+    const { newArea } = await import('../src/scenery/areas');
+    // high ground; a road held 40 mm down runs in a deep cut, and a path sets off from its end
+    // alongside it, within reach of the cut's banks
+    const g = makeGrid(500, 300, 1, 0, 0, 90);
+    const road = { ...newArea('r', 'road', [[40, 150], [300, 150]], 160, 1, 1), curve: undefined, flatten: true, flattenMode: 'level', level: 50 } as any;
+    const path = { ...newArea('p', 'trail', [[300, 150], [300, 175], [120, 175]], 160, 1), curve: undefined, flatten: true } as any;
+    for (const order of [[road, path], [path, road]]) {
+      const out = applyAreas(g, order, 30, 160, 40);
+      // along the path the ground never stands up as a wall above what's either side of it
+      let wall = 0;
+      for (let x = 140; x <= 280; x += 2) {
+        const at = (y: number) => out.h[Math.round(y) * out.nx + x];
+        wall = Math.max(wall, at(175) - Math.min(at(165), at(185)), at(175) - Math.max(at(165), at(185)));
+      }
+      expect(wall).toBeLessThan(6);
+    }
+  });
+});

@@ -13,6 +13,8 @@ describe('polylineProjector', () => {
       [[0, 0], [0, 0], [50, 50], [50, 50], [100, 0]], // repeated points
       [[0, 0], [100, 0], [0, 0.0001], [100, 0.0002]], // folded back on itself (near ties)
       [[10, 10], [90, 10], [90, 90], [10, 90], [10, 10]], // closed square (exact ties at the centre)
+      // a switchback route: long legs folding back on themselves, finely sampled
+      Array.from({ length: 6 }, (_, leg) => Array.from({ length: 50 }, (_, k): Vec2 => [leg % 2 ? 100 - 2 * k : 2 * k, leg * 8 + k * 0.05])).flat(),
     ];
     for (let k = 0; k < 4; k++) { // wiggly lines like a resampled river
       const pts: Vec2[] = [];
@@ -34,6 +36,28 @@ describe('polylineProjector', () => {
       }
     }
     expect(compared).toBeGreaterThan(10000);
+  });
+});
+
+describe('pointAlong', () => {
+  it('matches a linear walk along the line exactly', async () => {
+    const { pointAlong } = await import('../src/scenery/areas');
+    const r = rng(3);
+    const line: Vec2[] = [[0, 0], [0, 0]];
+    for (let i = 0; i < 200; i++) line.push([line[line.length - 1][0] + r() * 5, line[line.length - 1][1] + (r() - 0.5) * 5]);
+    line.push(line[line.length - 1]);
+    const walk = (s: number): Vec2 => {
+      let acc = 0;
+      for (let i = 1; i < line.length; i++) {
+        const p = line[i - 1], q = line[i], L = Math.hypot(q[0] - p[0], q[1] - p[1]);
+        if (acc + L >= s || i === line.length - 1) { const t = Math.max(0, Math.min(1, (s - acc) / (L || 1))); return [p[0] + (q[0] - p[0]) * t, p[1] + (q[1] - p[1]) * t]; }
+        acc += L;
+      }
+      return line[0];
+    };
+    const at = pointAlong(line);
+    for (let s = -5; s < 700; s += 0.37) expect(at(s)).toEqual(walk(s));
+    expect(pointAlong([[1, 2]])(5)).toEqual([1, 2]);
   });
 });
 

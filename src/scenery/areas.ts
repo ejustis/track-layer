@@ -541,14 +541,33 @@ export function projectOnPolyline(pts: Vec2[], x: number, y: number): Projection
 
 export type Projection = { s: number; lateral: number; d2: number; beyond: number };
 
-const CHUNK = 16;
+const LEAF = 8;
+
+/**
+ * Point at distance `s` along a polyline, as a function of `s` for many lookups: the first segment
+ * whose end reaches `s` (the last one past the end), found by bisection over the running lengths.
+ */
+export function pointAlong(pts: Vec2[]): (s: number) => Vec2 {
+  const ends = new Float64Array(pts.length);
+  for (let i = 1, acc = 0; i < pts.length; i++) { acc += Math.hypot(pts[i][0] - pts[i - 1][0], pts[i][1] - pts[i - 1][1]); ends[i] = acc; }
+  return (s) => {
+    if (pts.length < 2) return pts[0];
+    let lo = 1, hi = pts.length - 1;
+    while (lo < hi) { const mid = (lo + hi) >> 1; if (ends[mid] >= s) hi = mid; else lo = mid + 1; }
+    const p = pts[lo - 1], q = pts[lo], d = Math.hypot(q[0] - p[0], q[1] - p[1]);
+    const t = Math.max(0, Math.min(1, (s - ends[lo - 1]) / (d || 1)));
+    return [p[0] + (q[0] - p[0]) * t, p[1] + (q[1] - p[1]) * t];
+  };
+}
 
 /**
  * `projectOnPolyline` for many nearby points against one line (a grid scan), when only points within
- * `reach` of it matter. Exact branch and bound: the last answer's segment gives an upper bound, and
- * runs of segments (and single segments) whose bounding box is further away than that are skipped.
- * The rest are tested in index order with the same arithmetic, so the result, ties included, is
- * exactly what `projectOnPolyline` gives. Returns null when the line is further than `reach`.
+ * `reach` of it matter. Exact branch and bound over a binary tree of bounding boxes of runs of
+ * segments (in index order, so a line folding back on itself, like a switchback route, still prunes
+ * well): the last answer's segment gives the first bound, the tree is searched left (lower index)
+ * first, and a box is skipped only when it is further away than the best found so far. Segments are
+ * tested in index order with the same arithmetic, so the result, ties included, is exactly what
+ * `projectOnPolyline` gives. Returns null when the line is further than `reach`.
  */
 export function polylineProjector(pts: Vec2[], reach = Infinity): (x: number, y: number) => Projection | null {
   const n = pts.length - 1; // segments 1..n
@@ -563,20 +582,33 @@ export function polylineProjector(pts: Vec2[], reach = Infinity): (x: number, y:
     acc += Math.sqrt(dx * dx + dy * dy) || 1;
     box[4 * i] = Math.min(ax, bx); box[4 * i + 1] = Math.min(ay, by); box[4 * i + 2] = Math.max(ax, bx); box[4 * i + 3] = Math.max(ay, by);
   }
-  const nc = Math.ceil(n / CHUNK), cbox = new Float64Array(4 * nc);
-  for (let c = 0; c < nc; c++) {
+  // tree levels: level 0 boxes runs of LEAF segments, each level above pairs up the one below
+  const levels: Float64Array[] = [];
+  let cnt = Math.ceil(n / LEAF), lv = new Float64Array(4 * cnt);
+  for (let c = 0; c < cnt; c++) {
     let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
-    for (let i = c * CHUNK + 1; i <= Math.min(n, (c + 1) * CHUNK); i++) {
+    for (let i = c * LEAF + 1; i <= Math.min(n, (c + 1) * LEAF); i++) {
       x0 = Math.min(x0, box[4 * i]); y0 = Math.min(y0, box[4 * i + 1]); x1 = Math.max(x1, box[4 * i + 2]); y1 = Math.max(y1, box[4 * i + 3]);
     }
-    cbox[4 * c] = x0; cbox[4 * c + 1] = y0; cbox[4 * c + 2] = x1; cbox[4 * c + 3] = y1;
+    lv[4 * c] = x0; lv[4 * c + 1] = y0; lv[4 * c + 2] = x1; lv[4 * c + 3] = y1;
+  }
+  levels.push(lv);
+  while (cnt > 1) {
+    const up = Math.ceil(cnt / 2), nl = new Float64Array(4 * up);
+    for (let c = 0; c < up; c++) {
+      const a = 8 * c, b = 8 * c + 4, two = 2 * c + 1 < cnt;
+      nl[4 * c] = two ? Math.min(lv[a], lv[b]) : lv[a]; nl[4 * c + 1] = two ? Math.min(lv[a + 1], lv[b + 1]) : lv[a + 1];
+      nl[4 * c + 2] = two ? Math.max(lv[a + 2], lv[b + 2]) : lv[a + 2]; nl[4 * c + 3] = two ? Math.max(lv[a + 3], lv[b + 3]) : lv[a + 3];
+    }
+    levels.push(nl); lv = nl; cnt = up;
   }
   // squared distance from a point to a box (a lower bound on the distance to anything in it; the cut
-  // below gets a hair of slack so rounding can never reject the true nearest)
+  // gets a hair of slack so rounding can never reject the true nearest)
   const boxD2 = (b: Float64Array, k: number, x: number, y: number) => {
     const ex = Math.max(b[k] - x, 0, x - b[k + 2]), ey = Math.max(b[k + 1] - y, 0, y - b[k + 3]);
     return ex * ex + ey * ey;
   };
+  const slack = (v: number) => v + 1e-9 * (1 + v);
   const segD2 = (i: number, x: number, y: number) => {
     const ax = P[2 * i - 2], ay = P[2 * i - 1], dx = P[2 * i] - ax, dy = P[2 * i + 1] - ay;
     const L2 = dx * dx + dy * dy;
@@ -587,24 +619,30 @@ export function polylineProjector(pts: Vec2[], reach = Infinity): (x: number, y:
   };
   const r2 = reach * reach;
   let hint = 1;
-  return (x, y) => {
-    const ub = Math.min(r2, segD2(hint, x, y));
-    const cut = ub + 1e-9 * (1 + ub);
-    let bd2 = Infinity, bi = 0, braw = 0;
-    for (let c = 0; c < nc; c++) {
-      if (boxD2(cbox, 4 * c, x, y) > cut) continue;
-      const end = Math.min(n, (c + 1) * CHUNK);
-      for (let i = c * CHUNK + 1; i <= end; i++) {
-        if (boxD2(box, 4 * i, x, y) > cut) continue;
-        const ax = P[2 * i - 2], ay = P[2 * i - 1], dx = P[2 * i] - ax, dy = P[2 * i + 1] - ay;
-        const L2 = dx * dx + dy * dy;
-        const raw = L2 ? ((x - ax) * dx + (y - ay) * dy) / L2 : 0;
-        const t = Math.max(0, Math.min(1, raw));
-        const px = ax + dx * t, py = ay + dy * t;
-        const d2 = (x - px) ** 2 + (y - py) ** 2;
-        if (d2 < bd2) { bd2 = d2; bi = i; braw = raw; }
-      }
+  // search state for one query (kept outside the closure's per-call allocations)
+  let qx = 0, qy = 0, ub = 0, bd2 = Infinity, bi = 0, braw = 0;
+  const leaf = (c: number) => {
+    const end = Math.min(n, (c + 1) * LEAF);
+    for (let i = c * LEAF + 1; i <= end; i++) {
+      if (boxD2(box, 4 * i, qx, qy) > slack(Math.min(ub, bd2))) continue;
+      const ax = P[2 * i - 2], ay = P[2 * i - 1], dx = P[2 * i] - ax, dy = P[2 * i + 1] - ay;
+      const L2 = dx * dx + dy * dy;
+      const raw = L2 ? ((qx - ax) * dx + (qy - ay) * dy) / L2 : 0;
+      const t = Math.max(0, Math.min(1, raw));
+      const px = ax + dx * t, py = ay + dy * t;
+      const d2 = (qx - px) ** 2 + (qy - py) ** 2;
+      if (d2 < bd2) { bd2 = d2; bi = i; braw = raw; }
     }
+  };
+  const visit = (l: number, c: number) => {
+    if (boxD2(levels[l], 4 * c, qx, qy) > slack(Math.min(ub, bd2))) return;
+    if (l === 0) { leaf(c); return; }
+    visit(l - 1, 2 * c);
+    if (2 * c + 1 < levels[l - 1].length / 4) visit(l - 1, 2 * c + 1);
+  };
+  return (x, y) => {
+    qx = x; qy = y; ub = Math.min(r2, segD2(hint, x, y)); bd2 = Infinity; bi = 0; braw = 0;
+    visit(levels.length - 1, 0);
     if (!bi) return null;
     hint = bi;
     if (bd2 > r2) return null;

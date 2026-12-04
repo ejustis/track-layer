@@ -2,6 +2,18 @@
 
 All notable changes to Track Landscape Generator. Versions follow [Semantic Versioning](https://semver.org/); the format is based on [Keep a Changelog](https://keepachangelog.com/).
 
+## [1.3.1] - 2026-12-03
+
+### Added
+- **Roads and paths meet buildings at their level**: a road or hiking path that runs into a building, field or other levelled plot (or passes within half its width of one) now arrives at the plot's level, its top for a raised platform, and ramps to it at its own grade. The ramp is at most six road widths long, so a building never drags a whole road onto long cuttings or embankments; on ground too steep for that, the ramp is steeper and the road shows the usual "steeper than its grade" warning. Before, the road kept its own height: a step at the door, with the building's banks filling up round the road's end.
+
+### Fixed
+- **Switchbacks** no longer wander: on rough ground a road or path could circle a knoll in closed loops, slide down into a hollow far from its line, run off the board, cross itself, or circle until it gave up and ran straight across the board to its end. Switchbacks now steer by the line you drew. Each leg moves on along it as it climbs, the legs turn at hairpins within the corridor (narrower on the inside of a bend and near the board's edge), and legs keep clear of each other, including at a hairpin by a bend in the line. Existing switchback routes re-wind to the new shapes when a project is opened.
+- **Hiking paths no longer stand on walls** where a road's cutting or a plot's bank runs beside them: paths are now laid after the other scenery and drape over the ground as it leaves it. (Seen where a path set off from the end of a road in a deep cut: walls about 35 mm tall.) They still cross fields and plots on their surface and meet the roads they join.
+
+### Changed
+- **Faster live preview with scenery**: the terrain fit on layouts with rivers, roads and landforms is 3–5× faster (for example 1.5–2.3 s down to 0.3–0.7 s on the demos), with exactly the same result. Long roads and paths with switchbacks wind in about 20 ms instead of seconds and flatten as quickly as without switchbacks (a long road took up to 47 s).
+
 ## [1.3.0] - 2026-11-30
 
 ### Added
