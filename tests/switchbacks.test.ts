@@ -146,3 +146,72 @@ describe('a path up a mesa', () => {
     expect(moved).toBe(0);
   });
 });
+
+describe('switchbacks on long lines over rough hills', () => {
+  it('never get stuck circling: the route reaches the end without a straight jump, at a sane length', async () => {
+    const { generateTerrain, defaultNoise } = await import('../src/terrain/noise');
+    const { drawnLine, polylineLength } = await import('../src/scenery/areas');
+    const g = generateTerrain(1600, 1000, 2, { ...defaultNoise, maxHeight: 160, baseHeight: 12, seed: 3 });
+    const pts: [number, number][] = [[60, 80], [500, 900], [900, 120], [1300, 880], [1540, 100]];
+    for (const kind of ['trail', 'road'] as const) {
+      // (on this ground both used to loop in one place until the step limit: a route ~40 times the line)
+      const a: Area = { ...newArea(kind, kind, pts, 160, 1), curve: undefined, switchbacks: true };
+      const L = polylineLength(drawnLine(a)), r = windTrail(g, a, 160);
+      expect(polylineLength(r.pts)).toBeLessThan(8 * L);
+      expect(r.hairpins).toBeLessThan(120);
+      const n = r.pts.length, last = Math.hypot(r.pts[n - 1][0] - r.pts[n - 2][0], r.pts[n - 1][1] - r.pts[n - 2][1]);
+      expect(last).toBeLessThan(150); // (the old runaway ended in a straight line across the board)
+    }
+  });
+});
+
+describe('switchbacks steer by the drawn line, not the ground underfoot', () => {
+  const crossings = (P: number[][]) => {
+    const o = (p: number[], q: number[], r: number[]) => Math.sign((q[0] - p[0]) * (r[1] - p[1]) - (q[1] - p[1]) * (r[0] - p[0]));
+    let n = 0;
+    for (let i = 1; i < P.length; i++) for (let j = i + 2; j < P.length; j++)
+      if (o(P[i - 1], P[i], P[j - 1]) * o(P[i - 1], P[i], P[j]) < 0 && o(P[j - 1], P[j], P[i - 1]) * o(P[j - 1], P[j], P[i]) < 0) n++;
+    return n;
+  };
+  it('a curving road over rough hills winds in its corridor: no loops round knolls, no dives into hollows', async () => {
+    const { generateTerrain, defaultNoise } = await import('../src/terrain/noise');
+    const { drawnLine, polylineLength, turnRadius } = await import('../src/scenery/areas');
+    // (a layout where the old walk circled a knoll and wandered off the board)
+    const g = generateTerrain(813, 813, 1.75, { ...defaultNoise, baseHeight: 12, maxHeight: 80, mountainMask: 0.85, octaves: 5, ridge: 0.8, roughness: 0.35, scale: 150, seed: 457920 });
+    const a: Area = { ...newArea('r', 'road', [[812.2, 339.4], [739.9, 352.1], [651.0, 305.1], [581.7, 194.6], [487.8, 238.5], [317.6, 205.4]], 160, 1, 1), curve: true, width: 25, lanes: 1, switchbacks: true };
+    const line = drawnLine(a), r = windTrail(g, a, 160);
+    expect(r.hairpins).toBeGreaterThan(0);
+    expect(polylineLength(r.pts)).toBeLessThan(3 * polylineLength(line));
+    expect(crossings(r.pts)).toBe(0);
+    for (const p of r.pts) {
+      expect(Math.abs(projectOnPolyline(line, p[0], p[1]).lateral)).toBeLessThan(175 / 2 + 2 * turnRadius(a));
+      expect(p[0]).toBeLessThanOrEqual(813); expect(p[1]).toBeGreaterThanOrEqual(0);
+    }
+    // At a 10 % grade a hairpin falls by a bend in the line, where the line's direction swings round:
+    // its legs must stay apart (they used to close into a V, 19 mm apart on a 25 mm road)
+    const { roadLine: rl, corridor } = await import('../src/scenery/areas');
+    const { updateRoutes } = await import('../src/scenery/switchbacks');
+    const steep = { ...a, grade: 10 } as Area;
+    updateRoutes([steep], g, 160, 'g10');
+    const built = rl(steep), cum = [0];
+    for (let i = 1; i < built.length; i++) cum.push(cum[i - 1] + Math.hypot(built[i][0] - built[i - 1][0], built[i][1] - built[i - 1][1]));
+    const w = corridor(steep).road, apart = 1.5 * Math.PI * turnRadius(steep) + w;
+    let gap = Infinity;
+    for (let i = 0; i < built.length; i++) for (let j = i + 1; j < built.length; j++) if (cum[j] - cum[i] > apart) gap = Math.min(gap, Math.hypot(built[i][0] - built[j][0], built[i][1] - built[j][1]));
+    expect(gap).toBeGreaterThan(w * 1.15);
+  });
+  it('roads and paths drawn over random hills never cross themselves', async () => {
+    const { generateTerrain, defaultNoise } = await import('../src/terrain/noise');
+    let seed = 99; const r = () => ((seed = (seed * 1103515245 + 12345) >>> 0) / 2 ** 32);
+    for (let t = 0; t < 4; t++) {
+      const g = generateTerrain(900, 900, 1.75, { ...defaultNoise, baseHeight: 12, maxHeight: 80 + r() * 100, seed: Math.floor(r() * 1e6) });
+      for (let q = 0; q < 5; q++) {
+        const pts: [number, number][] = [[150 + r() * 600, 150 + r() * 600]];
+        let ang = r() * 2 * Math.PI;
+        for (let m = 0; m < 3; m++) { ang += (r() - 0.5) * 1.6; const l = pts[pts.length - 1]; pts.push([Math.max(40, Math.min(860, l[0] + Math.cos(ang) * 200)), Math.max(40, Math.min(860, l[1] + Math.sin(ang) * 200))]); }
+        const a: Area = { ...newArea('x', q % 2 ? 'road' : 'trail', pts, 160, 1, 1), curve: q % 3 ? true : undefined, switchbacks: true };
+        expect(crossings(windTrail(g, a, 160).pts)).toBe(0);
+      }
+    }
+  });
+});

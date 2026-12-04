@@ -1,4 +1,4 @@
-import { Vec2, pointInPolygon } from '../core';
+import { Vec2, pointInPolygon, insideRow } from '../core';
 import { HeightGrid, cloneGrid, groundDetail } from '../terrain/heightgrid';
 import { distanceField } from '../terrain/distance';
 import { makeNoise2 } from '../terrain/noise';
@@ -160,8 +160,10 @@ function raise(g: HeightGrid, a: Area, ratio: number, det: Float32Array) {
   const n1 = makeNoise2(seedOf(a.id)), n2 = makeNoise2(seedOf(a.id) ^ 0x5bd1e995);
   const rs = Math.max(4, st.roughScale * lf.k);
   const blend = 1.5 * lf.k;
+  const isIn = new Uint8Array(W * H);
+  for (let j = 0; j < H; j++) insideRow(poly, lat.y0 + j * g.cell, W, (i) => lat.x0 + i * g.cell, isIn, j * W);
   for (let j = 0; j < H; j++) for (let i = 0; i < W; i++) {
-    const x = lat.x0 + i * g.cell, y = lat.y0 + j * g.cell, inside = pointInPolygon([x, y], poly);
+    const x = lat.x0 + i * g.cell, y = lat.y0 + j * g.cell, inside = isIn[j * W + i] === 1;
     // (deep inside, beyond the distance field's reach, it's all top)
     const d0 = Number.isFinite(dist[j * W + i]) ? dist[j * W + i] : inside ? Infinity : NaN;
     if (d0 !== d0) continue;

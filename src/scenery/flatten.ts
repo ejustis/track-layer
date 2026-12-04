@@ -1,8 +1,8 @@
-import type { Vec2 } from '../core';
+import { type Vec2, insideRow } from '../core';
 import type { BridgeStyle } from '../terrain/fit';
 import { HeightGrid, cloneGrid, sample, groundDetail, linePass, DETAIL_RADIUS } from '../terrain/heightgrid';
 import { distanceField } from '../terrain/distance';
-import { Area, WATER_DROP, corridor, offsetPolyline, polylineLength, projectOnPolyline, roadLine, areaPath, isRoad, isRiver, isTrail, riverDepth, riverFallMin, riverFallGrade, insetOf, fixedLevel, hardEdge, trailDig, dishShape, bedProfile, trailHalfWidths, trailMaxHalf, TRAIL_MAX_GRADE, TRAIL_BUMPY, scaleFactor } from './areas';
+import { Area, WATER_DROP, corridor, offsetPolyline, polylineLength, projectOnPolyline, polylineProjector, pointAlong, roadLine, areaPath, isRoad, isRiver, isTrail, riverDepth, riverFallMin, riverFallGrade, insetOf, fixedLevel, hardEdge, trailDig, dishShape, bedProfile, trailHalfWidths, trailMaxHalf, TRAIL_MAX_GRADE, TRAIL_BUMPY, scaleFactor, isLandform } from './areas';
 import { makeNoise2 } from '../terrain/noise';
 import { roadJunctions } from './junctions';
 
@@ -130,6 +130,16 @@ function inside(poly: Vec2[], x: number, y: number): boolean {
 }
 
 /** Grid index window covering a bounding box grown by `pad` (clamped to the grid). */
+/** Bounding box [x0, y0, x1, y1] of a polygon, a hair larger, for a quick reject before `inside`. */
+function bounds(poly: Vec2[]): [number, number, number, number] {
+  let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
+  for (const [x, y] of poly) { if (x < x0) x0 = x; if (x > x1) x1 = x; if (y < y0) y0 = y; if (y > y1) y1 = y; }
+  return [x0 - 1e-6, y0 - 1e-6, x1 + 1e-6, y1 + 1e-6];
+}
+
+/** `bed` marks a cell another area has laid: 1 for roads, rivers and water, PLOT_BED for a dry plot (which a hiking path may cross). */
+const PLOT_BED = 2;
+
 function window(g: HeightGrid, pts: Vec2[], pad: number) {
   let x0 = Infinity, x1 = -Infinity, y0 = Infinity, y1 = -Infinity;
   for (const [x, y] of pts) { x0 = Math.min(x0, x); x1 = Math.max(x1, x); y0 = Math.min(y0, y); y1 = Math.max(y1, y); }
@@ -164,9 +174,10 @@ export function plotLevel(ref: HeightGrid, a: Area, caps?: Pins): number {
   const fixed = fixedLevel(a);
   if (fixed !== undefined) return fixed;
   const w = window(ref, poly, 0), within: number[] = [];
-  for (let j = w.j0; j <= w.j1; j++) for (let i = w.i0; i <= w.i1; i++) {
-    const x = ref.x0 + i * ref.cell, y = ref.y0 + j * ref.cell;
-    if (inside(poly, x, y)) within.push(ref.h[j * ref.nx + i]);
+  const row = new Uint8Array(Math.max(0, w.i1 - w.i0 + 1));
+  for (let j = w.j0; j <= w.j1; j++) {
+    insideRow(poly, ref.y0 + j * ref.cell, row.length, (i) => ref.x0 + (w.i0 + i) * ref.cell, row);
+    for (let i = w.i0; i <= w.i1; i++) if (row[i - w.i0]) within.push(ref.h[j * ref.nx + i]);
   }
   // small plots may fall between grid nodes: sample the ground at the corners instead
   if (!within.length) for (const [x, y] of poly) within.push(sample(ref, x, y));
@@ -184,10 +195,7 @@ function flattenPolygon(g: HeightGrid, a: Area, level: number, blend: number, ta
   if (w.i0 > w.i1 || w.j0 > w.j1) return;
   const nx = w.i1 - w.i0 + 1, ny = w.j1 - w.j0 + 1;
   const isIn = new Uint8Array(nx * ny);
-  for (let j = 0; j < ny; j++) for (let i = 0; i < nx; i++) {
-    const x = g.x0 + (w.i0 + i) * g.cell, y = g.y0 + (w.j0 + j) * g.cell;
-    if (inside(poly, x, y)) isIn[j * nx + i] = 1;
-  }
+  for (let j = 0; j < ny; j++) insideRow(poly, g.y0 + (w.j0 + j) * g.cell, nx, (i) => g.x0 + (w.i0 + i) * g.cell, isIn, j * nx);
   // (far enough to reach the middle of the plot too, for a dished bed)
   const reachIn = dish > 0 ? Math.max(pad, (w.i1 - w.i0 + w.j1 - w.j0) * g.cell) : pad;
   const dist = distanceField({ nx, ny, cell: g.cell, x0: g.x0 + w.i0 * g.cell, y0: g.y0 + w.j0 * g.cell }, [[...poly, poly[0]]], [], reachIn);
@@ -223,7 +231,7 @@ function flattenPolygon(g: HeightGrid, a: Area, level: number, blend: number, ta
         } else g.h[k] = level - sink;
         // never below the printed floor (unless the level itself is): the dish or inset gives way
         g.h[k] = Math.max(g.h[k], Math.min(level, floor));
-        bed[k] = 1;
+        bed[k] = a.kind === 'water' ? 1 : PLOT_BED;
       }
       continue;
     }
@@ -244,7 +252,7 @@ function flattenPolygon(g: HeightGrid, a: Area, level: number, blend: number, ta
 /** Steepest a hiking path climbs: steeper ground (a cliff band) is cut into a narrow stepped cleft. */
 export const TRAIL_STAIR = 0.8;
 
-export function roadProfile(g: HeightGrid, a: Area, step: number, pins?: Pins): { s: number[]; z: number[]; pinned?: boolean[]; notch?: number[] } {
+export function roadProfile(g: HeightGrid, a: Area, step: number, pins?: Pins, meets: TrackPins[] = []): { s: number[]; z: number[]; pinned?: boolean[]; notch?: number[] } {
   const pts = roadLine(a), L = polylineLength(pts);
   const n = Math.max(2, Math.ceil(L / step) + 1);
   const s: number[] = [], raw: number[] = [];
@@ -271,13 +279,16 @@ export function roadProfile(g: HeightGrid, a: Area, step: number, pins?: Pins): 
   const smoothOver = isTrail(a) ? 2 * DETAIL_RADIUS : 0.5 * corridor(a).road;
   const r = Math.max(1, Math.round(smoothOver / (L / (n - 1) || 1)));
   const z = mid.map((_, k) => { let sum = 0, c = 0; for (let m = Math.max(0, k - r); m <= Math.min(n - 1, k + r); m++) { sum += mid[m]; c++; } return sum / c; });
-  const pinned = pins ? pinToTrack(a, s, z, gr, Array.isArray(pins) ? pins : [pins]) : undefined;
+  // meeting a building or plot: at its level where it's in it, easing back to its own profile beside it
+  const ramp = meets.length ? meetPlots(a, s, z, gr, meets) : undefined;
+  let pinned = pins ? pinToTrack(a, s, z, gr, Array.isArray(pins) ? pins : [pins]) : undefined;
+  if (ramp) pinned = s.map((_, k) => !!pinned?.[k] || ramp.at[k]);
   // a hiking path never digs into or builds up the ground by more than its dig depth: up a slope too
   // steep for its grade it climbs with the ground (in steps) rather than cutting the hill away
   let notch: number[] | undefined;
   if (isTrail(a)) {
     const dig = trailDig(a);
-    for (let k = 0; k < n; k++) if (!pinned?.[k]) z[k] = Math.max(raw[k] - dig, Math.min(raw[k] + dig, z[k]));
+    for (let k = 0; k < n; k++) if (!pinned?.[k] && !ramp?.easing[k]) z[k] = Math.max(raw[k] - dig, Math.min(raw[k] + dig, z[k]));
     // Up a cliff band, where even steps wouldn't climb within the dig depth, the path cuts a narrow
     // stepped cleft (and builds steps at its foot): its profile is held to the stair grade there, the
     // middle of the two envelopes so cut and fill balance, and `notch` says how much deeper than the dig
@@ -288,7 +299,7 @@ export function roadProfile(g: HeightGrid, a: Area, step: number, pins?: Pins): 
     notch = z.map(() => 0);
     let any = false;
     for (let k = 0; k < n; k++) {
-      if (pinned?.[k]) continue;
+      if (pinned?.[k] || ramp?.easing[k]) continue;
       const m = (upE[k] + loE[k]) / 2;
       if (Math.abs(m - z[k]) > 1e-6) { z[k] = m; any = true; }
       notch[k] = Math.max(0, Math.abs(z[k] - raw[k]) - dig);
@@ -310,13 +321,53 @@ function stationPoint(pts: Vec2[], at: number): Vec2 {
 }
 
 /**
+ * A road or path meeting a building or other levelled plot: stations in it (or within its half-width of
+ * its edge, see roadProfiles) take the plot's level, and either side the road is held within a cone
+ * from that level at its grade, as far as the cone takes to reach its own profile, but at most six road
+ * widths, so a plot never drags a whole road up or down onto long cuttings and embankments. Where its
+ * own profile is still outside the cone that far out, the cone there is steepened just enough to meet
+ * it (steeper than the grade, and flagged). A road already within the cone is left as it is. Changes
+ * `z`; `at`: stations in a plot, `easing`: those the cone moved.
+ */
+function meetPlots(a: Area, s: number[], z: number[], gr: number, meets: TrackPins[]): { at: boolean[]; easing: boolean[] } {
+  const n = s.length, line = roadLine(a), along = pointAlong(line);
+  const lvl: (number | undefined)[] = new Array(n).fill(undefined);
+  for (let k = 0; k < n; k++) {
+    const [x, y] = along(s[k]);
+    for (const m of meets) for (const p of m.points) if ((p[0] - x) ** 2 + (p[1] - y) ** 2 <= m.halfWidth * m.halfWidth) { lvl[k] = m.level; break; }
+  }
+  const at = lvl.map((v) => v !== undefined), easing = new Array<boolean>(n).fill(false);
+  if (!at.some(Boolean)) return { at, easing };
+  const maxRamp = 6 * (isTrail(a) ? 2 * trailMaxHalf(a, 160) : corridor(a).road);
+  // one side of a run of stations in a plot: from station p at level lv, stepping by dir
+  const side = (p: number, lv: number, dir: 1 | -1) => {
+    const d = (k: number) => Math.abs(s[k] - s[p]);
+    // how steep the cone must be for the road's own profile to be inside it a ramp's length out
+    let cap = p + dir;
+    while (cap >= 0 && cap < n && !at[cap] && d(cap) < maxRamp) cap += dir;
+    const ge = cap >= 0 && cap < n && !at[cap] && d(cap) > 0 ? Math.max(gr, Math.abs(z[cap] - lv) / d(cap)) : gr;
+    for (let k = p + dir; k !== cap && k >= 0 && k < n && !at[k]; k += dir) {
+      const lo = lv - ge * d(k), hi = lv + ge * d(k), c = Math.min(hi, Math.max(lo, z[k]));
+      if (c !== z[k]) { z[k] = c; easing[k] = true; }
+    }
+  };
+  for (let k = 0; k < n; k++) {
+    if (!at[k]) continue;
+    z[k] = lvl[k]!;
+    if (k === 0 || !at[k - 1]) side(k, lvl[k]!, -1);
+    if (k === n - 1 || !at[k + 1]) side(k, lvl[k]!, 1);
+  }
+  return { at, easing };
+}
+
+/**
  * Pinned stations (level crossings with the track, junctions with other roads) are held at their
  * pin's level, and the rest of the profile is clamped to within the grade of them (the tightest cone
  * from any pin), so the road ramps to the rails or to the road it meets.
  */
 function pinToTrack(a: Area, s: number[], z: number[], gr: number, groups: TrackPins[]): boolean[] {
   const n = s.length, line = roadLine(a);
-  const at = s.map((d) => stationPoint(line, d));
+  const along = pointAlong(line), at = s.map((d) => along(d));
   // each station takes the level of the nearest pin point within that pin's reach
   const lvl: (number | undefined)[] = s.map(() => undefined), best = s.map(() => Infinity);
   for (const g of groups) {
@@ -426,7 +477,8 @@ export function riverProfile(g: HeightGrid, a: Area, step: number, caps?: Pins, 
   const pts = roadLine(a, ratio), L = polylineLength(pts);
   const n = Math.max(2, Math.ceil(L / step) + 1);
   const s: number[] = [], ground: number[] = [], at: Vec2[] = [];
-  for (let k = 0; k < n; k++) { const d = (L * k) / (n - 1); s.push(d); const p = stationPoint(pts, d); at.push(p); ground.push(sample(g, p[0], p[1])); }
+  const along = pointAlong(pts);
+  for (let k = 0; k < n; k++) { const d = (L * k) / (n - 1); s.push(d); const p = along(d); at.push(p); ground.push(sample(g, p[0], p[1])); }
   const fixedL = fixedLevel(a);
   if (fixedL !== undefined) return { s, z: s.map(() => fixedL), downstream: 1, falls: [], lakeMin: new Map() };
   const depth = riverDepth(a, ratio);
@@ -680,10 +732,11 @@ function flattenRoad(g: HeightGrid, a: Area, prof: { s: number[]; z: number[]; b
   const outA = new Float32Array(W * H).fill(NaN), levelA = new Float32Array(W * H);
   const erode = o.dish && a.erosion !== false ? bedErosion(a, o.dish, 'river') : null;
   const fallShapes = (o.falls ?? []).map((f) => ({ f, g: fallShape(f, Math.max(c.left, c.right), ratio) }));
+  const project = polylineProjector(line, reach);
   for (let j = w.j0; j <= w.j1; j++) for (let i = w.i0; i <= w.i1; i++) {
     const x = g.x0 + i * g.cell, y = g.y0 + j * g.cell;
-    const pr = projectOnPolyline(line, x, y);
-    if (pr.d2 > reach * reach) continue;
+    const pr = project(x, y);
+    if (!pr) continue;
     if (o.skip?.(x, y)) continue;
     if (o.skipS?.(pr.s)) continue;
     const tw = trail ? trailHalfWidths(a, ratio, pr.s) : null;
@@ -710,7 +763,8 @@ function flattenRoad(g: HeightGrid, a: Area, prof: { s: number[]; z: number[]; b
     const bankLevel = (prof.bank ? interp({ s: prof.s, z: prof.bank }, pr.s) : level) - Math.min(0, o.sink ?? 0);
     // (a hair of tolerance: points on the centre line can come out 1e-14 mm "beyond" it)
     if (out <= 1e-6) { // the road bed; where roads overlap, the leading road's (laid first) stays
-      if (!bed[k]) {
+      // (a hiking path, laid last, crosses a field or plot on its surface)
+      if (!bed[k] || (trail && bed[k] === PLOT_BED)) {
         const u = 1 - Math.abs(pr.lateral) / (half || 1);
         let h = level - (o.sink ?? 0) - (o.dish ? o.dish * bedProfile(u, a.bedShape) : 0) - pool;
         // erosion: scour streaks along the flow and pits, fading out towards the banks, never above the water
@@ -769,7 +823,8 @@ export function applyAreas(src: HeightGrid, areas: Area[], blend: number, ratio 
   const bed = new Uint8Array(g.h.length);
   const det = detail && detail.length === g.h.length ? detail : groundDetail(src);
   // roads first, leading roads before the roads that meet them (the first bed laid in a place stays),
-  // then plots, which never pave over a road
+  // then rivers, then plots, which never pave over a road; hiking paths last, over the ground as the
+  // rest left it (see below)
   const profiles = roadProfiles(ref, todo, ratio, g.cell, pins, src);
   if (grades) for (const [id, prof] of profiles) {
     // (a hiking path climbs with the ground where it's steeper than its grade, by design: no warning)
@@ -783,18 +838,21 @@ export function applyAreas(src: HeightGrid, areas: Area[], blend: number, ratio 
   const roadBridges = findRoadBridges(ref, todo, profiles, ratio, g.cell, tanB, b, bs, extra.floor ?? -Infinity);
   extra.bridgesOut?.push(...roadBridges);
   const spansOf = (id: string) => roadBridges.filter((r) => r.road === id);
-  for (const id of profiles.keys()) {
-    const a = todo.find((x) => x.id === id); if (!a) continue;
+  const layRoad = (id: string, prof: ReturnType<typeof profiles.get> & {}) => {
+    const a = todo.find((x) => x.id === id); if (!a) return;
     const sp = spansOf(id);
-    flattenRoad(g, a, profiles.get(id)!, b, ratio, tanB, span, bed, det, { floor: extra.floor, sink: insetOf(a, ratio), skipS: sp.length ? (t) => sp.some((r) => t > r.s0 && t < r.s1) : undefined });
-  }
+    flattenRoad(g, a, prof, b, ratio, tanB, span, bed, det, { floor: extra.floor, sink: insetOf(a, ratio), skipS: sp.length ? (t) => sp.some((r) => t > r.s0 && t < r.s1) : undefined });
+  };
+  const trailIds = [...profiles.keys()].filter((id) => { const a = todo.find((x) => x.id === id); return !!a && isTrail(a); });
+  for (const [id, prof] of profiles) if (!trailIds.includes(id)) layRoad(id, prof);
   // then rivers, then plots
   const allCaps: TrackPins[] = [...pinList(caps), ...roadBridges.map((r) => r.caps)];
   const water = waterLevels(ref, todo, ratio, g.cell, allCaps);
   // (main rivers before the streams that flow into them, so where they meet the main river's bed stays)
   // A river's or lake's inset is how deep its bed goes below its banks in the middle; the water
   // surface already sits its depth below them, so the bed is dished that much less below the water.
-  const inLake = (x: number, y: number) => water.lakes.some((l) => inside(l.poly, x, y));
+  const lakeBoxes = water.lakes.map((l) => bounds(l.poly));
+  const inLake = (x: number, y: number) => water.lakes.some((l, n) => { const b = lakeBoxes[n]; return x >= b[0] && x <= b[2] && y >= b[1] && y <= b[3] && inside(l.poly, x, y); });
   for (const id of water.rivers.keys()) {
     const a = todo.find((x) => x.id === id);
     if (!a) continue;
@@ -806,6 +864,15 @@ export function applyAreas(src: HeightGrid, areas: Area[], blend: number, ratio 
     // a plot's inset sinks its bed below its level with straight sides (a recess for a building's base, say)
     const sink = a.kind === 'water' ? 0 : insetOf(a, ratio);
     flattenPolygon(g, a, water.lakes.find((l) => l.id === a.id)?.level ?? plotLevel(ref, a, allCaps), b, tanB, span, bed, det, dish, sink, extra.floor);
+  }
+  // Hiking paths last: a path drapes over the ground as everything else has shaped it, never more than
+  // its dig depth from it. (Laid first, a path held its bed at the old ground while a road's cut bank
+  // or a plot's bank, which never cut another bed, carved the ground away round it, leaving the path
+  // standing on a wall.) Their profiles are worked out again from the ground as it now is, still
+  // meeting the roads they join.
+  if (trailIds.length) {
+    const now = cloneGrid(g), trailProfiles = roadProfiles(ref, todo, ratio, g.cell, pins, now);
+    for (const id of trailIds) layRoad(id, trailProfiles.get(id) ?? profiles.get(id)!);
   }
   for (const rb of roadBridges) cutUnderDeck(g, rb, tanB, extra.floor);
   // Nothing the scenery does takes the ground below the print's floor (unless it already was): beds,
@@ -898,11 +965,11 @@ function findRoadBridges(ref: HeightGrid, areas: Area[], profiles: Map<string, {
   for (const a of areas) {
     const prof = profiles.get(a.id);
     if (!prof || !isRoad(a)) continue;
-    const line = roadLine(a, ratio), c = corridor(a, ratio), sink = insetOf(a, ratio);
+    const line = roadLine(a, ratio), c = corridor(a, ratio), sink = insetOf(a, ratio), along = pointAlong(line);
     const half = Math.max(c.left, c.right);
     // a station is over water when any point across the road there is
     const wet = prof.s.map((t) => {
-      const [x, y] = stationPoint(line, t), q = stationPoint(line, Math.min(prof.s[prof.s.length - 1], t + 1));
+      const [x, y] = along(t), q = along(Math.min(prof.s[prof.s.length - 1], t + 1));
       const dx = q[0] - x, dy = q[1] - y, L = Math.hypot(dx, dy) || 1, nx = -dy / L, ny = dx / L;
       return [-c.right, 0, c.left].some((o) => wetAt(x + nx * o, y + ny * o));
     });
@@ -926,16 +993,16 @@ function findRoadBridges(ref: HeightGrid, areas: Area[], profiles: Map<string, {
       const n = Math.max(2, Math.ceil((a1 - a0) / Math.max(1, cell)) + 1);
       const ss = Array.from({ length: n }, (_, i) => a0 + ((a1 - a0) * i) / (n - 1));
       const top = ss.map((t) => interp(prof, t) - sink);
-      const spanPts = ss.filter((t) => t >= s0 && t <= s1).map((t) => stationPoint(line, t));
+      const spanPts = ss.filter((t) => t >= s0 && t <= s1).map((t) => along(t));
       // piers: evenly spaced along a span longer than the longest span allowed
       const piers: RoadBridge['piers'] = [];
       const nPiers = Math.ceil((s1 - s0) / Math.max(20, bs.span));
       for (let k = 1; k < nPiers; k++) {
-        const t = s0 + ((s1 - s0) * k) / nPiers, [x, y] = stationPoint(line, t), q = stationPoint(line, Math.min(L, t + 1)), p0 = stationPoint(line, Math.max(0, t - 1));
+        const t = s0 + ((s1 - s0) * k) / nPiers, [x, y] = along(t), q = along(Math.min(L, t + 1)), p0 = along(Math.max(0, t - 1));
         piers.push({ at: t - a0, x, y, h: (Math.atan2(q[1] - p0[1], q[0] - p0[0]) * 180) / Math.PI, top: interp(prof, t) - sink });
       }
       out.push({
-        road: a.id, name: a.name, s0, s1, start: a0, line: ss.map((t) => stationPoint(line, t)), top, left: c.left, right: c.right,
+        road: a.id, name: a.name, s0, s1, start: a0, line: ss.map((t) => along(t)), top, left: c.left, right: c.right,
         deck: bs.deck, parapet: bs.parapet, parapetHeight: bs.parapetHeight, clearance: bs.clearance, piers, pierThickness: bs.pier, style, depth,
         caps: { points: spanPts, halfWidth: half + 2, level: Math.max(floor, Math.min(...top) - bs.deck - depth - bs.clearance) },
       });
@@ -962,9 +1029,10 @@ function cutUnderDeck(g: HeightGrid, rb: RoadBridge, tanB: number, floor = -Infi
   const spanFrom = rb.s0 - rb.start, spanTo = rb.s1 - rb.start;
   // (never below the printed floor: with too little room under the deck the clearance gives way)
   const under = (t: number) => Math.max(floor, interp({ s: cum, z: rb.top }, t) - rb.deck - (rb.depth ?? 0) - rb.clearance);
+  const project = polylineProjector(rb.line);
   for (let j = j0; j <= j1; j++) for (let i = i0; i <= i1; i++) {
     const x = g.x0 + i * g.cell, y = g.y0 + j * g.cell;
-    const pr = projectOnPolyline(rb.line, x, y);
+    const pr = project(x, y) ?? projectOnPolyline(rb.line, x, y);
     if (pr.beyond > 0 || pr.s < spanFrom || pr.s > spanTo) continue;
     const cap = under(pr.s) + Math.max(0, Math.abs(pr.lateral) - half) * tanB;
     const k = j * g.nx + i;
@@ -994,6 +1062,27 @@ export function roadProfiles(ref: HeightGrid, areas: Area[], ratio: number, cell
     const lead = j.kind === 'tee' && j.main ? j.main : [...j.roads].sort((x, y) => order.get(x)! - order.get(y)!)[0];
     for (const id of j.roads) if (id !== lead) follows.set(id, [...(follows.get(id) ?? []), { lead, at: j.at, radius: j.radius }]);
   }
+  // Buildings and other levelled plots lead the roads and paths that meet them: every station of a road
+  // inside a plot, or within its half-width of the plot's edge, is pinned to the level the plot
+  // presents (its top, for a raised platform), and the road ramps to it within its grade. A road that
+  // can't make it within its grade is flagged like one meeting the track.
+  const plots = areas.filter((p) => p.shape === 'polygon' && p.flatten && p.kind !== 'water' && !isLandform(p) && p.pts.length >= 3)
+    .map((p) => { const poly = areaPath(p); return { poly, box: bounds(poly), level: plotLevel(ref, p) - Math.min(0, insetOf(p, ratio)) }; });
+  const plotPins = (a: Area): TrackPins[] => {
+    if (!plots.length) return [];
+    const line = roadLine(a, ratio), c = corridor(a, ratio), half = isTrail(a) ? trailMaxHalf(a, ratio) : Math.max(c.left, c.right);
+    const L = polylineLength(line), along = pointAlong(line), pinsOut: TrackPins[] = [];
+    for (const pl of plots) {
+      const pts: Vec2[] = [];
+      for (let d = 0; d <= L + 1e-9; d += step) {
+        const q = along(Math.min(d, L));
+        if (q[0] < pl.box[0] - half || q[0] > pl.box[2] + half || q[1] < pl.box[1] - half || q[1] > pl.box[3] + half) continue;
+        if (inside(pl.poly, q[0], q[1]) || distToPoly(pl.poly, q) <= half) pts.push(q);
+      }
+      if (pts.length) pinsOut.push({ points: pts, halfWidth: step, level: pl.level });
+    }
+    return pinsOut;
+  };
   const out = new Map<string, { s: number[]; z: number[]; notch?: number[] }>();
   const busy = new Set<string>();
   const profileOf = (id: string): { s: number[]; z: number[] } => {
@@ -1012,7 +1101,7 @@ export function roadProfiles(ref: HeightGrid, areas: Area[], ratio: number, cell
       }
     }
     // (hiking paths follow the ground as it is now, mountains raised over tunnels included)
-    const prof = roadProfile(isTrail(a) ? trailRef : ref, a, step, [...base, ...extra]);
+    const prof = roadProfile(isTrail(a) ? trailRef : ref, a, step, [...base, ...extra], plotPins(a));
     busy.delete(id);
     out.set(id, prof);
     return prof;
