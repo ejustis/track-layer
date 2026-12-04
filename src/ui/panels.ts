@@ -15,7 +15,7 @@ import { manifoldFromTriMesh } from '../geometry/mesh';
 import { decodeHeightmapFile } from '../terrain/imports';
 import { packFloats, packMesh } from '../project/store';
 import { uid, Vec3, dist, distToSegment, Vec2 } from '../core';
-import { AREA_KINDS, AreaKind } from '../scenery/areas';
+import { AREA_KINDS, AreaKind, isRoad } from '../scenery/areas';
 import type { PlacedModel, ModelShape, JointStyle, FixingStyle } from '../project/types';
 import { sample } from '../terrain/heightgrid';
 import { desertNoise, defaultNoise } from '../terrain/noise';
@@ -550,17 +550,18 @@ export class Panels {
     const out: Nodes = [
       h3('Bridges'),
       el('div', { class: 'btns' }, btn('Add bridge…', () => this.ed.setTool('bridge'), this.ed.tool === 'bridge' ? 'active primary' : 'primary')),
-      hint('Track over a river or lake becomes a bridge by itself. Add a bridge to carry the track over dry ground (a gully or a valley): the ground under it is cut away below the deck. Drag to move, R to turn, Delete to remove. A piece can also be set to "Force bridge" on the Track tab.'),
+      hint('Track, roads and hiking paths over a river or lake become bridges by themselves. Add a bridge to carry the track, a road or a path over dry ground (a gully or a valley): click on it, and the ground under the deck is cut away below it. A road or path runs straight across its bridge, and its deck spans level from end to end. Drag to move, R to turn, Delete to remove. A piece can also be set to "Force bridge" on the Track tab.'),
     ];
     if (!list.length) out.push(el('div', { class: 'muted' }, 'No bridge objects yet.'));
     else out.push(el('div', { class: 'list' }, ...list.map((b, i) => el('div', { class: `item ${app.selection?.kind === 'bridge' && app.selection.id === b.id ? 'selected' : ''}`, onclick: () => app.select({ kind: 'bridge', id: b.id }) },
-      `Bridge ${i + 1}: ${b.length.toFixed(0)} × ${b.width.toFixed(0)} mm`))));
+      `Bridge ${i + 1}${b.road ? ` (${app.project.areas.find((a) => a.id === b.road)?.name ?? 'road removed'})` : ''}: ${b.length.toFixed(0)} × ${b.width.toFixed(0)} mm`))));
     const b = app.selection?.kind === 'bridge' ? list.find((x) => x.id === (app.selection as { id: string }).id) : undefined;
     if (b) {
       const setB = (fn: (q: BridgeObject) => void) => app.edit(['settings'], (p) => { const x = p.bridges.find((y) => y.id === b.id); if (x) fn(x); });
       out.push(
-        numRow('Length (along the track)', b.length, (v) => setB((q) => { q.length = Math.max(20, v); }), { unit: 'mm' }),
-        numRow('Width', b.width, (v) => setB((q) => { q.width = Math.max(2 * lv.deckHalfWidth, v); }), { unit: 'mm', hint: 'Track inside the rectangle is carried on the deck.' }),
+        numRow(b.road ? 'Length (along the road)' : 'Length (along the track)', b.length, (v) => setB((q) => { q.length = Math.max(20, v); }), { unit: 'mm' }),
+        numRow('Width', b.width, (v) => setB((q) => { q.width = Math.max(b.road ? 4 : 2 * lv.deckHalfWidth, v); }), { unit: 'mm', hint: b.road ? 'The road or path inside the rectangle is carried on the deck.' : 'Track inside the rectangle is carried on the deck.' }),
+        selRow<string>('Carries', b.road ?? 'track', [['track', 'The track'], ...app.project.areas.filter((a) => isRoad(a)).map((a) => [a.id, a.name] as [string, string])], (v) => setB((q) => { q.road = v === 'track' ? undefined : v; }), 'What the bridge carries: the track, or a road or hiking path.'),
         numRow('Rotation', b.rot, (v) => setB((q) => { q.rot = v; }), { unit: '°' }),
         selRow<BridgeStyle | 'default'>('Style', b.style ?? 'default', [['default', `Default (${BRIDGE_STYLES.find(([k]) => k === bridgeStyleOf(f))![1]})`], ...BRIDGE_STYLES], (v) => setB((q) => { q.style = v === 'default' ? undefined : v; }), 'Also styles a bridge over water that this one covers.'),
         el('div', { class: 'btns' }, btn('Delete bridge', () => { app.edit(['settings'], (p) => { p.bridges = p.bridges.filter((x) => x.id !== b.id); }); app.select(null); })),

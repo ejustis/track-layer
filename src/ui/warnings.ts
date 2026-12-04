@@ -3,7 +3,7 @@ import type { Editor2D } from './editor2d';
 import type { TrainSim } from '../sim/sim';
 import type { TabId } from './panels';
 import { worldPieces } from '../track/layout';
-import { roadEarthworks, RoadGrade } from '../scenery/flatten';
+import { roadEarthworks, RoadGrade, RiverHeld, BridgeClash } from '../scenery/flatten';
 import { MAX_JOINT_BREAK } from '../terrain/grade';
 
 export interface Warning {
@@ -24,6 +24,25 @@ export function gradeProblems(app: App): RoadGrade[] {
 
 export const gradeText = (r: RoadGrade) =>
   `${r.name} has to climb ${(r.steepest * 100).toFixed(0)}% in places to meet the roads or track it joins (its grade is ${(r.limit * 100).toFixed(0)}%)`;
+
+/** Rivers held down by a road crossing below their water, from the latest fit preview or build. */
+export function heldRivers(app: App): RiverHeld[] {
+  const ids = new Set(app.project.areas.map((a) => a.id));
+  return ((app.build ?? app.preview)?.fit.riversHeld ?? []).filter((r) => ids.has(r.river) && ids.has(r.road));
+}
+
+export const heldText = (r: RiverHeld) =>
+  `${r.roadName} crosses ${r.riverName} ${r.drop.toFixed(0)} mm below its water, so ${r.riverName} is cut down to pass under the bridge${r.fallsLost ? ` and loses ${r.fallsLost === 1 ? 'its waterfall' : `${r.fallsLost} waterfalls`}` : ''}. Raise ${r.roadName} there, or cross further downstream.`;
+
+/** Road bridges that run into the track, from the latest fit preview or build. */
+export function bridgeClashes(app: App): BridgeClash[] {
+  const ids = new Set(app.project.areas.map((a) => a.id));
+  return ((app.build ?? app.preview)?.fit.bridgeClashes ?? []).filter((c) => ids.has(c.road));
+}
+
+export const clashText = (c: BridgeClash) => c.placed
+  ? `The bridge placed on ${c.roadName} runs into the track: its deck would sit on the track bed. Shorten it or move it clear of the track.`
+  : `${c.roadName}'s bridge runs into the track: the water it crosses is too close to the track for the deck to rest on the ground before it. Move ${c.roadName} further from the track there.`;
 
 let earthCache: { key: string; list: Warning[] } | null = null;
 
@@ -70,6 +89,12 @@ export function collectWarnings(app: App, ed: Editor2D, sim: TrainSim): Warning[
   out.push(...earthworkWarnings(app));
   for (const r of gradeProblems(app)) {
     out.push({ level: 'warn', group: 'Scenery', tab: 'scenery', select: { kind: 'area', id: r.id }, text: gradeText(r) });
+  }
+  for (const c of bridgeClashes(app)) {
+    out.push({ level: 'bad', group: 'Scenery', tab: 'scenery', select: { kind: 'area', id: c.road }, text: clashText(c) });
+  }
+  for (const r of heldRivers(app)) {
+    out.push({ level: 'warn', group: 'Scenery', tab: 'scenery', select: { kind: 'area', id: r.road }, text: heldText(r) });
   }
   // fit preview
   if (app.previewState.error) out.push({ level: 'bad', group: 'Terrain fit', tab: 'fit', text: `The fit preview failed: ${app.previewState.error}` });

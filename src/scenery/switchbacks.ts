@@ -1,7 +1,8 @@
 import type { Vec2 } from '../core';
 import { HeightGrid, sample } from '../terrain/heightgrid';
 import { Area, drawnLine, roadWidth, projectOnPolyline, pointAlong, polylineLength, scaleFactor, isTrail, turnRadius, trailMaxHalf } from './areas';
-import { roadGrade } from './flatten';
+import { roadGrade, waterTest } from './flatten';
+import type { BridgeObject } from '../terrain/fit';
 
 /**
  * Switchbacks: re-route a hiking path so it winds up (or down) slopes too steep for it, the way real
@@ -34,7 +35,7 @@ export const switchbackGrade = (a: Area) => (isTrail(a) ? Math.min(SWITCHBACK_GR
  * at a hairpin a turning radius short of the corridor's edge (or of the edge of the ground), so the bend
  * stays inside. On gentle ground it heads back to the line.
  */
-export function windTrail(g: HeightGrid, a: Area, ratio = 160, grade = switchbackGrade(a), corridorW?: number): WindResult {
+export function windTrail(g: HeightGrid, a: Area, ratio = 160, grade = switchbackGrade(a), corridorW?: number, calm: [number, number][] = []): WindResult {
   const line = drawnLine(a, ratio), L = polylineLength(line), k = scaleFactor(ratio);
   const width = roadWidth(a, ratio), R = turnRadius(a, ratio), trail = isTrail(a);
   // wide enough that the legs, one above the next, don't overlap, and for the hairpins to turn in
@@ -130,6 +131,10 @@ export function windTrail(g: HeightGrid, a: Area, ratio = 160, grade = switchbac
     }
     return best;
   };
+  // Calm stretches of the line (a crossing of water, a bridge placed on the road): no legs there, nor
+  // in the run-in before one, so the road is back on its line and crosses straight (bridges don't curve).
+  const runIn = look + 2 * R + W / 2;
+  const isCalm = (t: number) => calm.some(([c0, c1]) => t >= c0 - runIn && t <= c1);
   const out: Vec2[] = [line[0]];
   lay(line[0], 0);
   let P: Vec2 = line[0], side = 1, hairpins = 0, onSwitchback = false, lastTurn = -Infinity, travelled = 0;
@@ -157,7 +162,7 @@ export function windTrail(g: HeightGrid, a: Area, ratio = 160, grade = switchbac
     let d: Vec2 = [dx, dy];
     // (a path climbs a cliff head-on, in steps; a road winds up it too, cut into the rock like a dugway)
     // (no new legs in the last turn's length: the road heads on for its end, as drawn)
-    if (Math.abs(along) > grade && (m < CLIFF || !trail) && pr.s >= headOnTo && pr.s < L - look - 2 * R) {
+    if (Math.abs(along) > grade && (m < CLIFF || !trail) && pr.s >= headOnTo && pr.s < L - look - 2 * R && !isCalm(pr.s)) {
       // the drawn line's direction and its left (where lateral offsets are positive) here
       const T0 = at(Math.max(0, Math.min(L - 1, pr.s))), T1 = at(Math.min(L, Math.max(1, pr.s + 1))), tl = Math.hypot(T1[0] - T0[0], T1[1] - T0[1]) || 1;
       const T: Vec2 = [(T1[0] - T0[0]) / tl, (T1[1] - T0[1]) / tl], N: Vec2 = [-T[1], T[0]];
@@ -217,6 +222,35 @@ export function windTrail(g: HeightGrid, a: Area, ratio = 160, grade = switchbac
   return { pts: simplify(out, 0.4 * k), hairpins };
 }
 
+/**
+ * Stretches of a road's drawn line (distances along it) where it mustn't wind: over water, and inside a
+ * bridge placed on it, each grown by room for the bridge's run-up and bearings at either end.
+ */
+function calmStretches(a: Area, ratio: number, wetAt: ((x: number, y: number) => boolean) | null, placed: BridgeObject[]): [number, number][] {
+  if (!wetAt && !placed.length) return [];
+  const line = drawnLine(a, ratio), L = polylineLength(line), at = pointAlong(line), k = scaleFactor(ratio);
+  const half = isTrail(a) ? trailMaxHalf(a, ratio) : roadWidth(a, ratio) / 2;
+  const grow = 2 * half + 40 * k; // (a deck's run-up and bearing, generously)
+  const inBridge = (x: number, y: number) => placed.some((b) => {
+    const c = Math.cos((b.rot * Math.PI) / 180), s = Math.sin((b.rot * Math.PI) / 180), dx = x - b.x, dy = y - b.y;
+    return Math.abs(dx * c + dy * s) <= b.length / 2 && Math.abs(-dx * s + dy * c) <= b.width / 2;
+  });
+  const out: [number, number][] = [];
+  let from = -1;
+  for (let t = 0; t <= L + 1e-9; t += 1) {
+    const p = at(Math.min(t, L)), q = at(Math.min(L, t + 1)), dx = q[0] - p[0], dy = q[1] - p[1], dl = Math.hypot(dx, dy) || 1;
+    const nx = -dy / dl, ny = dx / dl;
+    const hit = inBridge(p[0], p[1]) || (!!wetAt && [-half, 0, half].some((o) => wetAt(p[0] + nx * o, p[1] + ny * o)));
+    if (hit && from < 0) from = t;
+    if ((!hit || t + 1 > L) && from >= 0) {
+      const lo = Math.max(0, from - grow), hi = Math.min(L, t + grow), last = out[out.length - 1];
+      if (last && lo <= last[1]) last[1] = hi; else out.push([lo, hi]);
+      from = -1;
+    }
+  }
+  return out;
+}
+
 /** Douglas-Peucker. */
 function simplify(pts: Vec2[], tol: number): Vec2[] {
   if (pts.length < 3) return pts.slice();
@@ -259,8 +293,10 @@ export const routeHairpins = new Map<string, number>();
  * ground (`groundKey`) changed, and clear routes that are switched off. Changes the areas in place;
  * true if any route changed.
  */
-export function updateRoutes(areas: Area[], g: HeightGrid, ratio: number, groundKey: string): boolean {
+export function updateRoutes(areas: Area[], g: HeightGrid, ratio: number, groundKey: string, bridges: BridgeObject[] = []): boolean {
   let changed = false;
+  const wetAt = waterTest(areas, ratio);
+  const water = JSON.stringify(areas.filter((x) => x.kind === 'river' || (x.kind === 'water' && x.shape === 'polygon')).map((x) => [x.pts, x.handles ?? null, !!x.curve, x.width]));
   for (const a of areas) {
     if (a.shape !== 'path' || a.kind === 'river' || a.pts.length < 2) continue;
     if (!a.switchbacks) {
@@ -268,9 +304,10 @@ export function updateRoutes(areas: Area[], g: HeightGrid, ratio: number, ground
       routeKeys.delete(a.id);
       continue;
     }
-    const key = JSON.stringify([a.kind, a.pts, a.handles ?? null, !!a.curve, a.width, a.lanes, a.grade, a.sidewalks, a.sidewalkWidth, ratio, groundKey]);
+    const mine = bridges.filter((b) => b.road === a.id);
+    const key = JSON.stringify([a.kind, a.pts, a.handles ?? null, !!a.curve, a.width, a.lanes, a.grade, a.sidewalks, a.sidewalkWidth, ratio, groundKey, water, mine]);
     if (a.route && routeKeys.get(a.id) === key) continue;
-    const r = windTrail(g, a, ratio);
+    const r = windTrail(g, a, ratio, undefined, undefined, calmStretches(a, ratio, wetAt, mine));
     a.route = r.pts;
     routeKeys.set(a.id, key);
     routeHairpins.set(a.id, r.hairpins);

@@ -14,9 +14,10 @@ import type { TriMesh } from '../geometry/mesh';
 import { boardBounds } from '../board/board';
 import type { Tiling } from '../pipeline/tiling';
 import { uid } from '../core';
-import { bridgeCaps } from '../terrain/fit';
+import { bridgeCaps, straightSettings } from '../terrain/fit';
 import { trackRise, RiseProfile, RiseGrid, riseGrid, riseAt } from '../terrain/grade';
 import { updateRoutes } from '../scenery/switchbacks';
+import { updateStraights } from '../scenery/flatten';
 import { worldPieces } from '../track/layout';
 import type { TrackPins } from '../scenery/flatten';
 import { modelAreas } from './modelutil';
@@ -186,7 +187,8 @@ export class App {
       this.pending.add(k);
     }
     // roads and paths with switchbacks: re-wind them when their line or the ground under them changes
-    if (!this.stroke && kinds.some((k) => k === 'areas' || k === 'terrain' || k === 'project' || k === 'board')) this.rewind();
+    // (and roads over water run straight across it, whose stretch depends on the bridge settings too)
+    if (!this.stroke && kinds.some((k) => k === 'areas' || k === 'terrain' || k === 'project' || k === 'board' || k === 'settings')) this.rewind();
     if (previewStale && !this.stroke) this.schedulePreview();
     if (kinds.some((k) => !['selection', 'build', 'preview', 'terrain-edit'].includes(k))) this.scheduleSave();
     if (!this.raf) this.raf = requestAnimationFrame(() => {
@@ -257,10 +259,16 @@ export class App {
     this.schedulePreview(50);
   }
 
-  /** Re-work the switchback routes that need it (a derived part of the areas: not an undo step). */
+  /**
+   * Re-work the switchback routes and the straight stretches over water that need it (derived parts
+   * of the areas: not an undo step).
+   */
   private rewind() {
-    if (!this.project.areas.some((a) => a.switchbacks || a.route)) return;
-    if (updateRoutes(this.project.areas, this.terrain, this.cat.ratio, `${this.terrainSerial}:${this.previewCell}`)) { this.areasVersion++; this.pending.add('areas'); }
+    const areas = this.project.areas;
+    let changed = false;
+    if (areas.some((a) => a.switchbacks || a.route)) changed = updateRoutes(areas, this.terrain, this.cat.ratio, `${this.terrainSerial}:${this.previewCell}`, this.project.bridges ?? []);
+    if (updateStraights(areas, this.cat.ratio, straightSettings(this.cat, this.project.fit), this.project.bridges ?? [])) changed = true;
+    if (changed) { this.areasVersion++; this.pending.add('areas'); }
   }
 
   get stroking(): boolean { return !!this.stroke; }

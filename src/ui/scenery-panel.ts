@@ -5,7 +5,7 @@ import { roadLine, Area, AreaKind, AREA_KINDS, Sidewalks, areaSize, areaOutline,
 import { coverage, kindOrder } from '../scenery/checks';
 import { roadEarthworks, ROAD_MAX_GRADE, riverOf, waterLevelsCached } from '../scenery/flatten';
 import { roadJunctions, Junction } from '../scenery/junctions';
-import { gradeProblems, gradeText } from './warnings';
+import { gradeProblems, gradeText, heldRivers, heldText, bridgeClashes, clashText } from './warnings';
 import { uid, Vec2, Vec3 } from '../core';
 import type { PlacedModel } from '../project/types';
 import { modelFootprint } from './modelutil';
@@ -92,6 +92,7 @@ export function sceneryTab(h: SceneryHost): Nodes {
   const total = areas.length + models.length;
   const junctions = roadJunctions(areas, ratio);
   const tooSteep = new Map(gradeProblems(app).map((r) => [r.id, r]));
+  const held = heldRivers(app), clashes = bridgeClashes(app);
   const nameOf = (id: string) => areas.find((a) => a.id === id)?.name ?? '?';
   const meets = (a: Area) => junctions.filter((j) => j.roads.includes(a.id)).map((j: Junction) => {
     const other = nameOf(j.roads.find((id) => id !== a.id)!);
@@ -118,6 +119,10 @@ export function sceneryTab(h: SceneryHost): Nodes {
             : `${sizeText(areaSize(a, ratio), ratio)}${a.flatten ? ' · flattened' : ''}`),
           a.shape === 'path' && !isRiver(a) && meets(a).length ? el('div', { class: 'muted' }, meets(a).join(' · ')) : null,
           tooSteep.has(a.id) ? el('div', { class: 'issue warn' }, `Has to climb ${(tooSteep.get(a.id)!.steepest * 100).toFixed(0)}% in places (grade ${(tooSteep.get(a.id)!.limit * 100).toFixed(0)}%)`) : null,
+          ...held.filter((r) => r.road === a.id || r.river === a.id).map((r) => el('div', { class: 'issue warn' }, r.river === a.id
+            ? `Held ${r.drop.toFixed(0)} mm below its water by ${r.roadName}'s bridge${r.fallsLost ? `: loses ${r.fallsLost === 1 ? 'its waterfall' : `${r.fallsLost} waterfalls`}` : ''}`
+            : `Crosses ${r.riverName} ${r.drop.toFixed(0)} mm below its water${r.fallsLost ? `: it loses ${r.fallsLost === 1 ? 'its waterfall' : `${r.fallsLost} waterfalls`}` : ''}`)),
+          ...clashes.filter((c) => c.road === a.id).map((c) => el('div', { class: 'issue bad' }, c.placed ? 'Its placed bridge runs into the track' : 'Its bridge runs into the track: the water is too close to it')),
           worst && worst.level !== 'info' ? el('div', { class: `issue ${worst.level}` }, worst.text) : null,
           a.shape === 'path' && earthworksBig(roadEarthworks(app.terrain, a), ratio) ? el('div', { class: 'issue warn' }, deepText(a, roadEarthworks(app.terrain, a))) : null);
       })));
@@ -128,7 +133,9 @@ export function sceneryTab(h: SceneryHost): Nodes {
   // checks
   const deep = areas.filter((a) => a.shape === 'path').map((a) => ({ a, ew: roadEarthworks(app.terrain, a) })).filter((x) => earthworksBig(x.ew, ratio));
   const shown = [...issues.filter((x) => x.level !== 'info' || x.text.includes('level crossing') || x.text.includes('bridge')), ...deep.map((x) => ({ area: x.a.id, level: 'warn' as const, text: deepText(x.a, x.ew) })),
-    ...[...tooSteep.values()].map((r) => ({ area: r.id, level: 'warn' as const, text: `${gradeText(r)}. Raise its grade, or move where it meets them.` }))];
+    ...[...tooSteep.values()].map((r) => ({ area: r.id, level: 'warn' as const, text: `${gradeText(r)}. Raise its grade, or move where it meets them.` })),
+    ...clashes.map((c) => ({ area: c.road, level: 'bad' as const, text: clashText(c) })),
+    ...held.map((r) => ({ area: r.road, level: 'warn' as const, text: heldText(r) }))];
   if (areas.length) {
     out.push(h3('Checks'),
       shown.length ? el('ul', {}, ...shown.map((x) => el('li', { class: `issue ${x.level}` }, x.text))) : el('div', { class: 'good' }, 'No problems with the planned areas'));

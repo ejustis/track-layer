@@ -56,6 +56,7 @@ export const isFlat = (r: RiseProfile | null | undefined) => !r || r.max <= 1e-9
 
 /** Something on the track that the ground under it shouldn't steer the grade: water, tunnels, bridges, forced sections. */
 function skipper(cat: Catalog, wps: WorldPiece[], tunnels: TunnelObject[], bridges: BridgeObject[], areas: Area[]) {
+  bridges = bridges.filter((b) => !b.road); // (bridges on roads and paths don't touch the track)
   const waters = areas.filter((a) => isWater(a) && a.pts.length >= (a.shape === 'path' ? 2 : 3)).map((a) => isRiver(a)
     ? { line: roadLine(a, cat.ratio), half: areaCorridor(a, cat.ratio).road / 2, poly: null as Vec2[] | null }
     : { line: null as Vec2[] | null, half: 0, poly: areaPath(a) });

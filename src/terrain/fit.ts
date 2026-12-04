@@ -1,14 +1,14 @@
 import { Vec2, Pose } from '../core';
 import { applyAreas } from '../scenery/flatten';
 import { Area, areaPath, corridor as areaCorridor, isRiver, isWater, projectOnPolyline, roadLine } from '../scenery/areas';
-import type { RoadGrade } from '../scenery/flatten';
+import type { RoadGrade, RiverHeld } from '../scenery/flatten';
 import type { Catalog } from '../catalog/catalog';
 import type { WorldPiece } from '../track/layout';
 import { sampleSeg } from '../track/geometry';
 import { HeightGrid, cloneGrid, sample, linePass, groundDetail } from './heightgrid';
 import { makeNoise2 } from './noise';
 import { distanceField } from './distance';
-import type { TrackPins, RoadBridge } from '../scenery/flatten';
+import type { TrackPins, RoadBridge, StraightSettings, Roofs, TrackClear, BridgeClash } from '../scenery/flatten';
 import { trackRise, riseGrid, riseOnPath, RiseProfile, RiseGrid, flatRise, DEFAULT_MAX_GRADE } from './grade';
 
 export interface FitParams {
@@ -68,6 +68,15 @@ export function bridgeSettings(cat: Catalog, p: FitParams) {
   };
 }
 
+/** What the straight stretches of roads over water are worked out from (see updateStraights). */
+export function straightSettings(cat: Catalog, p: FitParams): StraightSettings {
+  const b = bridgeSettings(cat, p);
+  return {
+    bridge: { deck: b.deck, clearance: b.clearance, bearing: b.bearing, parapet: b.parapet, parapetHeight: b.parapetHeight, span: b.span, pier: b.pier, style: bridgeStyleOf(p), girderDepth: b.girderDepth },
+    bankAngle: p.bankAngle ?? 40, blend: p.bankBlend ?? defaultBankBlend(cat), cell: 4,
+  };
+}
+
 /** Depth of a bridge style's structure below the deck underside (what the clearance is measured from). */
 export function styleDepth(cat: Catalog, p: FitParams, style: BridgeStyle): number {
   return style === 'girder' ? bridgeSettings(cat, p).girderDepth : 0;
@@ -81,16 +90,24 @@ export function underDeckFor(cat: Catalog, p: FitParams, lv: Levels, style: Brid
 /**
  * A placed bridge: track inside the rectangle is carried on a printed deck, and the ground beneath is
  * kept (or cut) at least the bridge clearance below it, so it reads as a bridge over a gully or valley.
+ * With `road` set it carries that road or hiking path instead (and the track ignores it).
  */
 export interface BridgeObject {
   id: string;
   x: number; y: number;
-  rot: number;     // degrees; along the track
+  rot: number;     // degrees; along the track (or road)
   length: number;  // along the track (mm)
   width: number;   // across (mm)
   /** Bridge style (unset: the Fit tab's default). Also styles any bridge over water it covers. */
   style?: BridgeStyle;
+  /** The road or hiking path (area id) this bridge carries; unset: it carries the track. */
+  road?: string;
 }
+
+/** Placed bridges that carry the track (not a road or path). */
+export const trackBridgeObjects = (bridges: BridgeObject[] = []) => bridges.filter((b) => !b.road);
+/** Placed bridges that carry a road or path. */
+export const roadBridgeObjects = (bridges: BridgeObject[] = []) => bridges.filter((b) => !!b.road);
 
 /** <= 1 inside the bridge's rectangle (grown by `grow` mm). */
 export function insideBridge(b: BridgeObject, x: number, y: number, grow = 0): number {
@@ -201,8 +218,12 @@ export interface FitResult {
   bridges: BridgeRun[];
   /** Roads that had to be steeper than their grade to meet the roads or track they connect to. */
   roadGrades: RoadGrade[];
+  /** Rivers a road's bridge holds below their own level (the road crosses lower than the water). */
+  riversHeld: RiverHeld[];
   /** Roads carried over rivers and lakes on printed decks. */
   roadBridges: RoadBridge[];
+  /** Road bridges whose water runs too close by the track for the deck to keep off it. */
+  bridgeClashes: BridgeClash[];
   /** The track's grade: rise above the formation height at every piece end. */
   rise: RiseProfile;
   /** The same as a grid over the terrain (the nearest track's rise). */
@@ -231,6 +252,7 @@ export function levelsFor(cat: Catalog, p: FitParams): Levels {
  * water held below the deck there. The fit uses the same rule on its own sample points.
  */
 export function bridgeCaps(cat: Catalog, wps: WorldPiece[], p: FitParams, tunnels: TunnelObject[] = [], bridges: BridgeObject[] = [], rise: RiseProfile = flatRise(wps), floor = 2): TrackPins {
+  bridges = trackBridgeObjects(bridges);
   const lv = levelsFor(cat, p), points: Vec2[] = [], levels: number[] = [];
   wps.forEach((wp, k) => {
     const sec = wp.placed.section;
@@ -345,6 +367,9 @@ function erodeSet(adj: { to: number; w: number }[][], set: boolean[], r: number)
  */
 /** `floor`: the print's minimum floor; nothing the fit cuts goes below it (beds and the ground under bridges give way). */
 export function fitTerrain(cat: Catalog, srcIn: HeightGrid, wps: WorldPiece[], p: FitParams, tunnels: TunnelObject[] = [], areas: Area[] = [], bridges: BridgeObject[] = [], floor = 2): FitResult {
+  // (bridges placed on roads and paths are the scenery's; the track only sees its own)
+  const placedOnRoads = roadBridgeObjects(bridges);
+  bridges = trackBridgeObjects(bridges);
   const lv = levelsFor(cat, p);
   const step = Math.max(1, srcIn.cell);
   const { nodes, adj, centrelines, lineNodes } = buildGraph(wps, step * 2);
@@ -366,6 +391,17 @@ export function fitTerrain(cat: Catalog, srcIn: HeightGrid, wps: WorldPiece[], p
     return { points: idx.map((i) => [nodes[i].x, nodes[i].y] as Vec2), halfWidth: halfRoad + p.shoulder, level: lv.formation, levels: idx.map((i) => lv.formation + nodeRise[i]) };
   };
   const pins = pinsFor((i) => !forcedTunnel(i) && sample(srcIn, nodes[i].x, nodes[i].y) < lv.boreTop + p.roofMin + nodeRise[i]);
+  // Tunnel track, with the height its roof needs: roads, paths and plots stay above it (they rise over
+  // a tunnel rather than cutting into its roof). Before the fit only the forced tunnels are known.
+  // (the cover held round a tunnel after the fit: the roof's need across the portal wing, falling away
+  // at the bank angle beyond; see portalHold)
+  const roofsFor = (inTunnel: (i: number) => boolean): Roofs => {
+    const idx = nodes.map((_, i) => i).filter(inTunnel);
+    return {
+      points: idx.map((i) => [nodes[i].x, nodes[i].y] as Vec2), halfWidth: lv.boreHalfWidth + p.roofMin + 4, slope: Math.tan((p.bankAngle * Math.PI) / 180),
+      level: lv.boreTop + p.roofMin, levels: idx.map((i) => lv.boreTop + p.roofMin + nodeRise[i]),
+    };
+  };
   // Water the track may bridge (all track not forced into a tunnel or an open cut) is held below the
   // deck. The same caps are used after the fit, so the river's levels don't change between the two.
   const section = (i: number) => wps[nodes[i].piece].placed.section;
@@ -374,10 +410,13 @@ export function fitTerrain(cat: Catalog, srcIn: HeightGrid, wps: WorldPiece[], p
     points: capIdx.map((i) => [nodes[i].x, nodes[i].y] as Vec2), halfWidth: lv.deckHalfWidth + 2, level: underDeckFor(cat, p, lv, bridgeStyleOf(p)),
     levels: capIdx.map((i) => Math.max(floor, capLevel(cat, p, lv, bridges, nodes[i].x, nodes[i].y) + nodeRise[i])),
   };
+  // the track a road's bridge keeps its deck off: its bed (or its own bridge's deck), unless the road
+  // passes high enough over the trains
+  const clearOf = (open: (i: number) => boolean): TrackClear => ({ pins: [{ ...pinsFor(open), halfWidth: Math.max(halfRoad + p.shoulder, lv.deckHalfWidth + 2) }], gauge: lv.clearanceTop - lv.formation });
   // the natural ground's fine texture, kept on scenery banks before and after the fit
   const detailIn = areas.length ? groundDetail(srcIn) : undefined;
   const roadBridgeSizes = (() => { const b = bridgeSettings(cat, p); return { deck: b.deck, clearance: b.clearance, bearing: b.bearing, parapet: b.parapet, parapetHeight: b.parapetHeight, span: b.span, pier: b.pier, style: bridgeStyleOf(p), girderDepth: b.girderDepth }; })();
-  let src = areas.length ? applyAreas(srcIn, areas, areaBlend, cat.ratio, p.bankAngle, srcIn, pins, undefined, caps, detailIn, { bridge: roadBridgeSizes, floor }) : srcIn;
+  let src = areas.length ? applyAreas(srcIn, areas, areaBlend, cat.ratio, p.bankAngle, srcIn, pins, undefined, caps, detailIn, { bridge: roadBridgeSizes, floor, placed: placedOnRoads, roofs: roofsFor(forcedTunnel), track: clearOf((i) => !forcedTunnel(i)) }) : srcIn;
   const needForTunnel = lv.boreTop + p.roofMin;
 
   // ground under each node: highest point across the roadbed width
@@ -745,20 +784,25 @@ export function fitTerrain(cat: Catalog, srcIn: HeightGrid, wps: WorldPiece[], p
   // Re-level the scenery areas over the fitted ground so the track's cut banks don't slice through a
   // road or plot further out. The track bed and shoulders always stay as fitted, and the ground over
   // a tunnel never drops below what the tunnel's roof needs.
-  const roadGrades: RoadGrade[] = [];
-  const roadBridges: RoadBridge[] = [];
+  const roadGrades: RoadGrade[] = [], riversHeld: RiverHeld[] = [];
+  const roadBridges: RoadBridge[] = [], bridgeClashes: BridgeClash[] = [];
   if (areas.length) {
-    const re = applyAreas(out, areas, areaBlend, cat.ratio, p.bankAngle, srcIn, pinsFor((i) => !tunnel[i] && !bridge[i]), roadGrades, caps, detailIn, { bridge: roadBridgeSizes, bridgesOut: roadBridges, floor });
+    const re = applyAreas(out, areas, areaBlend, cat.ratio, p.bankAngle, srcIn, pinsFor((i) => !tunnel[i] && !bridge[i]), roadGrades, caps, detailIn, { bridge: roadBridgeSizes, bridgesOut: roadBridges, heldOut: riversHeld, floor, placed: placedOnRoads, roofs: roofsFor((i) => tunnel[i]), track: clearOf((i) => !tunnel[i]), clashOut: bridgeClashes });
     for (let idx = 0; idx < out.h.length; idx++) {
       if (re.h[idx] === out.h[idx]) continue;
       const d = best[idx], dT = bestTunnel[idx], dB = bestBridge ? bestBridge[idx] : Infinity;
-      if (d <= flatHalf + out.cell || dT <= flatHalf + out.cell) continue;
-      const roof = portalHold(d, dT, R[idx]);
+      // (over a tunnel the bed is underground: scenery may reshape the ground there, but never below
+      // the roof's need; skipping it left a wall of mountain across a road over the bore)
+      if (d <= flatHalf + out.cell && !(dT < d)) continue;
+      // Beyond the portal wing the mountain's flank is only its shape, not the bore's cover: a road,
+      // river or plot may cut into it, leaving a steep face up to the wing (three times the bank
+      // angle's slope) instead of the flank held over it as a wall.
+      const roof = Number.isFinite(dT) ? needForTunnel + R[idx] - Math.max(0, dT - portalWing) * 3 * tanA - Math.max(0, dT - d) * 3 * tanA : -Infinity;
       const wB = bridgeWeight(d, dB);
       out.h[idx] = wB > 0 ? mix(Math.max(re.h[idx], roof), Math.min(re.h[idx], capA[idx]), wB) : Math.max(re.h[idx], roof);
     }
   }
-  return { grid: out, samples, runs, levels: lv, centrelines, tunnelLines, bridgeLines, bridges: bridgeRuns, roadGrades, roadBridges, rise, riseGrid: rg };
+  return { grid: out, samples, runs, levels: lv, centrelines, tunnelLines, bridgeLines, bridges: bridgeRuns, roadGrades, riversHeld, roadBridges, bridgeClashes, rise, riseGrid: rg };
 }
 
 function pointIn(poly: Vec2[], x: number, y: number): boolean {

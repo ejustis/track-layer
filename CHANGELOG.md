@@ -2,6 +2,22 @@
 
 All notable changes to Track Landscape Generator. Versions follow [Semantic Versioning](https://semver.org/); the format is based on [Keep a Changelog](https://keepachangelog.com/).
 
+## [1.3.2] - 2026-12-04
+
+### Added
+- **Bridges on roads and hiking paths**: Add bridge now works on roads and paths as it does on the track. Click on a road or path to drop a bridge along it (sized to its width); the road or path is carried over dry ground on a deck in the bridge's style, and the ground under it is cut below the deck, so it crosses a gully or valley. The deck runs straight, and level from end to end (a straight ramp between the road's heights at each end) instead of dipping into the valley. Drag to move, R to turn; the bridge's settings on the Fit tab say what it carries (the track or any road or path), and a bridge that also covers water styles that crossing. Deleting a road or path deletes its bridges.
+
+- **Warning when a road crosses a river below its water**: a road or path bridge holds the water under its deck, and a river only runs downhill, so a road that crosses lower than the water (often where a river rises, under the road) cuts the river down from there on and its waterfalls are lost in a trench. The Warnings list and both the road's and the river's scenery cards now say so, with how far the river is lowered and how many waterfalls it loses, so you can raise the road there or cross further downstream.
+
+### Fixed
+- **Road bridges keep off the track**: a road bridge's run-up could reach right onto the track (Road 2's bridge over the Mountain beck ran up to the level crossing, its deck and girders sitting in the track bed). A road bridge now ends before the track bed, its bearing shortened if need be, unless its deck passes high enough over the trains. Where the water it crosses runs so close to the track that the deck can't rest on the ground before it, an error on the Warnings list and the road's card says so.
+- **Road and footbridges are straight**: a road or hiking path that curves where it crosses a river or lake now runs straight across it, so its bridge deck is straight instead of bending with the curve (the Gorge walk's footbridge in Mountain viaduct bowed nearly 10 mm). The road eases into the straight a turning circle before each end of the bridge and carries on along the line you drew beyond it; the plan, 3D view, printed deck and the ground under it all follow. This includes roads and paths with switchbacks. Existing projects straighten their crossings when opened.
+- **Footbridges no longer sag into the gorge**: a bridge deck on a road or path is a straight ramp between the road's heights at its two ends, instead of following the road's profile down into what it crosses. A hiking path drapes over the ground, so its deck dipped into the gorge it spanned and a truss built on it came out twisted (the Gorge walk in Mountain viaduct sagged 12 mm). The path now also meets its bridge at each end: it ramps up (or down) to the deck at its grade instead of stopping 5–14 mm short of it.
+- **Roads and scenery around tunnels**: a road drawn near or over a tunnel no longer meets a wall of mountain across it. A road that passes over the bore rises over its roof within its grade (more steeply, and flagged, only where a level crossing or junction close by leaves no room). A road beside the tunnel rides up the mountain's flank where its grade allows, and otherwise keeps its grade and cuts into the flank, with a steep face up to the cover over the bore. The cover over the bore itself is never cut. Building plots that sit over a tunnel are raised to keep it covered.
+- **No ridges along sharp switchbacks**: where a winding road's legs lie close together, the bank between two legs at different heights is now one smooth slope between them, instead of a jagged ridge where each cell took whichever leg was nearer.
+- **Roads that graze each other meet**: a road whose centre line runs onto another road without quite crossing it (often a wound switchback) is now treated as a crossing, or a T where it's at an end, so the two surfaces meet instead of leaving a step up to 25 mm high.
+- **Switchbacks stay clear of bridges**: a winding road no longer winds on or just before a river crossing or a placed bridge, so the bridge's straight stretch can't swallow a hairpin (or cut off a junction beyond it).
+
 ## [1.3.1] - 2026-12-03
 
 ### Added

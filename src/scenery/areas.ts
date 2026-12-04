@@ -56,6 +56,12 @@ export interface Area {
   switchbacks?: boolean;
   /** The wound centre line (set by the app when switchbacks are on). */
   route?: Vec2[];
+  /**
+   * Roads and hiking paths: where the road crosses water it runs straight, so its bridge is straight
+   * (set by the app, see updateStraights). Each pair is the start and end of a straight stretch, on
+   * the road's line as it would otherwise run; a pair that no longer lies on that line is ignored.
+   */
+  straight?: [Vec2, Vec2][];
   /** Hiking paths: most the path digs into or builds up the ground (mm), so it never reshapes the hills it crosses. */
   dig?: number;
   /** Plateaus, mesas and buttes: how far the flat top stands above the ground around it (mm). */
@@ -364,20 +370,67 @@ export function roadLine(a: Area, ratio = 160): Vec2[] {
   const line = routed ? a.route! : areaPath(a);
   if (a.shape !== 'path' || line.length < 3) return line;
   const c = corridor(a, ratio), rMin = 1.25 * Math.max(c.left, c.right) + 1;
-  const key = routed ? `${rMin}:route:${JSON.stringify(a.route)}` : `${rMin}:${a.curve ? 1 : 0}:${JSON.stringify(a.pts)}:${JSON.stringify(a.handles ?? null)}`;
+  const straight = a.kind !== 'river' && a.straight?.length ? a.straight : undefined;
+  const key = (routed ? `${rMin}:route:${JSON.stringify(a.route)}` : `${rMin}:${a.curve ? 1 : 0}:${JSON.stringify(a.pts)}:${JSON.stringify(a.handles ?? null)}`) + (straight ? `:straight:${JSON.stringify(straight)}` : '');
   const hit = roadLineCache.get(key);
   if (hit) return hit;
   // corners become arcs; then anything a curve bends tighter than the road allows (a handle dragged
   // back on itself, say) is eased out until it fits, sampled finely enough to tell
-  let out = roundCorners(line, rMin);
   const h = Math.min(3, rMin / 4);
-  const fine = resample(out, h);
-  if (fine.some((q, i) => i > 0 && i + 1 < fine.length && radius3(fine[i - 1], q, fine[i + 1]) < rMin * 0.98)) out = limitCurvature(fine, rMin);
+  const ease = (pts: Vec2[]) => {
+    const fine = resample(pts, h);
+    return fine.some((q, i) => i > 0 && i + 1 < fine.length && radius3(fine[i - 1], q, fine[i + 1]) < rMin * 0.98) ? limitCurvature(fine, rMin) : pts;
+  };
+  let out = ease(roundCorners(line, rMin));
+  // straight across water (bridges don't curve), easing into and out of each straight stretch
+  if (straight) {
+    const st = straightenStretches(out, straight);
+    if (st !== out) out = ease(st);
+  }
   if (roadLineCache.size > 64) roadLineCache.clear();
   roadLineCache.set(key, out);
   return out;
 }
 const roadLineCache = new Map<string, Vec2[]>();
+
+/**
+ * A line with each stretch between a pair of points on it replaced by the straight line between
+ * them. Pairs not on the line (within 0.5 mm), or out of order, are skipped, and so is a pair whose
+ * stretch winds far more than a straight crossing does (over three times the straight line's length):
+ * on a route that folds back on itself (switchbacks) the far point lies near more than one leg, and
+ * cutting to the wrong one swallowed whole hairpins. Returns `pts` itself when nothing changes.
+ */
+export function straightenStretches(pts: Vec2[], pairs: [Vec2, Vec2][]): Vec2[] {
+  if (pts.length < 2) return pts;
+  const cum = [0];
+  for (let i = 1; i < pts.length; i++) cum.push(cum[i - 1] + Math.hypot(pts[i][0] - pts[i - 1][0], pts[i][1] - pts[i - 1][1]));
+  const at = pointAlong(pts);
+  const cuts: [number, number][] = [];
+  for (const [p, q] of pairs) {
+    const a = projectOnPolyline(pts, p[0], p[1]);
+    if (Math.sqrt(a.d2) > 0.5) continue;
+    // the far end: the nearest point on the line beyond the near end (not an earlier leg)
+    let i0 = 0;
+    while (i0 + 1 < pts.length && cum[i0 + 1] <= a.s) i0++;
+    const rest = [at(a.s), ...pts.slice(i0 + 1)], b = projectOnPolyline(rest, q[0], q[1]);
+    const sB = a.s + b.s, chord = Math.hypot(q[0] - p[0], q[1] - p[1]);
+    if (Math.sqrt(b.d2) > 0.5 || b.s < 1 || sB - a.s > 3 * chord + 2) continue;
+    cuts.push([a.s, sB]);
+  }
+  if (!cuts.length) return pts;
+  cuts.sort((u, v) => u[0] - v[0]);
+  const merged: [number, number][] = [];
+  for (const c of cuts) { const last = merged[merged.length - 1]; if (last && c[0] <= last[1]) last[1] = Math.max(last[1], c[1]); else merged.push([c[0], c[1]]); }
+  const out: Vec2[] = [];
+  let k = 0;
+  for (const [s0, s1] of merged) {
+    while (k < pts.length && cum[k] < s0) out.push(pts[k++]);
+    out.push(at(s0), at(s1));
+    while (k < pts.length && cum[k] <= s1) k++;
+  }
+  while (k < pts.length) out.push(pts[k++]);
+  return out.filter((p, i) => i === 0 || Math.hypot(p[0] - out[i - 1][0], p[1] - out[i - 1][1]) > 1e-6);
+}
 
 /** A road or path that follows a wound route (switchbacks on, and one worked out). */
 export const hasRoute = (a: Area) => a.shape === 'path' && a.kind !== 'river' && !!a.switchbacks && !!a.route && a.route.length >= 2;
