@@ -6,13 +6,13 @@ import { gridRange, BrushKind, sample, HeightGrid } from '../terrain/heightgrid'
 import { time } from '../perf';
 import type { TurnoutDef } from '../catalog/catalog';
 import { modelFootprint, pruneLibrary } from './modelutil';
-import { insideTunnel, insideBridge, bridgeCorners, levelsFor, bridgeSettings } from '../terrain/fit';
+import { insideTunnel, insideBridge, bridgeCorners, levelsFor, bridgeSettings, BridgeObject } from '../terrain/fit';
 import { trackBridges, roadBridgesStyled, StyledBridge, cumLength, frameAt, STYLE_NAMES } from '../pipeline/bridgestyles';
 import { riseOnPath } from '../terrain/grade';
 import { Primitive, primitiveOutline, isLandform, signedArea, hasRoute, drawnLine } from '../scenery/areas';
 import { landformOf } from '../scenery/landforms';
 import { desertColour } from './theme';
-import { AreaKind, AREA_KINDS, newArea, dedupeIndices, corridor, offsetPolyline, labelPoint, areaOutline, roadLine, areaPath, isRoad, isRiver, isTrail, trailEdges, trailWidthDefault, riverWidthDefault } from '../scenery/areas';
+import { AreaKind, AREA_KINDS, newArea, dedupeIndices, corridor, offsetPolyline, labelPoint, areaOutline, roadLine, areaPath, isRoad, isRiver, isTrail, trailEdges, trailWidthDefault, riverWidthDefault, projectOnPolyline, pointAlong } from '../scenery/areas';
 import { Handle, handleAt, bezierPath, bezierSegments, simplifyClosed } from '../scenery/curves';
 import { nearestOnRoads, roadJunctions } from '../scenery/junctions';
 import { areaIssues, AreaIssue } from '../scenery/checks';
@@ -167,18 +167,37 @@ export class Editor2D {
     return b?.id ?? null;
   }
 
-  /** Drop a bridge centred on the nearest track (along it), or at the click if there's no track close by. */
+  /**
+   * Drop a bridge centred on the nearest track, road or hiking path (along it), or at the click if
+   * there's none close by. A bridge dropped on a road or path carries it (and the road runs straight
+   * across it); one dropped on the track carries the track.
+   */
   placeBridge(p: Vec2) {
     let best: Pose | null = null, bd = 120;
     for (const wp of worldPieces(this.app.cat, this.app.project.layout)) for (const s of wp.paths) for (const q of sampleSeg(s, 3)) {
       const d = dist(p, [q.x, q.y]); if (d < bd) { bd = d; best = q; }
     }
     const cat = this.app.cat, lv = levelsFor(cat, this.app.project.fit), ho = cat.scale === 'HO';
-    const b = { id: uid('brg'), x: best ? best.x : p[0], y: best ? best.y : p[1], rot: best ? best.h : 0, length: ho ? 220 : 120, width: Math.round(2 * lv.deckHalfWidth + (ho ? 40 : 24)) };
+    // a road or path nearer than the track (within its own half-width counts as on it)
+    let road: { id: string; name: string; at: Vec2; h: number; width: number; trail: boolean } | null = null;
+    let rd = bd;
+    for (const a of this.app.project.areas) {
+      if (!isRoad(a) || a.pts.length < 2) continue;
+      const line = roadLine(a, cat.ratio), c = corridor(a, cat.ratio), pr = projectOnPolyline(line, p[0], p[1]);
+      const d = Math.max(0, Math.sqrt(pr.d2) - Math.max(c.left, c.right));
+      if (pr.beyond > 0 || d >= rd) continue;
+      const along = pointAlong(line), q = along(pr.s), q0 = along(Math.max(0, pr.s - 2)), q1 = along(pr.s + 2);
+      rd = d;
+      road = { id: a.id, name: a.name, at: q, h: (Math.atan2(q1[1] - q0[1], q1[0] - q0[0]) * 180) / Math.PI, width: c.left + c.right, trail: isTrail(a) };
+    }
+    const b: BridgeObject = road
+      ? { id: uid('brg'), x: road.at[0], y: road.at[1], rot: road.h, length: road.trail ? (ho ? 110 : 60) : (ho ? 160 : 90), width: Math.round(road.width + (ho ? 16 : 10)), road: road.id }
+      : { id: uid('brg'), x: best ? best.x : p[0], y: best ? best.y : p[1], rot: best ? best.h : 0, length: ho ? 220 : 120, width: Math.round(2 * lv.deckHalfWidth + (ho ? 40 : 24)) };
     this.app.edit(['settings'], (pr) => { (pr.bridges ??= []).push(b); });
     this.app.select({ kind: 'bridge', id: b.id });
     this.tool = 'select';
-    this.app.setStatus(best ? 'Bridge placed over the track. The ground under it is cut below the deck.' : 'Bridge placed (no track nearby: move it over the track)');
+    this.app.setStatus(road ? `Bridge placed on ${road.name}. It runs straight across, and the ground under it is cut below the deck.`
+      : best ? 'Bridge placed over the track. The ground under it is cut below the deck.' : 'Bridge placed (no track, road or path nearby: move it over one)');
   }
 
   /** Default tunnel size: wide enough for the bore, lid and some mountain either side. */
@@ -610,7 +629,7 @@ export class Editor2D {
     if (s?.kind === 'tunnel') this.app.edit(['settings'], (p) => { p.tunnels = p.tunnels.filter((x) => x.id !== s.id); });
     if (s?.kind === 'bridge') this.app.edit(['settings'], (p) => { p.bridges = p.bridges.filter((x) => x.id !== s.id); });
     if (s?.kind === 'model') this.app.edit(['models'], (p) => { p.models.placed = p.models.placed.filter((x) => x.id !== s.id); pruneLibrary(p); });
-    if (s?.kind === 'area') this.app.edit(['areas'], (p) => { p.areas = p.areas.filter((x) => x.id !== s.id); });
+    if (s?.kind === 'area') this.app.edit(['areas', 'settings'], (p) => { p.areas = p.areas.filter((x) => x.id !== s.id); p.bridges = (p.bridges ?? []).filter((b) => b.road !== s.id); }); // (with the bridges on it)
     this.app.select(null);
   }
 

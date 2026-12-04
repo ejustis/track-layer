@@ -1,8 +1,8 @@
 import { type Vec2, insideRow } from '../core';
-import type { BridgeStyle } from '../terrain/fit';
+import type { BridgeStyle, BridgeObject } from '../terrain/fit';
 import { HeightGrid, cloneGrid, sample, groundDetail, linePass, DETAIL_RADIUS } from '../terrain/heightgrid';
 import { distanceField } from '../terrain/distance';
-import { Area, WATER_DROP, corridor, offsetPolyline, polylineLength, projectOnPolyline, polylineProjector, pointAlong, roadLine, areaPath, isRoad, isRiver, isTrail, riverDepth, riverFallMin, riverFallGrade, insetOf, fixedLevel, hardEdge, trailDig, dishShape, bedProfile, trailHalfWidths, trailMaxHalf, TRAIL_MAX_GRADE, TRAIL_BUMPY, scaleFactor, isLandform } from './areas';
+import { Area, WATER_DROP, turnRadius, corridor, offsetPolyline, polylineLength, projectOnPolyline, polylineProjector, pointAlong, roadLine, areaPath, isRoad, isRiver, isTrail, riverDepth, riverFallMin, riverFallGrade, insetOf, fixedLevel, hardEdge, trailDig, dishShape, bedProfile, trailHalfWidths, trailMaxHalf, TRAIL_MAX_GRADE, TRAIL_BUMPY, scaleFactor, isLandform } from './areas';
 import { makeNoise2 } from '../terrain/noise';
 import { roadJunctions } from './junctions';
 
@@ -16,6 +16,12 @@ export interface TrackPins {
   levels?: number[];
 }
 const pinAt = (c: TrackPins, k: number) => c.levels?.[k] ?? c.level;
+/**
+ * Tunnel track and the cover its bore needs: each point's level is the height the roof needs over the
+ * bore, held across `halfWidth` (the portal wing) and falling away beyond it at `slope` (rise per run,
+ * the bank angle), as the fit holds the ground round a tunnel. Scenery stays on or above it.
+ */
+export interface Roofs extends TrackPins { slope: number }
 /** Several groups of pins (track crossings, road junctions), each with its own level. */
 export type Pins = TrackPins | TrackPins[];
 const pinList = (p?: Pins): TrackPins[] => (!p ? [] : Array.isArray(p) ? p : [p]);
@@ -169,7 +175,7 @@ function median(v: number[]): number {
  * The level a levelled plot takes: the median of the natural ground inside it (water a little below
  * that), or its own fixed level. Water the track crosses stays below the bridge deck.
  */
-export function plotLevel(ref: HeightGrid, a: Area, caps?: Pins): number {
+export function plotLevel(ref: HeightGrid, a: Area, caps?: Pins, roofs?: Roofs): number {
   const poly = areaPath(a);
   const fixed = fixedLevel(a);
   if (fixed !== undefined) return fixed;
@@ -183,6 +189,15 @@ export function plotLevel(ref: HeightGrid, a: Area, caps?: Pins): number {
   if (!within.length) for (const [x, y] of poly) within.push(sample(ref, x, y));
   let level = median(within) - (a.kind === 'water' ? WATER_DROP : 0);
   if (a.kind === 'water') for (const c of pinList(caps)) c.points.forEach((p, k) => { if (inside(poly, p[0], p[1]) || distToPoly(poly, p) < c.halfWidth) level = Math.min(level, pinAt(c, k)); });
+  // a plot over a tunnel sits no lower than the tunnel's roof needs (levelled lower, it cut into the
+  // roof, and the ground held up over the bore stood as a hump across the plot)
+  else if (roofs) {
+    const bx = bounds(poly), r = roofs.halfWidth;
+    roofs.points.forEach((p, k) => {
+      if (p[0] < bx[0] - r || p[0] > bx[2] + r || p[1] < bx[1] - r || p[1] > bx[3] + r) return;
+      if (inside(poly, p[0], p[1]) || distToPoly(poly, p) < r) level = Math.max(level, pinAt(roofs, k));
+    });
+  }
   return level;
 }
 
@@ -252,7 +267,7 @@ function flattenPolygon(g: HeightGrid, a: Area, level: number, blend: number, ta
 /** Steepest a hiking path climbs: steeper ground (a cliff band) is cut into a narrow stepped cleft. */
 export const TRAIL_STAIR = 0.8;
 
-export function roadProfile(g: HeightGrid, a: Area, step: number, pins?: Pins, meets: TrackPins[] = []): { s: number[]; z: number[]; pinned?: boolean[]; notch?: number[] } {
+export function roadProfile(g: HeightGrid, a: Area, step: number, pins?: Pins, meets: TrackPins[] = [], roofs?: Roofs): { s: number[]; z: number[]; pinned?: boolean[]; notch?: number[] } {
   const pts = roadLine(a), L = polylineLength(pts);
   const n = Math.max(2, Math.ceil(L / step) + 1);
   const s: number[] = [], raw: number[] = [];
@@ -283,12 +298,14 @@ export function roadProfile(g: HeightGrid, a: Area, step: number, pins?: Pins, m
   const ramp = meets.length ? meetPlots(a, s, z, gr, meets) : undefined;
   let pinned = pins ? pinToTrack(a, s, z, gr, Array.isArray(pins) ? pins : [pins]) : undefined;
   if (ramp) pinned = s.map((_, k) => !!pinned?.[k] || ramp.at[k]);
+  // over a tunnel: never below the height its roof needs, rising to it and falling away at the grade
+  const lifted = roofs?.points.length ? overTunnels(a, s, z, gr, roofs, pinned) : undefined;
   // a hiking path never digs into or builds up the ground by more than its dig depth: up a slope too
   // steep for its grade it climbs with the ground (in steps) rather than cutting the hill away
   let notch: number[] | undefined;
   if (isTrail(a)) {
     const dig = trailDig(a);
-    for (let k = 0; k < n; k++) if (!pinned?.[k] && !ramp?.easing[k]) z[k] = Math.max(raw[k] - dig, Math.min(raw[k] + dig, z[k]));
+    for (let k = 0; k < n; k++) if (!pinned?.[k] && !ramp?.easing[k] && !lifted?.[k]) z[k] = Math.max(raw[k] - dig, Math.min(raw[k] + dig, z[k]));
     // Up a cliff band, where even steps wouldn't climb within the dig depth, the path cuts a narrow
     // stepped cleft (and builds steps at its foot): its profile is held to the stair grade there, the
     // middle of the two envelopes so cut and fill balance, and `notch` says how much deeper than the dig
@@ -299,7 +316,7 @@ export function roadProfile(g: HeightGrid, a: Area, step: number, pins?: Pins, m
     notch = z.map(() => 0);
     let any = false;
     for (let k = 0; k < n; k++) {
-      if (pinned?.[k] || ramp?.easing[k]) continue;
+      if (pinned?.[k] || ramp?.easing[k] || lifted?.[k]) continue;
       const m = (upE[k] + loE[k]) / 2;
       if (Math.abs(m - z[k]) > 1e-6) { z[k] = m; any = true; }
       notch[k] = Math.max(0, Math.abs(z[k] - raw[k]) - dig);
@@ -318,6 +335,69 @@ function stationPoint(pts: Vec2[], at: number): Vec2 {
     acc += L;
   }
   return pts[0];
+}
+
+/**
+ * Where a road or path passes over or beside a tunnel, its profile is held on or above the cover the
+ * bore needs (see Roofs: the roof's height over the bore, falling away at the bank angle beside it,
+ * measured from the road's edge), and either side it's held within its grade of that (a cone), so it
+ * climbs over the tunnel, or runs on a bench in the mountain's flank, at its grade. (The ground round a
+ * tunnel is held up to that cover after the fit: a road below it was buried under the flank, or stood
+ * between walls where it crossed the bore.) Pinned stations (level crossings, junctions) keep their
+ * pins. True at each station that was raised.
+ */
+function overTunnels(a: Area, s: number[], z: number[], gr: number, roofs: Roofs, pinned?: boolean[]): boolean[] {
+  const n = s.length, along = pointAlong(roadLine(a)), c = corridor(a);
+  const half = isTrail(a) ? trailMaxHalf(a, 160) : Math.max(c.left, c.right);
+  // the cover can only matter where it's above the road: out to where it has fallen below its lowest
+  let zLo = Infinity, top = -Infinity;
+  for (const v of z) zLo = Math.min(zLo, v);
+  roofs.points.forEach((_, m) => { top = Math.max(top, pinAt(roofs, m)); });
+  const slope = Math.max(roofs.slope, 0.05);
+  const reach = half + roofs.halfWidth + Math.max(0, top - zLo) / slope;
+  // the roof points by grid bucket
+  const B = Math.max(reach, 4), buckets = new Map<number, number[]>(), key = (bx: number, by: number) => bx * 92821 + by * 68917;
+  roofs.points.forEach((p, k) => { const kk = key(Math.floor(p[0] / B), Math.floor(p[1] / B)); let b = buckets.get(kk); if (!b) buckets.set(kk, (b = [])); b.push(k); });
+  const need = new Float64Array(n).fill(-Infinity), core = new Float64Array(n).fill(-Infinity);
+  let any = false;
+  for (let k = 0; k < n; k++) {
+    const [x, y] = along(s[k]), bx = Math.floor(x / B), by = Math.floor(y / B);
+    for (let ox = -1; ox <= 1; ox++) for (let oy = -1; oy <= 1; oy++) for (const m of buckets.get(key(bx + ox, by + oy)) ?? []) {
+      const p = roofs.points[m], d = Math.hypot(p[0] - x, p[1] - y);
+      if (d > reach) continue;
+      const v = pinAt(roofs, m) - Math.max(0, d - half - roofs.halfWidth) * slope;
+      if (v > z[k] && v > need[k]) { need[k] = v; any = true; }
+      // (the road itself over the cover band, not just the flank beside it)
+      if (d <= half + roofs.halfWidth && v > z[k] && v > core[k]) core[k] = v;
+    }
+  }
+  const lifted = new Array<boolean>(n).fill(false);
+  if (!any) return lifted;
+  // the cone: at least need[j] - grade × distance, from every station j over a tunnel
+  const lb = Float64Array.from(need);
+  for (let k = 1; k < n; k++) lb[k] = Math.max(lb[k], lb[k - 1] - gr * (s[k] - s[k - 1]));
+  for (let k = n - 2; k >= 0; k--) lb[k] = Math.max(lb[k], lb[k + 1] - gr * (s[k + 1] - s[k]));
+  for (let k = 0; k < n; k++) if (!pinned?.[k] && lb[k] > z[k]) { z[k] = lb[k]; lifted[k] = true; }
+  // A pinned station (a level crossing, say) near the tunnel can't always be met within the grade as
+  // well. Where the road runs over the bore's cover band it ramps from the pin as steeply as it must
+  // to reach the roof (and is flagged as steeper than its grade), instead of stepping down to the pin
+  // or cutting the roof. Beside the tunnel it keeps its grade from the pin and cuts into the flank
+  // (the fit then leaves a steep face up to the cover band, not a wall across the road).
+  if (pinned?.some(Boolean)) {
+    const over: number[] = [];
+    for (let k = 0; k < n; k++) if (core[k] > -Infinity) over.push(k);
+    for (let p = 0; p < n; p++) {
+      if (!pinned[p]) continue;
+      let G = gr;
+      for (const j of over) { const d = Math.abs(s[j] - s[p]); if (d > 1e-9) G = Math.max(G, (core[j] - z[p]) / d); }
+      for (let k = 0; k < n; k++) {
+        if (pinned[k]) continue;
+        const d = Math.abs(s[k] - s[p]), c = Math.max(z[p] - G * d, Math.min(z[p] + G * d, z[k]));
+        if (c !== z[k]) { z[k] = c; lifted[k] = true; }
+      }
+    }
+  }
+  return lifted;
 }
 
 /**
@@ -730,6 +810,8 @@ function flattenRoad(g: HeightGrid, a: Area, prof: { s: number[]; z: number[]; b
   if (w.i0 > w.i1 || w.j0 > w.j1) return;
   const W = w.i1 - w.i0 + 1, H = w.j1 - w.j0 + 1;
   const outA = new Float32Array(W * H).fill(NaN), levelA = new Float32Array(W * H);
+  const legs = !trail && isRoad(a) && !hardEdge(a) ? roadLegs(line, prof, Math.max(6, 3 * g.cell)) : null;
+  const sA = legs ? new Float32Array(W * H).fill(NaN) : null, dA = legs ? new Float32Array(W * H) : null;
   const erode = o.dish && a.erosion !== false ? bedErosion(a, o.dish, 'river') : null;
   const fallShapes = (o.falls ?? []).map((f) => ({ f, g: fallShape(f, Math.max(c.left, c.right), ratio) }));
   const project = polylineProjector(line, reach);
@@ -792,8 +874,128 @@ function flattenRoad(g: HeightGrid, a: Area, prof: { s: number[]; z: number[]; b
       continue;
     }
     outA[n] = out; levelA[n] = bankLevel;
+    if (sA && dA) { sA[n] = pr.s; dA[n] = Math.sqrt(pr.d2); }
+  }
+  // Beside more than one stretch of the road (between the legs of a switchback, inside a tight bend)
+  // the bank is the one that binds: the deepest cut or the highest fill of any stretch within reach,
+  // not just the nearest. The nearest flips from one leg to the other along a line between them, and
+  // with the legs at different heights the bank jumped there: a sharp ridge or step fanning out from
+  // each hairpin. Only cells round such a flip need the others (found from neighbouring cells whose
+  // nearest stretches are far apart along the road), out as far as the level jump there could reach.
+  if (legs && sA && dA) {
+    // flips: neighbouring cells whose nearest stretches are far apart along the road, with the level
+    // jump there and where along the road the two stretches are
+    const flipDz = new Float32Array(W * H), flipS = new Float32Array(2 * W * H);
+    const jump = Math.max(4 * g.cell, legs.piece);
+    let any = false;
+    for (let j = 0; j < H; j++) for (let i = 0; i < W; i++) {
+      const n = j * W + i;
+      if (!(outA[n] > 0)) continue;
+      for (let e = 0; e < 2; e++) {
+        const m = e === 0 ? (i + 1 < W ? n + 1 : -1) : (j + 1 < H ? n + W : -1);
+        if (m < 0 || !(outA[m] > 0) || Math.abs(sA[n] - sA[m]) <= jump) continue;
+        const dz = Math.abs(levelA[n] - levelA[m]);
+        if (dz < 0.02) continue; // (legs at the same height: no step to smooth)
+        any = true;
+        for (const q of [n, m]) if (dz > flipDz[q]) { flipDz[q] = dz; flipS[2 * q] = sA[n]; flipS[2 * q + 1] = sA[m]; }
+      }
+    }
+    if (any) {
+      // spread each flip out as far as its jump could reach (the bank slope makes up the difference)
+      const todoDz = new Float32Array(W * H).fill(-1), todoS = new Float32Array(2 * W * H);
+      for (let n = 0; n < W * H; n++) {
+        if (!(flipDz[n] > 0)) continue;
+        const r = Math.ceil(flipDz[n] / Math.max(tanB, 0.1) / g.cell) + 2, ci = n % W, cj = (n / W) | 0;
+        for (let jj = Math.max(0, cj - r); jj <= Math.min(H - 1, cj + r); jj++) for (let ii = Math.max(0, ci - r); ii <= Math.min(W - 1, ci + r); ii++) {
+          const q = jj * W + ii;
+          if (flipDz[n] > todoDz[q]) { todoDz[q] = flipDz[n]; todoS[2 * q] = flipS[2 * n]; todoS[2 * q + 1] = flipS[2 * n + 1]; }
+        }
+      }
+      for (let j = 0; j < H; j++) for (let i = 0; i < W; i++) {
+        const n = j * W + i;
+        if (todoDz[n] < 0 || !(outA[n] > 0)) continue;
+        const k = (w.j0 + j) * g.nx + w.i0 + i;
+        const r = todoDz[n] / Math.max(tanB, 0.1) + 0.5 * blend + 2 * g.cell;
+        const alt = legs.binding(g.x0 + (w.i0 + i) * g.cell, g.y0 + (w.j0 + j) * g.cell, sA[n], dA[n], outA[n], levelA[n], g.h[k], c, tanB, blend, o.sink ?? 0, [todoS[2 * n], todoS[2 * n + 1]], r);
+        if (alt) { outA[n] = alt.out; levelA[n] = alt.level; }
+      }
+    }
   }
   if (!trail && !hardEdge(a)) layBanks(g, w, outA, levelA, bed, det, tanB, blend);
+}
+
+/**
+ * A road's centre line in short pieces, for finding every stretch of it a bank cell is beside (see
+ * flattenRoad). `binding` returns the out-distance and level of the stretch whose bank binds at a cell
+ * (the lowest bank where the ground is cut, the highest where it's filled, the larger change where
+ * one cuts and another fills), or null when it's the nearest stretch's own.
+ */
+function roadLegs(line: Vec2[], prof: { s: number[]; z: number[] }, piece: number) {
+  type Leg = { pts: Vec2[]; s: number[]; box: [number, number, number, number]; zLo: number; zHi: number };
+  const legs: Leg[] = [];
+  let cur: Leg | null = null, acc = 0;
+  for (let i = 0; i < line.length; i++) {
+    if (i) acc += Math.hypot(line[i][0] - line[i - 1][0], line[i][1] - line[i - 1][1]);
+    if (!cur || acc - cur.s[0] >= piece) {
+      if (cur) { cur.pts.push(line[i]); cur.s.push(acc); }
+      if (i < line.length - 1) { cur = { pts: [line[i]], s: [acc], box: [0, 0, 0, 0], zLo: 0, zHi: 0 }; legs.push(cur); }
+      continue;
+    }
+    cur.pts.push(line[i]); cur.s.push(acc);
+  }
+  for (const l of legs) {
+    let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
+    for (const q of l.pts) { x0 = Math.min(x0, q[0]); y0 = Math.min(y0, q[1]); x1 = Math.max(x1, q[0]); y1 = Math.max(y1, q[1]); }
+    l.box = [x0, y0, x1, y1];
+    const z0 = interp(prof, l.s[0]), z1 = interp(prof, l.s[l.s.length - 1]), zm = interp(prof, (l.s[0] + l.s[l.s.length - 1]) / 2);
+    l.zLo = Math.min(z0, z1, zm); l.zHi = Math.max(z0, z1, zm);
+  }
+  const starts = legs.map((l) => l.s[0]);
+  /** Index of the piece holding distance t along the line. */
+  const pieceAt = (t: number) => { let lo = 0, hi = legs.length - 1; while (lo < hi) { const m = (lo + hi + 1) >> 1; if (starts[m] <= t) lo = m; else hi = m - 1; } return lo; };
+  return {
+    piece,
+    /**
+     * `around`: distances along the road near which the other stretches are (where the nearest flips),
+     * `reach`: how far either side of them along the road to look.
+     */
+    binding(x: number, y: number, sNear: number, dNear: number, outNear: number, levelNear: number, ground: number, c: { left: number; right: number }, tanB: number, fillet: number, sink: number, around: number[], reach: number): { out: number; level: number } | null {
+      const bNear = bankHeight(ground, levelNear, outNear, tanB, fillet);
+      // the lowest and highest bank of any stretch (the nearest's own to start with)
+      let lo = Math.min(ground, bNear), hi = Math.max(ground, bNear);
+      let loAt: { out: number; level: number } | null = null, hiAt: { out: number; level: number } | null = null;
+      const lift = -Math.min(0, sink);
+      const cand = new Set<number>();
+      for (const t of around) for (let li = pieceAt(t - reach), end = pieceAt(t + reach); li <= end; li++) cand.add(li);
+      for (const li of cand) {
+        const l = legs[li];
+        // (the nearest stretch's own piece is the nearest already)
+        if (sNear >= l.s[0] - 1e-9 && sNear <= l.s[l.s.length - 1] + 1e-9) continue;
+        const dx = Math.max(l.box[0] - x, 0, x - l.box[2]), dy = Math.max(l.box[1] - y, 0, y - l.box[3]);
+        const lower = Math.hypot(dx, dy);
+        // a stretch further out only binds if its level differs enough to make up the extra distance
+        const dz = Math.max(Math.abs(l.zHi + lift - levelNear), Math.abs(l.zLo + lift - levelNear));
+        if ((lower - dNear) * tanB > dz + fillet * tanB) continue;
+        // nearest point on this piece
+        let bd = Infinity, bs = 0, blat = 0;
+        for (let m = 1; m < l.pts.length; m++) {
+          const ax = l.pts[m - 1][0], ay = l.pts[m - 1][1], ex = l.pts[m][0] - ax, ey = l.pts[m][1] - ay, L2 = ex * ex + ey * ey;
+          const t = L2 ? Math.max(0, Math.min(1, ((x - ax) * ex + (y - ay) * ey) / L2)) : 0;
+          const px = ax + ex * t - x, py = ay + ey * t - y, d2 = px * px + py * py;
+          if (d2 < bd) { bd = d2; bs = l.s[m - 1] + (l.s[m] - l.s[m - 1]) * t; blat = ex * (y - ay) - ey * (x - ax); }
+        }
+        const d = Math.sqrt(bd), out = Math.max(1e-6, d - (blat >= 0 ? c.left : c.right)), level = interp(prof, bs) + lift;
+        const b = bankHeight(ground, level, out, tanB, fillet);
+        if (b < lo) { lo = b; loAt = { out, level }; }
+        if (b > hi) { hi = b; hiAt = { out, level }; }
+      }
+      // the binding bank: the lowest where the stretches cut, the highest where they fill, the larger
+      // change where one cuts and another fills (null: the nearest stretch's own)
+      const cutBy = ground - lo, fillBy = hi - ground;
+      if (cutBy <= 1e-9 && fillBy <= 1e-9) return null;
+      return cutBy >= fillBy ? loAt : hiAt;
+    },
+  };
 }
 
 /**
@@ -811,7 +1013,7 @@ function flattenRoad(g: HeightGrid, a: Area, prof: { s: number[]; z: number[]; b
  * keep their water at or below `caps.level`, under the bridge deck.
  */
 export function applyAreas(src: HeightGrid, areas: Area[], blend: number, ratio = 160, bankAngle = 40, ref: HeightGrid = src, pins?: TrackPins, grades?: RoadGrade[], caps?: TrackPins, detail?: Float32Array,
-  extra: { bridge?: RoadBridgeSettings; bridgesOut?: RoadBridge[]; /** lowest a bed may go (the print's minimum floor) */ floor?: number } = {}): HeightGrid {
+  extra: { bridge?: RoadBridgeSettings; bridgesOut?: RoadBridge[]; /** rivers a road's bridge held below their own level */ heldOut?: RiverHeld[]; /** lowest a bed may go (the print's minimum floor) */ floor?: number; /** bridges placed on roads and paths */ placed?: BridgeObject[]; /** tunnel track and the cover its bore needs: scenery stays on or above it */ roofs?: Roofs; /** the track road bridges keep off */ track?: TrackClear; /** road bridges that couldn't */ clashOut?: BridgeClash[] } = {}): HeightGrid {
   const todo = areas.filter((a) => a.flatten && a.pts.length >= (a.shape === 'path' ? 2 : 3));
   if (!todo.length) return src;
   const g = cloneGrid(src);
@@ -825,7 +1027,7 @@ export function applyAreas(src: HeightGrid, areas: Area[], blend: number, ratio 
   // roads first, leading roads before the roads that meet them (the first bed laid in a place stays),
   // then rivers, then plots, which never pave over a road; hiking paths last, over the ground as the
   // rest left it (see below)
-  const profiles = roadProfiles(ref, todo, ratio, g.cell, pins, src);
+  const profiles = roadProfiles(ref, todo, ratio, g.cell, pins, src, extra.roofs);
   if (grades) for (const [id, prof] of profiles) {
     // (a hiking path climbs with the ground where it's steeper than its grade, by design: no warning)
     const a = todo.find((x) => x.id === id); if (!a || fixedLevel(a) !== undefined || isTrail(a)) continue;
@@ -835,7 +1037,7 @@ export function applyAreas(src: HeightGrid, areas: Area[], blend: number, ratio 
   // Roads crossing rivers and lakes are carried on bridges: the road isn't laid across the span, the
   // water under it is held below the deck, and the ground under the deck is cut away (below).
   const bs = extra.bridge ?? roadBridgeDefaults(ratio);
-  const roadBridges = findRoadBridges(ref, todo, profiles, ratio, g.cell, tanB, b, bs, extra.floor ?? -Infinity);
+  const roadBridges = findRoadBridges(ref, todo, profiles, ratio, g.cell, tanB, b, bs, extra.floor ?? -Infinity, extra.placed, extra.track, extra.clashOut);
   extra.bridgesOut?.push(...roadBridges);
   const spansOf = (id: string) => roadBridges.filter((r) => r.road === id);
   const layRoad = (id: string, prof: ReturnType<typeof profiles.get> & {}) => {
@@ -848,6 +1050,7 @@ export function applyAreas(src: HeightGrid, areas: Area[], blend: number, ratio 
   // then rivers, then plots
   const allCaps: TrackPins[] = [...pinList(caps), ...roadBridges.map((r) => r.caps)];
   const water = waterLevels(ref, todo, ratio, g.cell, allCaps);
+  if (extra.heldOut && roadBridges.length) extra.heldOut.push(...riversHeld(ref, todo, ratio, g.cell, pinList(caps), roadBridges, water.rivers));
   // (main rivers before the streams that flow into them, so where they meet the main river's bed stays)
   // A river's or lake's inset is how deep its bed goes below its banks in the middle; the water
   // surface already sits its depth below them, so the bed is dished that much less below the water.
@@ -863,7 +1066,7 @@ export function applyAreas(src: HeightGrid, areas: Area[], blend: number, ratio 
     const dish = a.kind === 'water' ? Math.max(0, insetOf(a, ratio) - WATER_DROP) : 0;
     // a plot's inset sinks its bed below its level with straight sides (a recess for a building's base, say)
     const sink = a.kind === 'water' ? 0 : insetOf(a, ratio);
-    flattenPolygon(g, a, water.lakes.find((l) => l.id === a.id)?.level ?? plotLevel(ref, a, allCaps), b, tanB, span, bed, det, dish, sink, extra.floor);
+    flattenPolygon(g, a, water.lakes.find((l) => l.id === a.id)?.level ?? plotLevel(ref, a, allCaps, extra.roofs), b, tanB, span, bed, det, dish, sink, extra.floor);
   }
   // Hiking paths last: a path drapes over the ground as everything else has shaped it, never more than
   // its dig depth from it. (Laid first, a path held its bed at the old ground while a road's cut bank
@@ -871,8 +1074,11 @@ export function applyAreas(src: HeightGrid, areas: Area[], blend: number, ratio 
   // standing on a wall.) Their profiles are worked out again from the ground as it now is, still
   // meeting the roads they join.
   if (trailIds.length) {
-    const now = cloneGrid(g), trailProfiles = roadProfiles(ref, todo, ratio, g.cell, pins, now);
-    for (const id of trailIds) layRoad(id, trailProfiles.get(id) ?? profiles.get(id)!);
+    const now = cloneGrid(g), trailProfiles = roadProfiles(ref, todo, ratio, g.cell, pins, now, extra.roofs);
+    for (const id of trailIds) {
+      const tp = trailProfiles.get(id) ?? profiles.get(id)!, a = todo.find((x) => x.id === id)!;
+      layRoad(id, spansOf(id).length ? meetDecks(tp, spansOf(id), insetOf(a, ratio), roadGrade(a)) : tp);
+    }
   }
   for (const rb of roadBridges) cutUnderDeck(g, rb, tanB, extra.floor);
   // Nothing the scenery does takes the ground below the print's floor (unless it already was): beds,
@@ -927,6 +1133,42 @@ export function roadBridgeDefaults(ratio = 160): RoadBridgeSettings {
   return { deck: 3.5 * k, clearance: 3 * k, bearing: 9 * k, parapet: 1.6 * k, parapetHeight: 3 * k, span: 130 * k, pier: 16 * k, style: 'girder', girderDepth: 5 * k };
 }
 
+/** A river a road's bridge holds below its own level: the road crosses lower than the water. */
+export interface RiverHeld { river: string; riverName: string; road: string; roadName: string; /** most the water is lowered (mm) */ drop: number; /** waterfalls it no longer has */ fallsLost: number }
+
+/**
+ * Rivers that run lower than they would without the roads' bridges. Water under a deck is held below
+ * it, and a river only runs downhill, so a road crossing below the water cuts the river down from
+ * there on: its pools and waterfalls downstream are lost in a trench. Worked out against the water
+ * with the track's bridges only. Reported where it costs the river a waterfall or lowers it 15 mm or
+ * more (at 1:160; a footbridge low over a river dips it a little by design), against the first bridge
+ * the river passes under going downstream.
+ */
+function riversHeld(ref: HeightGrid, todo: Area[], ratio: number, step: number, trackCaps: TrackPins[], bridges: RoadBridge[], held: Map<string, RiverProfile>): RiverHeld[] {
+  const free = waterLevels(ref, todo, ratio, step, trackCaps).rivers, out: RiverHeld[] = [];
+  for (const [id, prof] of held) {
+    const was = free.get(id), a = todo.find((x) => x.id === id);
+    if (!was || !a || was.s.length !== prof.s.length) continue;
+    let drop = 0;
+    for (let k = 0; k < prof.s.length; k++) drop = Math.max(drop, was.z[k] - prof.z[k]);
+    const fallsLost = Math.max(0, was.falls.length - prof.falls.length);
+    if (!fallsLost && drop < 15 * (160 / ratio)) continue;
+    // the bridge it passes under first going downstream (the one that holds it down from there on)
+    const line = roadLine(a, ratio);
+    let best: RoadBridge | null = null, bestS = Infinity;
+    for (const b of bridges) for (const q of b.caps.points) {
+      const pr = projectOnPolyline(line, q[0], q[1]);
+      if (Math.sqrt(pr.d2) > b.caps.halfWidth + corridor(a, ratio).road / 2) continue;
+      const up = prof.downstream === 1 ? pr.s : polylineLength(line) - pr.s;
+      if (up < bestS) { bestS = up; best = b; }
+    }
+    if (!best) continue;
+    const roadA = todo.find((x) => x.id === best!.road);
+    out.push({ river: id, riverName: a.name, road: best.road, roadName: roadA?.name ?? best.name, drop, fallsLost });
+  }
+  return out;
+}
+
 /** A road carried over water on a printed deck. */
 export interface RoadBridge {
   road: string;
@@ -952,54 +1194,103 @@ export interface RoadBridge {
   caps: TrackPins;
 }
 
+/** The open track (and the track's bridges) a road's bridge must keep off, and the height trains need above the formation. */
+export interface TrackClear { pins: TrackPins[]; gauge: number }
+
+/** A road's bridge that can't keep off the track: its water runs right by the track bed. */
+export interface BridgeClash { road: string; roadName: string; /** where along the road (the middle of the water it crosses) */ s: number; at: Vec2; /** a bridge the user placed */ placed: boolean }
+
+/**
+ * Stations (mm along the road, `a0`..`a1` every cell) where a deck `half` wide would sit on the track
+ * bed: within the bed's half-width plus the deck's of a track point, with its underside (`under`)
+ * lower than the trains need there.
+ */
+function clashesAlong(along: (t: number) => Vec2, a0: number, a1: number, under: (t: number) => number, half: number, track: TrackClear, cell: number): number[] {
+  const out: number[] = [], step = Math.max(0.5, cell);
+  const n = Math.max(1, Math.ceil((a1 - a0) / step));
+  const pts = Array.from({ length: n + 1 }, (_, i) => a0 + ((a1 - a0) * i) / n);
+  const xy = pts.map(along);
+  let x0 = Infinity, x1 = -Infinity, y0 = Infinity, y1 = -Infinity;
+  for (const [x, y] of xy) { x0 = Math.min(x0, x); x1 = Math.max(x1, x); y0 = Math.min(y0, y); y1 = Math.max(y1, y); }
+  for (const P of track.pins) {
+    const r = P.halfWidth + half;
+    for (let k = 0; k < P.points.length; k++) {
+      const [px, py] = P.points[k];
+      if (px < x0 - r || px > x1 + r || py < y0 - r || py > y1 + r) continue;
+      const need = pinAt(P, k) + track.gauge;
+      for (let i = 0; i < pts.length; i++) {
+        if (Math.hypot(xy[i][0] - px, xy[i][1] - py) < r && under(pts[i]) < need) out.push(pts[i]);
+      }
+    }
+  }
+  return [...new Set(out)].sort((u, v) => u - v);
+}
+
 /**
  * Where each road crosses a river or lake: the stretch over the water, plus a run-up at each end long
  * enough for the bank under the deck to reach down to the water, merged across short gaps.
  */
-function findRoadBridges(ref: HeightGrid, areas: Area[], profiles: Map<string, { s: number[]; z: number[]; notch?: number[] }>, ratio: number, cell: number, tanB: number, blend: number, bs: RoadBridgeSettings, floor = -Infinity): RoadBridge[] {
-  const rivers = areas.filter((a) => isRiver(a) && a.pts.length >= 2).map((a) => ({ line: roadLine(a, ratio), half: corridor(a, ratio).road / 2 }));
-  const lakes = areas.filter((a) => a.kind === 'water' && a.shape === 'polygon' && a.pts.length >= 3).map((a) => areaPath(a));
-  if (!rivers.length && !lakes.length) return [];
-  const wetAt = (x: number, y: number) => lakes.some((pl) => inside(pl, x, y)) || rivers.some((r) => { const pr = projectOnPolyline(r.line, x, y); return pr.beyond <= 0 && Math.abs(pr.lateral) <= r.half; });
+function findRoadBridges(ref: HeightGrid, areas: Area[], profiles: Map<string, { s: number[]; z: number[]; notch?: number[] }>, ratio: number, cell: number, tanB: number, blend: number, bs: RoadBridgeSettings, floor = -Infinity, placed: BridgeObject[] = [], track?: TrackClear, clashes?: BridgeClash[]): RoadBridge[] {
+  const wetAt = waterTest(areas, ratio);
+  if (!wetAt && !placed.length) return [];
   const out: RoadBridge[] = [];
   for (const a of areas) {
     const prof = profiles.get(a.id);
     if (!prof || !isRoad(a)) continue;
     const line = roadLine(a, ratio), c = corridor(a, ratio), sink = insetOf(a, ratio), along = pointAlong(line);
     const half = Math.max(c.left, c.right);
-    // a station is over water when any point across the road there is
-    const wet = prof.s.map((t) => {
-      const [x, y] = along(t), q = along(Math.min(prof.s[prof.s.length - 1], t + 1));
-      const dx = q[0] - x, dy = q[1] - y, L = Math.hypot(dx, dy) || 1, nx = -dy / L, ny = dx / L;
-      return [-c.right, 0, c.left].some((o) => wetAt(x + nx * o, y + ny * o));
-    });
-    if (!wet.some(Boolean)) continue;
-    const style: BridgeStyle = a.bridgeStyle ?? bs.style ?? 'girder';
-    const depth = style === 'girder' ? bs.girderDepth ?? 0 : 0;
-    const abut = half * 0.5 + (bs.deck + depth + bs.clearance + sink) / Math.max(tanB, 0.1) + blend / 2 + cell;
-    // spans: wet runs grown by the run-up, joined where they come close
-    const runs: [number, number][] = [];
-    for (let k = 0; k < wet.length; k++) {
-      if (!wet[k]) continue;
-      let e = k; while (e + 1 < wet.length && wet[e + 1]) e++;
-      const s0 = Math.max(0, prof.s[k] - abut), s1 = Math.min(prof.s[prof.s.length - 1], prof.s[e] + abut);
-      const last = runs[runs.length - 1];
-      if (last && s0 - last[1] < 2 * abut) last[1] = s1; else runs.push([s0, s1]);
-      k = e;
-    }
+    const runs = bridgeSpans(a, line, prof.s, wetAt, ratio, bs, tanB, blend, cell, placed);
+    if (!runs.length) continue;
     const L = prof.s[prof.s.length - 1];
-    for (const [s0, s1] of runs) {
-      const a0 = Math.max(0, s0 - bs.bearing), a1 = Math.min(L, s1 + bs.bearing);
+    for (const run of runs) {
+      const { own, w0, w1 } = run;
+      let { s0, s1 } = run;
+      const style: BridgeStyle = own?.style ?? a.bridgeStyle ?? bs.style ?? 'girder';
+      const depth = style === 'girder' ? bs.girderDepth ?? 0 : 0;
+      // The deck is a straight ramp between the road's heights at its two ends (bearings included),
+      // instead of dipping with the road's profile (a path draped over the ground would sag its deck
+      // into the gorge it crosses).
+      // (e0..e1: how far the deck line may reach, its bearings shortened to keep it off the track)
+      let e0 = -Infinity, e1 = Infinity;
+      const deckOf = (u0: number, u1: number) => {
+        const a0 = Math.max(0, u0 - bs.bearing, e0), a1 = Math.min(L, u1 + bs.bearing, e1), z0 = interp(prof, a0), z1 = interp(prof, a1);
+        return { a0, a1, at: (t: number) => z0 + ((z1 - z0) * (t - a0)) / Math.max(1e-6, a1 - a0) - sink };
+      };
+      // Keep the deck off the track: where its run-up reaches the track bed (a road coming off the
+      // bridge onto a level crossing, say) the run-up is cut short, so the deck rests on the ground
+      // before the track instead of its girders sitting in the ballast; its bearing may shorten to half
+      // its length. A deck high enough to clear the trains passes over. Where the water itself runs by
+      // the track, with no room for that, the bridge is left over the water and reported.
+      if (track) {
+        const minBearing = bs.bearing / 2;
+        for (let pass = 0; pass < 3; pass++) {
+          const d = deckOf(s0, s1), hits = clashesAlong(along, d.a0, d.a1, (t) => d.at(t) - bs.deck - depth, half, track, cell);
+          if (!hits.length) break;
+          const after = hits.filter((t) => t > w1), before = hits.filter((t) => t < w0);
+          if (after.length) { e1 = Math.min(e1, Math.min(...after) - cell); s1 = Math.max(w1, Math.min(s1, e1 - bs.bearing)); }
+          if (before.length) { e0 = Math.max(e0, Math.max(...before) + cell); s0 = Math.min(w0, Math.max(s0, e0 + bs.bearing)); }
+          const stuck = hits.some((t) => t >= w0 && t <= w1) || e1 < w1 + minBearing || e0 > w0 - minBearing;
+          if (stuck || pass === 2) {
+            e1 = Math.max(e1, w1 + minBearing); e0 = Math.min(e0, w0 - minBearing);
+            if (clashes && !clashes.some((c) => c.road === a.id && Math.abs(c.s - (w0 + w1) / 2) < 1)) {
+              const mid = (w0 + w1) / 2, t = hits.reduce((m, h) => Math.abs(h - mid) < Math.abs(m - mid) ? h : m);
+              clashes.push({ road: a.id, roadName: a.name, s: mid, at: along(t), placed: !!own });
+            }
+            break;
+          }
+        }
+      }
+      const { a0, a1, at: deckAt } = deckOf(s0, s1);
       const n = Math.max(2, Math.ceil((a1 - a0) / Math.max(1, cell)) + 1);
       const ss = Array.from({ length: n }, (_, i) => a0 + ((a1 - a0) * i) / (n - 1));
-      const top = ss.map((t) => interp(prof, t) - sink);
+      const top = ss.map(deckAt);
       const spanPts = ss.filter((t) => t >= s0 && t <= s1).map((t) => along(t));
       // piers: evenly spaced along a span longer than the longest span allowed
       const piers: RoadBridge['piers'] = [];
       const nPiers = Math.ceil((s1 - s0) / Math.max(20, bs.span));
       for (let k = 1; k < nPiers; k++) {
         const t = s0 + ((s1 - s0) * k) / nPiers, [x, y] = along(t), q = along(Math.min(L, t + 1)), p0 = along(Math.max(0, t - 1));
-        piers.push({ at: t - a0, x, y, h: (Math.atan2(q[1] - p0[1], q[0] - p0[0]) * 180) / Math.PI, top: interp(prof, t) - sink });
+        piers.push({ at: t - a0, x, y, h: (Math.atan2(q[1] - p0[1], q[0] - p0[0]) * 180) / Math.PI, top: deckAt(t) });
       }
       out.push({
         road: a.id, name: a.name, s0, s1, start: a0, line: ss.map((t) => along(t)), top, left: c.left, right: c.right,
@@ -1009,6 +1300,187 @@ function findRoadBridges(ref: HeightGrid, areas: Area[], profiles: Map<string, {
     }
   }
   return out;
+}
+
+/**
+ * A hiking path's profile meeting its bridges: the path is worked out again from the ground as the
+ * rest of the scenery left it (lower beside a river's cut bed, say), while its decks were set from
+ * the ground before. Over each deck (bearings included) the path takes the deck's height, and either
+ * side it ramps back to its own profile at its grade (`grade`, as a fraction), at least over a bearing's
+ * length. Those stations are marked in `notch`, so the path is laid at that height exactly instead of
+ * within its dig depth of the ground: a built-up approach onto the bridge, not a step.
+ */
+function meetDecks(prof: { s: number[]; z: number[]; notch?: number[] }, rbs: RoadBridge[], sink: number, grade: number): { s: number[]; z: number[]; notch?: number[] } {
+  const z = prof.z.slice(), notch = prof.notch ? prof.notch.slice() : prof.z.map(() => 0);
+  const g = Math.max(0.02, grade);
+  for (const rb of rbs) {
+    const cum = [0];
+    for (let k = 1; k < rb.line.length; k++) cum.push(cum[k - 1] + Math.hypot(rb.line[k][0] - rb.line[k - 1][0], rb.line[k][1] - rb.line[k - 1][1]));
+    const a0 = rb.start, a1 = rb.start + cum[cum.length - 1];
+    const deck = (t: number) => interp({ s: cum, z: rb.top }, Math.max(0, Math.min(cum[cum.length - 1], t - a0))) + sink;
+    const e0 = deck(a0), e1 = deck(a1);
+    // how far out each ramp runs: until the path's own profile is within its grade of the deck's end
+    const reach = (end: number, zEnd: number, dir: 1 | -1) => {
+      let r = 2 * (rb.s0 - rb.start) || 10;
+      for (let k = 0; k < prof.s.length; k++) {
+        const d = (prof.s[k] - end) * dir;
+        if (d > 0 && Math.abs(prof.z[k] - zEnd) > g * d) r = Math.max(r, d + 1);
+      }
+      return Math.min(r, 400);
+    };
+    const r0 = reach(a0, e0, -1), r1 = reach(a1, e1, 1);
+    prof.s.forEach((t, k) => {
+      if (t >= a0 && t <= a1) { z[k] = deck(t); notch[k] = Math.max(notch[k], 1); return; }
+      const before = t < a0, d = before ? a0 - t : t - a1, r = before ? r0 : r1, e = before ? e0 : e1;
+      if (d >= r) return;
+      // held within the grade of the deck's end, easing into the path's own profile
+      const lim = g * d, w = smoothstep(d / r);
+      z[k] = (1 - w) * (e + Math.max(-lim, Math.min(lim, prof.z[k] - e))) + w * prof.z[k];
+      notch[k] = Math.max(notch[k], 1);
+    });
+  }
+  return { s: prof.s, z, notch };
+}
+
+/** Whether a point is over a river or lake (null when there's no water at all). */
+export function waterTest(areas: Area[], ratio: number): ((x: number, y: number) => boolean) | null {
+  const rivers = areas.filter((a) => isRiver(a) && a.pts.length >= 2).map((a) => ({ line: roadLine(a, ratio), half: corridor(a, ratio).road / 2 }));
+  const lakes = areas.filter((a) => a.kind === 'water' && a.shape === 'polygon' && a.pts.length >= 3).map((a) => areaPath(a));
+  if (!rivers.length && !lakes.length) return null;
+  return (x, y) => lakes.some((pl) => inside(pl, x, y)) || rivers.some((r) => { const pr = projectOnPolyline(r.line, x, y); return pr.beyond <= 0 && Math.abs(pr.lateral) <= r.half; });
+}
+
+/** <= 1 inside a placed bridge's rectangle (as insideBridge in fit.ts). */
+function inPlaced(b: BridgeObject, x: number, y: number): number {
+  const c = Math.cos((b.rot * Math.PI) / 180), s = Math.sin((b.rot * Math.PI) / 180), dx = x - b.x, dy = y - b.y;
+  return Math.max(Math.abs(dx * c + dy * s) / (b.length / 2), Math.abs(-dx * s + dy * c) / (b.width / 2));
+}
+
+/**
+ * The spans a road's bridges cover (distance along `line` at the stations `s`): each stretch over
+ * water (a station is over water when any point across the road there is), grown by the run-up the
+ * bank under the deck needs to reach down to the water, and each stretch of the road inside a bridge
+ * placed on it (`placed`, those whose `road` is this one), joined where they come close. `own`: the
+ * placed bridge a span includes, if any.
+ */
+function bridgeSpans(a: Area, line: Vec2[], s: number[], wetAt: ((x: number, y: number) => boolean) | null, ratio: number, bs: RoadBridgeSettings, tanB: number, blend: number, cell: number, placed: BridgeObject[] = []): { s0: number; s1: number; w0: number; w1: number; own?: BridgeObject }[] {
+  const mine = placed.filter((b) => b.road === a.id);
+  if (!wetAt && !mine.length) return [];
+  const c = corridor(a, ratio), along = pointAlong(line), end = s[s.length - 1];
+  const wet = wetAt ? s.map((t) => {
+    const [x, y] = along(t), q = along(Math.min(end, t + 1));
+    const dx = q[0] - x, dy = q[1] - y, L = Math.hypot(dx, dy) || 1, nx = -dy / L, ny = dx / L;
+    return [-c.right, 0, c.left].some((o) => wetAt(x + nx * o, y + ny * o));
+  }) : s.map(() => false);
+  const ownAt = mine.length ? s.map((t) => { const [x, y] = along(t); return mine.find((b) => inPlaced(b, x, y) <= 1); }) : [];
+  if (!wet.some(Boolean) && !ownAt.some(Boolean)) return [];
+  const style: BridgeStyle = a.bridgeStyle ?? bs.style ?? 'girder';
+  const depth = style === 'girder' ? bs.girderDepth ?? 0 : 0;
+  const abut = Math.max(c.left, c.right) * 0.5 + (bs.deck + depth + bs.clearance + insetOf(a, ratio)) / Math.max(tanB, 0.1) + blend / 2 + cell;
+  const runs: { s0: number; s1: number; w0: number; w1: number; own?: BridgeObject }[] = [];
+  // (w0..w1: the stretch the deck must cover, the water or a placed bridge's own span; the run-ups beyond may give way)
+  const add = (s0: number, s1: number, w0: number, w1: number, own?: BridgeObject) => {
+    // (a placed bridge's own span isn't grown: it's as long as the user made it)
+    runs.push({ s0, s1, w0, w1, own });
+  };
+  for (let k = 0; k < wet.length; k++) {
+    if (!wet[k]) continue;
+    let e = k; while (e + 1 < wet.length && wet[e + 1]) e++;
+    add(Math.max(0, s[k] - abut), Math.min(end, s[e] + abut), s[k], s[e]);
+    k = e;
+  }
+  for (let k = 0; k < ownAt.length; k++) {
+    const b = ownAt[k];
+    if (!b) continue;
+    let e = k; while (e + 1 < ownAt.length && ownAt[e + 1] === b) e++;
+    if (e > k) add(s[k], s[e], s[k], s[e], b);
+    k = e;
+  }
+  // joined where they overlap or come close (wet stretches within two run-ups of each other)
+  runs.sort((u, v) => u.s0 - v.s0);
+  const out: typeof runs = [];
+  for (const r of runs) {
+    const last = out[out.length - 1];
+    if (last && r.s0 - last.s1 < (last.own || r.own ? 0 : 2 * abut)) { last.s1 = Math.max(last.s1, r.s1); last.w0 = Math.min(last.w0, r.w0); last.w1 = Math.max(last.w1, r.w1); last.own = last.own ?? r.own; } else out.push({ ...r });
+  }
+  return out;
+}
+
+/** What the straight stretches over water are worked out from: the bridge sizes, bank angle and blend, and the finest fit cell. */
+export interface StraightSettings { bridge: RoadBridgeSettings; bankAngle: number; blend: number; cell: number }
+
+/**
+ * Where a road or path must run straight so that its bridges don't curve: each bridge's deck (its
+ * span over the water and run-up, plus the bearings) and a turning circle beyond it at each end to
+ * ease into the straight. Pairs of points on the road's line as it would otherwise run (see
+ * Area.straight). The straight line can meet more water than the curve did, so it's checked on the
+ * straightened line and grown until every deck lies on a straight stretch.
+ */
+export function straightCrossings(a: Area, areas: Area[], ratio: number, o: StraightSettings, placed: BridgeObject[] = []): [Vec2, Vec2][] {
+  if (!isRoad(a) || a.pts.length < 2) return [];
+  const wetAt = waterTest(areas, ratio);
+  placed = placed.filter((b) => b.road === a.id);
+  if (!wetAt && !placed.length) return [];
+  const base = roadLine({ ...a, straight: undefined }, ratio), Lb = polylineLength(base);
+  if (base.length < 3) return []; // already straight
+  const tanB = Math.tan((Math.min(80, Math.max(10, o.bankAngle)) * Math.PI) / 180);
+  const blend = Math.max(o.blend, 2 * o.cell), bs = o.bridge;
+  const stations = (L: number) => { const n = Math.max(2, Math.ceil(L) + 1); return Array.from({ length: n }, (_, i) => (L * i) / (n - 1)); };
+  const reach = bs.bearing + 1.5 * turnRadius(a, ratio) + 2 * o.cell;
+  // straight stretches, as distances along the base line
+  let want: [number, number][] = bridgeSpans(a, base, stations(Lb), wetAt, ratio, bs, tanB, blend, o.cell, placed).map(({ s0, s1 }) => [Math.max(0, s0 - reach), Math.min(Lb, s1 + reach)]);
+  if (!want.length) return [];
+  const atBase = pointAlong(base);
+  const merge = (iv: [number, number][]) => {
+    iv.sort((u, v) => u[0] - v[0]);
+    const m: [number, number][] = [];
+    for (const c of iv) { const last = m[m.length - 1]; if (last && c[0] <= last[1]) last[1] = Math.max(last[1], c[1]); else m.push([c[0], c[1]]); }
+    return m;
+  };
+  const pairsOf = (iv: [number, number][]) => iv.map(([s0, s1]) => [atBase(s0), atBase(s1)] as [Vec2, Vec2]);
+  for (let it = 0; it < 6; it++) {
+    want = merge(want);
+    const pairs = pairsOf(want);
+    const line = roadLine({ ...a, straight: pairs }, ratio), L = polylineLength(line), along = pointAlong(line);
+    // every deck (span plus bearings) on the straightened line must be straight, with room to spare
+    let grown = false;
+    for (const { s0, s1 } of bridgeSpans(a, line, stations(L), wetAt, ratio, bs, tanB, blend, o.cell, placed)) {
+      const a0 = Math.max(0, s0 - bs.bearing - o.cell), a1 = Math.min(L, s1 + bs.bearing + o.cell);
+      const p0 = along(a0), p1 = along(a1), dx = p1[0] - p0[0], dy = p1[1] - p0[1], len = Math.hypot(dx, dy) || 1;
+      let off = 0;
+      for (let t = a0; t <= a1; t += 1) { const q = along(t); off = Math.max(off, Math.abs(((q[0] - p0[0]) * dy - (q[1] - p0[1]) * dx) / len)); }
+      if (off < 0.05) continue;
+      // grow the stretch (in the base line's terms) to cover this deck and the easing beyond it
+      const e0 = along(Math.max(0, a0 - reach + bs.bearing)), e1 = along(Math.min(L, a1 + reach - bs.bearing));
+      const b0 = projectOnPolyline(base, e0[0], e0[1]).s, b1 = projectOnPolyline(base, e1[0], e1[1]).s;
+      want.push([Math.max(0, Math.min(b0, b1) - 2), Math.min(Lb, Math.max(b0, b1) + 2)]);
+      grown = true;
+    }
+    if (!grown) return pairs;
+  }
+  return pairsOf(merge(want));
+}
+
+const straightKeys = new Map<string, string>();
+
+/**
+ * Work out the straight stretches over water of every road and path (Area.straight) whose line,
+ * water or bridge settings changed, and clear them where a road no longer crosses water. Changes the
+ * areas in place (run after the switchback routes, which they straighten); true if any changed.
+ */
+export function updateStraights(areas: Area[], ratio: number, o: StraightSettings, placed: BridgeObject[] = []): boolean {
+  let changed = false;
+  const water = JSON.stringify(areas.filter((a) => isRiver(a) || (a.kind === 'water' && a.shape === 'polygon')).map((a) => [a.pts, a.handles ?? null, !!a.curve, a.width]));
+  for (const a of areas) {
+    if (!isRoad(a)) continue;
+    const key = JSON.stringify([a.kind, a.pts, a.handles ?? null, !!a.curve, a.switchbacks ? a.route ?? null : null, a.width, a.lanes, a.sidewalks, a.sidewalkWidth, a.bridgeStyle, a.inset, a.flattenMode, ratio, o, water, placed.filter((b) => b.road === a.id)]);
+    if (straightKeys.get(a.id) === key) continue;
+    straightKeys.set(a.id, key);
+    const next = straightCrossings(a, areas, ratio, o, placed);
+    const val = next.length ? next : undefined;
+    if (JSON.stringify(val ?? null) !== JSON.stringify(a.straight ?? null)) { a.straight = val; changed = true; }
+  }
+  return changed;
 }
 
 /**
@@ -1048,7 +1520,7 @@ function cutUnderDeck(g: HeightGrid, rb: RoadBridge, tanB: number, floor = -Infi
  * two surfaces meet exactly and drawing a road never reshapes the ones it meets. Roads are worked out
  * leaders first; if two roads lead each other (a loop of T-junctions) the loop is cut.
  */
-export function roadProfiles(ref: HeightGrid, areas: Area[], ratio: number, cell: number, pins?: Pins, trailRef: HeightGrid = ref): Map<string, { s: number[]; z: number[]; notch?: number[] }> {
+export function roadProfiles(ref: HeightGrid, areas: Area[], ratio: number, cell: number, pins?: Pins, trailRef: HeightGrid = ref, roofs?: Roofs): Map<string, { s: number[]; z: number[]; notch?: number[] }> {
   const step = Math.max(1, cell);
   const roads = areas.filter((a) => isRoad(a) && a.pts.length >= 2);
   const base = pins ? (Array.isArray(pins) ? pins : [pins]) : [];
@@ -1067,7 +1539,7 @@ export function roadProfiles(ref: HeightGrid, areas: Area[], ratio: number, cell
   // presents (its top, for a raised platform), and the road ramps to it within its grade. A road that
   // can't make it within its grade is flagged like one meeting the track.
   const plots = areas.filter((p) => p.shape === 'polygon' && p.flatten && p.kind !== 'water' && !isLandform(p) && p.pts.length >= 3)
-    .map((p) => { const poly = areaPath(p); return { poly, box: bounds(poly), level: plotLevel(ref, p) - Math.min(0, insetOf(p, ratio)) }; });
+    .map((p) => { const poly = areaPath(p); return { poly, box: bounds(poly), level: plotLevel(ref, p, undefined, roofs) - Math.min(0, insetOf(p, ratio)) }; });
   const plotPins = (a: Area): TrackPins[] => {
     if (!plots.length) return [];
     const line = roadLine(a, ratio), c = corridor(a, ratio), half = isTrail(a) ? trailMaxHalf(a, ratio) : Math.max(c.left, c.right);
@@ -1101,7 +1573,7 @@ export function roadProfiles(ref: HeightGrid, areas: Area[], ratio: number, cell
       }
     }
     // (hiking paths follow the ground as it is now, mountains raised over tunnels included)
-    const prof = roadProfile(isTrail(a) ? trailRef : ref, a, step, [...base, ...extra], plotPins(a));
+    const prof = roadProfile(isTrail(a) ? trailRef : ref, a, step, [...base, ...extra], plotPins(a), roofs);
     busy.delete(id);
     out.set(id, prof);
     return prof;

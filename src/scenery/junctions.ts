@@ -53,7 +53,8 @@ let cache: { key: string; value: Junction[] } | null = null;
 /** All junctions between the roads among `areas`. */
 export function roadJunctions(areas: Area[], ratio = 160): Junction[] {
   const roads = areas.filter((a) => isRoad(a) && a.pts.length >= 2);
-  const key = `${ratio}:${JSON.stringify(roads.map((a) => [a.id, a.pts, a.handles ?? null, a.curve ?? false, a.width, a.sidewalks, a.sidewalkWidth, a.lanes]))}`;
+  // (everything the centre line depends on: a wound route and straight stretches over water too)
+  const key = `${ratio}:${JSON.stringify(roads.map((a) => [a.id, a.pts, a.handles ?? null, a.curve ?? false, a.width, a.sidewalks, a.sidewalkWidth, a.lanes, a.switchbacks ? a.route ?? null : null, a.straight ?? null]))}`;
   if (cache?.key === key) return cache.value;
   const lines = roads.map((a) => roadLine(a, ratio));
   const lens = lines.map(polylineLength);
@@ -92,6 +93,47 @@ export function roadJunctions(areas: Area[], ratio = 160): Junction[] {
         out.push({ kind: 'cross', at: x, roads: [roads[i].id, roads[j].id], radius }); found.push(x);
       }
     }
+    // Near misses: where one centre line runs onto the other road's paving without quite crossing
+    // (a wound switchback grazing a road, a line drawn a hair short), the beds overlap all the same,
+    // so the closest point of each such run counts as a junction: a tee where it's at an end, else a cross.
+    const tol = Math.min(half[i], half[j]);
+    let best: { d: number; k: number; q: Vec2 } | null = null, pts: Vec2[] = [];
+    const flush = () => {
+      if (!best) return;
+      const p = pts[best.k], q = best.q, at: Vec2 = [(p[0] + q[0]) / 2, (p[1] + q[1]) / 2];
+      best = null;
+      if (found.some((f) => near(f, at, radius * 2))) return;
+      const atEndA = ends(A).some((e) => near(e, p, JOIN_TOL * 2)), atEndB = ends(B).some((e) => near(e, q, JOIN_TOL * 2));
+      if (atEndA && atEndB) out.push({ kind: 'join', at, roads: [roads[i].id, roads[j].id], radius });
+      else if (atEndA || atEndB) out.push({ kind: 'tee', at, roads: [roads[i].id, roads[j].id], main: roads[atEndA ? j : i].id, radius });
+      else out.push({ kind: 'cross', at, roads: [roads[i].id, roads[j].id], radius });
+      found.push(at);
+    };
+    const pad = (c: Chunk) => [c.x0 - tol, c.x1 + tol, c.y0 - tol, c.y1 + tol];
+    const near2 = cb.map(pad);
+    // (A stepped along every millimetre: a straight road has only its two ends for vertices)
+    pts = [A[0]];
+    for (let k = 1; k < A.length; k++) {
+      const a = A[k - 1], b = A[k], n = Math.max(1, Math.ceil(Math.hypot(b[0] - a[0], b[1] - a[1])));
+      for (let m = 1; m <= n; m++) pts.push([a[0] + (b[0] - a[0]) * m / n, a[1] + (b[1] - a[1]) * m / n]);
+    }
+    for (let k = 0; k < pts.length; k++) {
+      const p = pts[k];
+      let d = Infinity, q: Vec2 = p;
+      for (let c = 0; c < cb.length; c++) {
+        const bx = near2[c];
+        if (p[0] < bx[0] || p[0] > bx[1] || p[1] < bx[2] || p[1] > bx[3]) continue;
+        for (const s of cb[c].segs) {
+          const vx = s.b[0] - s.a[0], vy = s.b[1] - s.a[1], l2 = vx * vx + vy * vy;
+          const t = l2 > 0 ? Math.max(0, Math.min(1, ((p[0] - s.a[0]) * vx + (p[1] - s.a[1]) * vy) / l2)) : 0;
+          const x: Vec2 = [s.a[0] + vx * t, s.a[1] + vy * t], dd = Math.hypot(p[0] - x[0], p[1] - x[1]);
+          if (dd < d) { d = dd; q = x; }
+        }
+      }
+      if (d < tol) { if (!best || d < best.d) best = { d, k, q }; }
+      else flush();
+    }
+    flush();
   }
   cache = { key, value: out };
   return out;

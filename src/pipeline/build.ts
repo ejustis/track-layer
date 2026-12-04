@@ -68,7 +68,7 @@ export interface Part {
 export interface BuildOutput {
   parts: Part[];
   tiling: Tiling;
-  fit: Pick<FitResult, 'runs' | 'levels' | 'samples' | 'centrelines' | 'tunnelLines' | 'bridgeLines' | 'bridges' | 'roadGrades' | 'roadBridges' | 'rise' | 'riseGrid'>;
+  fit: Pick<FitResult, 'runs' | 'levels' | 'samples' | 'centrelines' | 'tunnelLines' | 'bridgeLines' | 'bridges' | 'roadGrades' | 'riversHeld' | 'bridgeClashes' | 'roadBridges' | 'rise' | 'riseGrid'>;
   fittedGrid: HeightGrid;
   joints: JointFeature[];
   fixings: FixingFeature[];
@@ -281,7 +281,7 @@ export async function buildParts(wasm: ManifoldToplevel, input: BuildInput, prog
     const crosses = tiling.xs.slice(1, -1).some((x) => x > mi.b.min[0] && x < mi.b.max[0]) || tiling.ys.slice(1, -1).some((y) => y > mi.b.min[1] && y < mi.b.max[1]);
     if (crosses && !mi.m.separate) warnings.push(`Model "${mi.m.name}" crosses a tile seam (move it, or set it to print as a separate part)`);
   }
-  const fitOut = { runs: fit.runs, levels: lv, samples: fit.samples, centrelines: fit.centrelines, tunnelLines: fit.tunnelLines, bridgeLines: fit.bridgeLines, bridges: fit.bridges, roadGrades: fit.roadGrades, roadBridges: fit.roadBridges, rise: fit.rise, riseGrid: fit.riseGrid };
+  const fitOut = { runs: fit.runs, levels: lv, samples: fit.samples, centrelines: fit.centrelines, tunnelLines: fit.tunnelLines, bridgeLines: fit.bridgeLines, bridges: fit.bridges, roadGrades: fit.roadGrades, riversHeld: fit.riversHeld, bridgeClashes: fit.bridgeClashes, roadBridges: fit.roadBridges, rise: fit.rise, riseGrid: fit.riseGrid };
   if (input.previewOnly) {
     return { parts: [], tiling, fit: fitOut, fittedGrid: grid, joints: [], fixings: [], hardware: [], lidTiles: [], separateModels: [], warnings };
   }

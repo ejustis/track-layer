@@ -5,6 +5,8 @@ import { buildChain, Move } from '../track/solver';
 import { newArea, Area, AreaKind, primitiveOutline } from '../scenery/areas';
 import { desertNoise } from '../terrain/noise';
 import { updateRoutes } from '../scenery/switchbacks';
+import { updateStraights } from '../scenery/flatten';
+import { straightSettings } from '../terrain/fit';
 import { projectBoard, projectTerrain } from './derive';
 import type { Vec2, Pose } from '../core';
 
@@ -171,13 +173,18 @@ function arizona(): Project {
     area('trail', 'Rim trail', [[1230, 722], [1235, 790], [1240, 845]], r, { curve: undefined, switchbacks: true }),
   ];
   // (the app re-winds it when it opens; worked out here too so the project is complete on its own)
-  updateRoutes(p.areas, projectTerrain(p, new Map(), projectBoard(p), 2), r, 'demo');
+  updateRoutes(p.areas, projectTerrain(p, new Map(), projectBoard(p), 2), r, 'demo', p.bridges);
   return p;
 }
 
+/** Roads and paths run straight over water (the app does this when it opens a project too; done here so the project is complete on its own). */
+function straight(make: () => Project): () => Project {
+  return () => { const p = make(), cat = getCatalog(p.scale); updateStraights(p.areas, cat.ratio, straightSettings(cat, p.fit), p.bridges); return p; };
+}
+
 export const DEMOS: Demo[] = [
-  { id: 'river-valley', name: 'River valley', scale: 'N', blurb: 'An N-scale oval in rolling country. A river winds through the valley; the track crosses it on a timber trestle and a truss bridge, and a farm lane crosses it on a girder road bridge and a woodland path on a footbridge. The track climbs gently with the ground. There is a mill pond, woods, a farm and a level crossing.', make: riverValley },
-  { id: 'mountain-viaduct', name: 'Mountain viaduct', scale: 'N', blurb: 'An N-scale mountain line: a tunnel through one end, a long stone viaduct of arches over a gorge stream, and a beck that tumbles over a waterfall into a tarn, and a walking path up the gorge.', make: mountainViaduct },
-  { id: 'painted-desert', name: 'Painted Desert (Arizona)', scale: 'N', blurb: 'An N-scale oval in red-rock desert: a flat basin cut by dry washes under the rim of a plateau, with mesas and buttes like Monument Valley. The track tunnels through a butte, and a river drops off the rim over a waterfall and crosses the line on a timber trestle and a truss bridge. Route 66 runs past a trading post.', make: arizona },
-  { id: 'riverside-town', name: 'Riverside town', scale: 'HO', blurb: 'A large HO oval beside a broad river (crossed twice on truss bridges), with a small town of streets, sidewalks and buildings inside the loop.', make: riversideTown },
+  { id: 'river-valley', name: 'River valley', scale: 'N', blurb: 'An N-scale oval in rolling country. A river winds through the valley; the track crosses it on a timber trestle and a truss bridge, and a farm lane crosses it on a girder road bridge and a woodland path on a footbridge. The track climbs gently with the ground. There is a mill pond, woods, a farm and a level crossing.', make: straight(riverValley) },
+  { id: 'mountain-viaduct', name: 'Mountain viaduct', scale: 'N', blurb: 'An N-scale mountain line: a tunnel through one end, a long stone viaduct of arches over a gorge stream, and a beck that tumbles over a waterfall into a tarn, and a walking path up the gorge.', make: straight(mountainViaduct) },
+  { id: 'painted-desert', name: 'Painted Desert (Arizona)', scale: 'N', blurb: 'An N-scale oval in red-rock desert: a flat basin cut by dry washes under the rim of a plateau, with mesas and buttes like Monument Valley. The track tunnels through a butte, and a river drops off the rim over a waterfall and crosses the line on a timber trestle and a truss bridge. Route 66 runs past a trading post.', make: straight(arizona) },
+  { id: 'riverside-town', name: 'Riverside town', scale: 'HO', blurb: 'A large HO oval beside a broad river (crossed twice on truss bridges), with a small town of streets, sidewalks and buildings inside the loop.', make: straight(riversideTown) },
 ];
