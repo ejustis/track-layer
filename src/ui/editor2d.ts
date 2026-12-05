@@ -89,6 +89,17 @@ export class Editor2D {
     this.cx = w / 2; this.cy = l / 2; this.fitted = true; this.userMoved = false;
   }
 
+  /** Centre the plan on a stretch of the board (min and max corners, mm), zoomed so it fills about half the view. */
+  zoomTo(min: Vec2, max: Vec2) {
+    const W = this.canvas.width, H = this.canvas.height;
+    if (W < 50 || H < 50) return;
+    const w = Math.max(60, max[0] - min[0]), l = Math.max(60, max[1] - min[1]);
+    this.scale = Math.min(W / (w * 2), H / (l * 2));
+    this.cx = (min[0] + max[0]) / 2; this.cy = (min[1] + max[1]) / 2;
+    this.fitted = true; this.userMoved = true;
+    this.draw();
+  }
+
   toScreen(p: Vec2): Vec2 { return [(p[0] - this.cx) * this.scale + this.canvas.width / 2, (this.cy - p[1]) * this.scale + this.canvas.height / 2]; }
   toWorld(s: Vec2): Vec2 { return [(s[0] - this.canvas.width / 2) / this.scale + this.cx, this.cy - (s[1] - this.canvas.height / 2) / this.scale]; }
   private evPt(e: PointerEvent | WheelEvent): Vec2 { const r = this.canvas.getBoundingClientRect(); const d = window.devicePixelRatio || 1; return [(e.clientX - r.left) * d, (e.clientY - r.top) * d]; }

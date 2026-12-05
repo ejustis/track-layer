@@ -142,6 +142,21 @@ export class View3D {
   }
   private framed = false;
 
+  /**
+   * Turn the camera to a stretch of the board (min and max corners, mm): looking at its middle from the
+   * same direction as now, near enough that it fills about half the view.
+   */
+  focusOn(min: Vec2, max: Vec2) {
+    const grid = this.app.build?.fittedGrid ?? this.app.preview?.fittedGrid ?? this.app.terrain;
+    const cx = (min[0] + max[0]) / 2, cy = (min[1] + max[1]) / 2, size = Math.max(80, Math.hypot(max[0] - min[0], max[1] - min[1]));
+    const target = new THREE.Vector3(cx, cy, sample(grid, cx, cy));
+    const dir = this.camera.position.clone().sub(this.controls.target).normalize();
+    this.controls.target.copy(target);
+    this.camera.position.copy(target.clone().add(dir.multiplyScalar(size * 1.6)));
+    this.controls.update();
+    this.dirty = true;
+  }
+
   frame() {
     const { w, l } = this.app.boardSize();
     this.controls.target.set(w / 2, l / 2, 0);

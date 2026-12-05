@@ -21,6 +21,11 @@ export interface Warning {
   select?: Selection;
   /** Where on the board it is, highlighted in the 2D plan and 3D view. */
   where?: Where;
+  /**
+   * A change that clears it, offered as "Fix" (undoable). Warnings without one need a decision only
+   * you can make (where to move something), and are offered as "Show" instead: the view goes to it.
+   */
+  fix?: { label: string; run: () => void };
 }
 
 /** A track piece's centre lines. */
@@ -84,7 +89,10 @@ function earthworkWarnings(app: App): Warning[] {
     if (a.shape !== 'path' || a.kind === 'river') continue;
     const ew = roadEarthworks(app.terrain, a);
     if (Math.max(ew.cut, ew.fill) > limit) {
-      list.push({ level: 'warn', group: 'Scenery', tab: 'scenery', select: { kind: 'area', id: a.id }, where: { lines: areaLines(app, a.id) },
+      const wind = (a.kind === 'road' || a.kind === 'trail') && !a.switchbacks
+        ? { label: `Wind ${a.name} up the slope in switchbacks`, run: () => app.edit(['areas'], (q) => { const x = q.areas.find((y) => y.id === a.id); if (x) x.switchbacks = true; }) }
+        : undefined;
+      list.push({ level: 'warn', group: 'Scenery', tab: 'scenery', select: { kind: 'area', id: a.id }, where: { lines: areaLines(app, a.id) }, fix: wind,
         text: `${a.name} ${ew.cut >= ew.fill ? `cuts ${ew.cut.toFixed(0)} mm into the ground` : `is built up ${ew.fill.toFixed(0)} mm`} at its deepest` });
     }
   }
@@ -115,11 +123,15 @@ export function collectWarnings(app: App, ed: Editor2D, sim: TrainSim): Warning[
   const rbLines = (road: string) => (fit?.roadBridges ?? []).filter((r) => r.road === road).map((r) => r.line);
   for (const x of ed.areaIssues()) {
     if (x.level === 'info') continue;
-    out.push({ level: x.level, group: 'Scenery', tab: 'scenery', select: { kind: 'area', id: x.area }, where: { lines: areaLines(app, x.area) }, text: x.text });
+    const unfinished = x.text.includes(': needs at least');
+    out.push({ level: x.level, group: 'Scenery', tab: 'scenery', select: unfinished ? undefined : { kind: 'area', id: x.area }, where: { lines: areaLines(app, x.area) }, text: x.text,
+      fix: unfinished ? { label: 'Remove it', run: () => { app.edit(['areas', 'settings'], (q) => { q.areas = q.areas.filter((y) => y.id !== x.area); q.bridges = (q.bridges ?? []).filter((b) => b.road !== x.area); }); app.select(null); } } : undefined });
   }
   out.push(...earthworkWarnings(app));
   for (const r of gradeProblems(app)) {
-    out.push({ level: 'warn', group: 'Scenery', tab: 'scenery', select: { kind: 'area', id: r.id }, where: { lines: areaLines(app, r.id) }, text: gradeText(r) });
+    const g = Math.min(60, Math.ceil(r.steepest * 100));
+    out.push({ level: 'warn', group: 'Scenery', tab: 'scenery', select: { kind: 'area', id: r.id }, where: { lines: areaLines(app, r.id) }, text: gradeText(r),
+      fix: g > r.limit * 100 ? { label: `Let ${r.name} climb ${g}%`, run: () => app.edit(['areas'], (q) => { const x = q.areas.find((y) => y.id === r.id); if (x) x.grade = g; }) } : undefined });
   }
   for (const c of bridgeClashes(app)) {
     out.push({ level: 'bad', group: 'Scenery', tab: 'scenery', select: { kind: 'area', id: c.road }, where: { points: [c.at], lines: rbLines(c.road) }, text: clashText(c) });
@@ -128,16 +140,17 @@ export function collectWarnings(app: App, ed: Editor2D, sim: TrainSim): Warning[
     out.push({ level: 'warn', group: 'Scenery', tab: 'scenery', select: { kind: 'area', id: r.road }, where: { lines: [...areaLines(app, r.river), ...rbLines(r.road)] }, text: heldText(r) });
   }
   // fit preview
-  if (app.previewState.error) out.push({ level: 'bad', group: 'Terrain fit', tab: 'fit', text: `The fit preview failed: ${app.previewState.error}` });
+  if (app.previewState.error) out.push({ level: 'bad', group: 'Terrain fit', tab: 'fit', text: `The fit preview failed: ${app.previewState.error}`, fix: { label: 'Run the preview again', run: () => app.runPreview() } });
   // tunnels (needs the fit preview)
   const rep = app.preview ? sim.clearance() : null;
+  const widen = rep?.fixMargin != null ? { label: `Widen the bores (clearance margin ${p.fit.clearanceMargin} → ${rep.fixMargin} mm)`, run: () => app.edit(['settings'], (q) => { q.fit.clearanceMargin = rep.fixMargin!; }) } : undefined;
   // (the thin-roof points that lie along a tunnel)
   const thinIn = (lines: Vec2[][]) => (rep?.thin ?? []).filter((p) => lines.some((l) => l.some((q) => Math.hypot(q[0] - p[0], q[1] - p[1]) < 1)));
   for (const t of rep?.tunnels ?? []) {
     const name = `Tunnel ${t.index + 1}`;
     const pf = app.preview?.fit, run = pf?.runs[t.index], along = run ? chain(run.samples.map((i) => [pf!.samples[i].x, pf!.samples[i].y] as Vec2)) : [];
     const tunnelAt: Where = { lines: along };
-    if (!t.fits) out.push({ level: 'bad', group: 'Tunnels', tab: 'preview', where: tunnelAt, text: `${name} is too tight for the ${t.needBy} (needs ${t.need.toFixed(1)} mm each side, bore gives ${t.bore.toFixed(1)} mm)` });
+    if (!t.fits) out.push({ level: 'bad', group: 'Tunnels', tab: 'preview', where: tunnelAt, fix: widen, text: `${name} is too tight for the ${t.needBy} (needs ${t.need.toFixed(1)} mm each side, bore gives ${t.bore.toFixed(1)} mm)` });
     if (t.tooTall) out.push({ level: 'bad', group: 'Tunnels', tab: 'preview', where: tunnelAt, text: `${name} is too low for the train` });
     if (t.thinRoof) out.push({ level: 'warn', group: 'Tunnels', tab: 'fit', where: { lines: along, points: thinIn(along) }, text: `${name}'s roof is only ${Math.max(0, t.roof).toFixed(1)} mm thick (minimum ${p.fit.roofMin} mm)` });
   }
@@ -151,7 +164,10 @@ export function collectWarnings(app: App, ed: Editor2D, sim: TrainSim): Warning[
   // the fit's own warnings with a place on the board (too little room under a bridge): from the
   // build, or the preview's fit before one
   const placed = (b && !b.testFit ? b : app.preview)?.placedWarnings ?? [];
-  for (const w of placed) out.push({ level: 'warn', group: 'Terrain fit', tab: 'fit', text: w.text, where: w.where });
+  for (const w of placed) {
+    const f = w.fix;
+    out.push({ level: 'warn', group: 'Terrain fit', tab: 'fit', text: w.text, where: w.where, fix: f ? { label: f.label, run: () => app.edit(['settings'], (q) => { Object.assign(q.fit, f.fit); }) } : undefined });
+  }
   const groups = ['Track', 'Scenery', 'Terrain fit', 'Tunnels', 'Tiles'];
   return out.sort((x, y) => groups.indexOf(x.group) - groups.indexOf(y.group) || (x.level === y.level ? 0 : x.level === 'bad' ? -1 : 1));
 }

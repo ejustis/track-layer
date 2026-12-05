@@ -15,6 +15,7 @@ import { APP_VERSION } from './version';
 import { TrainSim } from './sim/sim';
 import { routeText } from './ui/preview-panel';
 import { collectWarnings, Warning } from './ui/warnings';
+import type { Vec2 } from './core';
 
 const app = new App();
 (window as any).app = app; // handy for debugging in the console
@@ -214,6 +215,15 @@ document.body.append(warnPop);
 let warnings: Warning[] = [];
 const closeWarn = () => { warnPop.hidden = true; warnBtn.setAttribute('aria-expanded', 'false'); if (app.warnFocus) { app.warnFocus = null; redrawWarnings(); } };
 const openWarning = (w: Warning) => { panels.show(w.tab); if (w.select) app.select(w.select); };
+/** Open a warning and bring what it's about into view (2D plan and, when it's showing, the 3D view). */
+const showWarning = (w: Warning) => {
+  openWarning(w);
+  const pts = [...(w.where?.lines ?? []).flat(), ...(w.where?.points ?? [])];
+  if (!pts.length) return;
+  const min: Vec2 = [Math.min(...pts.map((q) => q[0])), Math.min(...pts.map((q) => q[1]))], max: Vec2 = [Math.max(...pts.map((q) => q[0])), Math.max(...pts.map((q) => q[1]))];
+  editor.zoomTo(min, max);
+  if (mode === '3d') view3d.focusOn(min, max);
+};
 view3d.onWarningClick = openWarning;
 // (redrawn only when what's flagged, or where, changes)
 let warnKey = '';
@@ -222,9 +232,13 @@ const renderWarnPop = () => {
   const groups = [...new Set(warnings.map((w) => w.group))];
   warnPop.replaceChildren(...groups.flatMap((g) => [el('div', { class: 'warn-group' }, g),
     ...warnings.filter((w) => w.group === g).map((w) => {
-      const b = el('button', { class: `warn-item ${w.level}`, type: 'button', onclick: () => {
-        closeWarn(); openWarning(w);
-      } }, el('span', { class: 'warn-dot' }), w.text);
+      // Every warning has a button: Fix where a change clears it, else Show (it needs your decision)
+      const act = w.fix
+        ? el('button', { class: 'warn-act fix', type: 'button', title: `${w.fix.label} (undo with Ctrl+Z)`, onclick: (e: Event) => { e.stopPropagation(); closeWarn(); w.fix!.run(); } }, 'Fix', el('span', { class: 'warn-act-label' }, `: ${w.fix.label}`))
+        : el('button', { class: 'warn-act', type: 'button', title: 'Go to it: there is no automatic fix, it needs your call', onclick: (e: Event) => { e.stopPropagation(); closeWarn(); showWarning(w); } }, 'Show');
+      const b = el('div', { class: `warn-item ${w.level}`, role: 'button', tabindex: '0', onclick: () => {
+        closeWarn(); showWarning(w);
+      } }, el('span', { class: 'warn-dot' }), el('div', { class: 'warn-body' }, el('div', {}, w.text), act));
       // (pointing at one in the list picks it out on the board)
       if (w.where) { b.onmouseenter = () => { app.warnFocus = w; redrawWarnings(); }; b.onmouseleave = () => { if (app.warnFocus === w) { app.warnFocus = null; redrawWarnings(); } }; }
       return b;
