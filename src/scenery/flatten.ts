@@ -91,7 +91,7 @@ export function texturedBank(ground: number, det: number, level: number, out: nu
  * where they're close, and where the hillside runs nearly parallel to the bank they stay close over a
  * wide band, which showed as a trench along the bank; a hard minimum there leaves no visible crease.
  */
-function layBanks(g: HeightGrid, w: { i0: number; i1: number; j0: number; j1: number }, outA: Float32Array, levelA: Float32Array, bed: Uint8Array, det: Float32Array, tanB: number, fillet: number) {
+function layBanks(g: HeightGrid, w: { i0: number; i1: number; j0: number; j1: number }, outA: Float32Array, levelA: Float32Array, bed: Uint8Array, det: Float32Array, tanB: number, fillet: number, bounds?: { upper: Float32Array; lower: Float32Array }) {
   const W = w.i1 - w.i0 + 1, H = w.j1 - w.j0 + 1, c = g.cell;
   const snap = new Float32Array(W * H);
   for (let j = 0; j < H; j++) for (let i = 0; i < W; i++) { const k = (w.j0 + j) * g.nx + w.i0 + i; snap[j * W + i] = g.h[k] - det[k]; }
@@ -119,6 +119,29 @@ function layBanks(g: HeightGrid, w: { i0: number; i1: number; j0: number; j1: nu
     const ex = pick([i > 0 ? side(n - 1, -1) : NaN, i < W - 1 ? side(n + 1, 1) : NaN], gs[0]);
     const ey = pick([j > 0 ? side(n - W, -1) : NaN, j < H - 1 ? side(n + W, 1) : NaN], gs[1]);
     const kScale = Math.min(1, Math.hypot(ex, ey) / Math.max(tanB, 0.1));
+    const U = bounds?.upper[n];
+    if (bounds && U !== undefined && Number.isFinite(U)) {
+      // bounded by several stretches' banks (see roadLegs): held between the upper and lower bound,
+      // rounded into each over the same band as a single bank's top; two stretches too close for
+      // banks (the bounds meet) fix the ground outright
+      const L = bounds.lower[n];
+      if (U <= L) { g.h[k] = U; continue; }
+      const K = 0.5 * fillet * tanB * smoothstep(out / fillet);
+      const kOf = (f: (m: number) => number) => {
+        const v0 = f(n), side = (m: number, sgn2: number) => { const v = f(m); return Number.isFinite(v) && Number.isFinite(v0) ? (sgn2 * (v - v0)) / c : NaN; };
+        const bx = pick([i > 0 ? side(n - 1, -1) : NaN, i < W - 1 ? side(n + 1, 1) : NaN], gs[0]);
+        const by = pick([j > 0 ? side(n - W, -1) : NaN, j < H - 1 ? side(n + W, 1) : NaN], gs[1]);
+        return K * Math.min(1, Math.hypot(bx, by) / Math.max(tanB, 0.1));
+      };
+      // (a neighbour without bounds of its own is bounded by its nearest stretch's bank)
+      const upper = (m: number) => (Number.isFinite(bounds.upper[m]) ? bounds.upper[m] : outA[m] >= 0 ? levelA[m] + bankAllowed(outA[m], tanB, fillet) : NaN);
+      const lower = (m: number) => (Number.isFinite(bounds.upper[m]) ? bounds.lower[m] : outA[m] >= 0 ? levelA[m] - bankAllowed(outA[m], tanB, fillet) : NaN);
+      const kU = kOf(upper), kL = kOf(lower);
+      const held = (h: number) => -smin(-smin(h, U, kU), -L, kL);
+      const plain = held(g.h[k]), t = smoothstep((out - 1) / Math.max(10, fillet));
+      g.h[k] = t <= 0 ? plain : plain + (held(g.h[k] - det[k]) + det[k] - plain) * t;
+      continue;
+    }
     g.h[k] = texturedBank(g.h[k], det[k], levelA[n], out, tanB, fillet, kScale);
   }
 }
@@ -877,15 +900,17 @@ function flattenRoad(g: HeightGrid, a: Area, prof: { s: number[]; z: number[]; b
     if (sA && dA) { sA[n] = pr.s; dA[n] = Math.sqrt(pr.d2); }
   }
   // Beside more than one stretch of the road (between the legs of a switchback, inside a tight bend)
-  // the bank is the one that binds: the deepest cut or the highest fill of any stretch within reach,
-  // not just the nearest. The nearest flips from one leg to the other along a line between them, and
-  // with the legs at different heights the bank jumped there: a sharp ridge or step fanning out from
-  // each hairpin. Only cells round such a flip need the others (found from neighbouring cells whose
-  // nearest stretches are far apart along the road), out as far as the level jump there could reach.
+  // every stretch within reach bounds the ground, not just the nearest: it lies between the lowest of
+  // their cut banks and the highest of their fills (see roadLegs). The nearest flips from one leg to
+  // the other along a line between them, and with the legs at different heights the bank jumped there:
+  // a sharp ridge or step fanning out from each hairpin. Only cells round such a flip need the others
+  // (found from neighbouring cells whose nearest stretches are far apart along the road), out as far as
+  // the level jump there could reach.
+  let bounds: { upper: Float32Array; lower: Float32Array } | undefined;
   if (legs && sA && dA) {
     // flips: neighbouring cells whose nearest stretches are far apart along the road, with the level
-    // jump there and where along the road the two stretches are
-    const flipDz = new Float32Array(W * H), flipS = new Float32Array(2 * W * H);
+    // jump there
+    const flipDz = new Float32Array(W * H);
     const jump = Math.max(4 * g.cell, legs.piece);
     let any = false;
     for (let j = 0; j < H; j++) for (let i = 0; i < W; i++) {
@@ -897,38 +922,37 @@ function flattenRoad(g: HeightGrid, a: Area, prof: { s: number[]; z: number[]; b
         const dz = Math.abs(levelA[n] - levelA[m]);
         if (dz < 0.02) continue; // (legs at the same height: no step to smooth)
         any = true;
-        for (const q of [n, m]) if (dz > flipDz[q]) { flipDz[q] = dz; flipS[2 * q] = sA[n]; flipS[2 * q + 1] = sA[m]; }
+        for (const q of [n, m]) flipDz[q] = Math.max(flipDz[q], dz);
       }
     }
     if (any) {
       // spread each flip out as far as its jump could reach (the bank slope makes up the difference)
-      const todoDz = new Float32Array(W * H).fill(-1), todoS = new Float32Array(2 * W * H);
+      const todoDz = new Float32Array(W * H).fill(-1);
       for (let n = 0; n < W * H; n++) {
         if (!(flipDz[n] > 0)) continue;
-        const r = Math.ceil(flipDz[n] / Math.max(tanB, 0.1) / g.cell) + 2, ci = n % W, cj = (n / W) | 0;
+        // (a bank eases in over the fillet, so it reaches half the fillet further than its slope alone)
+        const r = Math.ceil((flipDz[n] / Math.max(tanB, 0.1) + 0.5 * blend) / g.cell) + 2, ci = n % W, cj = (n / W) | 0;
         for (let jj = Math.max(0, cj - r); jj <= Math.min(H - 1, cj + r); jj++) for (let ii = Math.max(0, ci - r); ii <= Math.min(W - 1, ci + r); ii++) {
           const q = jj * W + ii;
-          if (flipDz[n] > todoDz[q]) { todoDz[q] = flipDz[n]; todoS[2 * q] = flipS[2 * n]; todoS[2 * q + 1] = flipS[2 * n + 1]; }
+          todoDz[q] = Math.max(todoDz[q], flipDz[n]);
         }
       }
       for (let j = 0; j < H; j++) for (let i = 0; i < W; i++) {
         const n = j * W + i;
         if (todoDz[n] < 0 || !(outA[n] > 0)) continue;
-        const k = (w.j0 + j) * g.nx + w.i0 + i;
-        const r = todoDz[n] / Math.max(tanB, 0.1) + 0.5 * blend + 2 * g.cell;
-        const alt = legs.binding(g.x0 + (w.i0 + i) * g.cell, g.y0 + (w.j0 + j) * g.cell, sA[n], dA[n], outA[n], levelA[n], g.h[k], c, tanB, blend, o.sink ?? 0, [todoS[2 * n], todoS[2 * n + 1]], r);
-        if (alt) { outA[n] = alt.out; levelA[n] = alt.level; }
+        const b = legs.binding(g.x0 + (w.i0 + i) * g.cell, g.y0 + (w.j0 + j) * g.cell, dA[n], outA[n], levelA[n], c, tanB, blend, o.sink ?? 0);
+        if (b) { bounds ??= { upper: new Float32Array(W * H).fill(NaN), lower: new Float32Array(W * H) }; bounds.upper[n] = b.upper; bounds.lower[n] = b.lower; }
       }
     }
   }
-  if (!trail && !hardEdge(a)) layBanks(g, w, outA, levelA, bed, det, tanB, blend);
+  if (!trail && !hardEdge(a)) layBanks(g, w, outA, levelA, bed, det, tanB, blend, bounds);
 }
 
 /**
  * A road's centre line in short pieces, for finding every stretch of it a bank cell is beside (see
- * flattenRoad). `binding` returns the out-distance and level of the stretch whose bank binds at a cell
- * (the lowest bank where the ground is cut, the highest where it's filled, the larger change where
- * one cuts and another fills), or null when it's the nearest stretch's own.
+ * flattenRoad). `binding` returns the bounds every stretch's bank puts on the ground at a cell (the
+ * lowest of their cut banks, the highest of their fills), or null when the nearest stretch's own bank
+ * binds both ways.
  */
 function roadLegs(line: Vec2[], prof: { s: number[]; z: number[] }, piece: number) {
   type Leg = { pts: Vec2[]; s: number[]; box: [number, number, number, number]; zLo: number; zHi: number };
@@ -943,6 +967,7 @@ function roadLegs(line: Vec2[], prof: { s: number[]; z: number[] }, piece: numbe
     }
     cur.pts.push(line[i]); cur.s.push(acc);
   }
+  const total = acc;
   for (const l of legs) {
     let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
     for (const q of l.pts) { x0 = Math.min(x0, q[0]); y0 = Math.min(y0, q[1]); x1 = Math.max(x1, q[0]); y1 = Math.max(y1, q[1]); }
@@ -950,27 +975,35 @@ function roadLegs(line: Vec2[], prof: { s: number[]; z: number[] }, piece: numbe
     const z0 = interp(prof, l.s[0]), z1 = interp(prof, l.s[l.s.length - 1]), zm = interp(prof, (l.s[0] + l.s[l.s.length - 1]) / 2);
     l.zLo = Math.min(z0, z1, zm); l.zHi = Math.max(z0, z1, zm);
   }
-  const starts = legs.map((l) => l.s[0]);
-  /** Index of the piece holding distance t along the line. */
-  const pieceAt = (t: number) => { let lo = 0, hi = legs.length - 1; while (lo < hi) { const m = (lo + hi + 1) >> 1; if (starts[m] <= t) lo = m; else hi = m - 1; } return lo; };
   return {
     piece,
-    /**
-     * `around`: distances along the road near which the other stretches are (where the nearest flips),
-     * `reach`: how far either side of them along the road to look.
-     */
-    binding(x: number, y: number, sNear: number, dNear: number, outNear: number, levelNear: number, ground: number, c: { left: number; right: number }, tanB: number, fillet: number, sink: number, around: number[], reach: number): { out: number; level: number } | null {
-      const bNear = bankHeight(ground, levelNear, outNear, tanB, fillet);
-      // the lowest and highest bank of any stretch (the nearest's own to start with)
-      let lo = Math.min(ground, bNear), hi = Math.max(ground, bNear);
-      let loAt: { out: number; level: number } | null = null, hiAt: { out: number; level: number } | null = null;
+    binding(x: number, y: number, dNear: number, outNear: number, levelNear: number, c: { left: number; right: number }, tanB: number, fillet: number, sink: number): { upper: number; lower: number } | null {
+      // Every stretch within reach bounds the ground: no higher than its level plus the bank's rise at
+      // that distance (U), no lower than its level less it (L). The ground is held between the lowest U
+      // and the highest L, both of which change smoothly from cell to cell, and its top is rounded into
+      // each (see layBanks). (Taking one stretch's bank instead, the choice went to whichever stretch's
+      // rounding dipped deepest, which jumped from cell to cell and left the ground stepped in ridges
+      // inside bends.)
+      type At = { out: number; level: number };
+      let minU = Infinity, maxL = -Infinity, uAt: At | null = null, lAt: At | null = null;
+      const own: At = { out: outNear, level: levelNear };
+      const consider = (at: At) => {
+        const allowed = bankAllowed(at.out, tanB, fillet), u = at.level + allowed, l = at.level - allowed;
+        if (u < minU) { minU = u; uAt = at; }
+        if (l > maxL) { maxL = l; lAt = at; }
+      };
+      consider(own);
       const lift = -Math.min(0, sink);
-      const cand = new Set<number>();
-      for (const t of around) for (let li = pieceAt(t - reach), end = pieceAt(t + reach); li <= end; li++) cand.add(li);
-      for (const li of cand) {
-        const l = legs[li];
-        // (the nearest stretch's own piece is the nearest already)
-        if (sNear >= l.s[0] - 1e-9 && sNear <= l.s[l.s.length - 1] + 1e-9) continue;
+      // how far past each end of the road the cell is (0 if not), measured from its square end
+      const past = (a: Vec2, b: Vec2) => {
+        const ex = a[0] - b[0], ey = a[1] - b[1], L = Math.hypot(ex, ey) || 1, along = ((x - a[0]) * ex + (y - a[1]) * ey) / L;
+        if (along <= 0) return 0;
+        const lat = (ex * (y - a[1]) - ey * (x - a[0])) / L;
+        return Math.hypot(Math.max(0, Math.abs(lat) - Math.max(c.left, c.right)), along);
+      };
+      const pastStart = line.length > 1 ? past(line[0], line[1]) : 0, pastEnd = line.length > 1 ? past(line[line.length - 1], line[line.length - 2]) : 0;
+      const endReach = 2 * (c.left + c.right);
+      for (const l of legs) {
         const dx = Math.max(l.box[0] - x, 0, x - l.box[2]), dy = Math.max(l.box[1] - y, 0, y - l.box[3]);
         const lower = Math.hypot(dx, dy);
         // a stretch further out only binds if its level differs enough to make up the extra distance
@@ -984,16 +1017,25 @@ function roadLegs(line: Vec2[], prof: { s: number[]; z: number[] }, piece: numbe
           const px = ax + ex * t - x, py = ay + ey * t - y, d2 = px * px + py * py;
           if (d2 < bd) { bd = d2; bs = l.s[m - 1] + (l.s[m] - l.s[m - 1]) * t; blat = ex * (y - ay) - ey * (x - ax); }
         }
-        const d = Math.sqrt(bd), out = Math.max(1e-6, d - (blat >= 0 ? c.left : c.right)), level = interp(prof, bs) + lift;
-        const b = bankHeight(ground, level, out, tanB, fillet);
-        if (b < lo) { lo = b; loAt = { out, level }; }
-        if (b > hi) { hi = b; hiAt = { out, level }; }
+        let out = Math.sqrt(bd) - (blat >= 0 ? c.left : c.right);
+        // Past an end of the road the bank is measured from its square end, as the road measures its
+        // own: measured round the last few points before the end instead, they came out nearer than
+        // the end itself and stood a ridge along the line past it.
+        if (pastStart > 0 && bs <= endReach) out = Math.max(out, pastStart);
+        if (pastEnd > 0 && bs >= total - endReach) out = Math.max(out, pastEnd);
+        consider({ out: Math.max(1e-6, out), level: interp(prof, bs) + lift });
       }
-      // the binding bank: the lowest where the stretches cut, the highest where they fill, the larger
-      // change where one cuts and another fills (null: the nearest stretch's own)
-      const cutBy = ground - lo, fillBy = hi - ground;
-      if (cutBy <= 1e-9 && fillBy <= 1e-9) return null;
-      return cutBy >= fillBy ? loAt : hiAt;
+      const u = uAt as At | null, lo = lAt as At | null;
+      if (!u || !lo || (u === own && lo === own)) return null;
+      if (maxL > minU) {
+        // Two stretches too close for their banks (one too high above the other for the distance
+        // between them): the ground runs straight from one's edge to the other's, steeper than a
+        // bank. Neither the ground nor which pass of the fit this is changes it, so it doesn't step
+        // where one bank or the other would have won, nor flip between cut and fill between passes.
+        const v = (minU * lo.out + maxL * u.out) / (lo.out + u.out);
+        return { upper: v, lower: v };
+      }
+      return { upper: minU, lower: maxL };
     },
   };
 }

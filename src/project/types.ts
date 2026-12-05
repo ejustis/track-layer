@@ -4,6 +4,7 @@ import type { NoiseParams } from '../terrain/noise';
 import type { FitMode } from '../terrain/heightgrid';
 import type { FitParams, TunnelObject, BridgeObject } from '../terrain/fit';
 import type { Printer } from '../pipeline/tiling';
+import type { FilamentSettings } from '../pipeline/filament';
 import type { ParametricBoardSpec, Board } from '../board/board';
 import type { Vec3 } from '../core';
 import type { Area, AreaKind } from '../scenery/areas';
@@ -112,6 +113,8 @@ export interface Project {
   fit: FitParams;
   printer: Printer;
   print: PrintSettings;
+  /** The filament, for the estimate of how much the parts take. */
+  filament: FilamentSettings;
   joints: JointSettings;
   fixing: FixingSettings;
   lids: LidSettings;

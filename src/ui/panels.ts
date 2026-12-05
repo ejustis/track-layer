@@ -28,6 +28,7 @@ import { icon, IconName } from './icons';
 import { Tour, STAGE_INFO } from './guide';
 import type { GuideState } from '../project/types';
 import { exportZip, exportTestZip, partsList, drawAssemblyMap } from '../export/exporter';
+import { NOZZLES, recommend, estimate, formatGrams, formatHours, DENSITY, Material } from '../pipeline/filament';
 import { compareProjects } from '../project/snapshots';
 import { migrate } from '../project/store';
 import { openChangelog } from './changelog';
@@ -67,7 +68,7 @@ export class Panels {
       const relevant: Record<TabId, string[]> = {
         project: ['project', 'snapshots'], board: ['board', 'project'], terrain: ['terrain', 'project'],
         track: ['layout', 'selection', 'project', 'settings'], scenery: ['areas', 'models', 'selection', 'project', 'layout', 'board', 'terrain', 'preview'], fit: ['settings', 'preview', 'build', 'project', 'selection'],
-        preview: ['sim', 'layout', 'project', 'selection', 'preview', 'settings'], print: ['build', 'settings', 'project', 'selection'], export: ['build', 'project'],
+        preview: ['sim', 'layout', 'project', 'selection', 'preview', 'settings'], print: ['build', 'settings', 'estimate', 'project', 'selection'], export: ['build', 'project', 'estimate'],
       };
       if (this.app.projectSerial !== this.serial) { this.resume(); return; }
       if (relevant[this.tab].some((r) => k.has(r as any))) this.render();
@@ -723,6 +724,9 @@ export class Panels {
       numRow('Bed Y', pr.bedY, (v) => S((q) => { q.printer.bedY = v; }), { unit: 'mm' }),
       numRow('Max height', pr.maxZ, (v) => S((q) => { q.printer.maxZ = v; }), { unit: 'mm' }),
       numRow('Bed margin (brim)', pr.margin, (v) => S((q) => { q.printer.margin = v; }), { unit: 'mm' }),
+      selRow('Nozzle', String(pr.nozzle ?? 0.4), NOZZLES.map((n) => [String(n), `${n} mm`] as [string, string]), (v) => app.edit(['estimate'], (q) => { q.printer.nozzle = parseFloat(v); }),
+        'A bigger nozzle lays thicker lines and layers, so it prints faster (by how much depends on how fast your hotend melts plastic), and terrain needs little fine detail. Changing it keeps the built tiles: only the estimate below changes.'),
+      ...this.nozzleSection(),
       h3('Print settings'),
       numRow('Terrain mesh tolerance', ps.meshTolerance ?? 0.1, (v) => S((q) => { q.print.meshTolerance = Math.max(0, v); }), { unit: 'mm', hint: 'Flat and gently sloping ground is meshed with fewer, larger triangles as long as it stays within this height of the full-detail surface. Keep it under your layer height; 0 turns it off.' }),
       numRow('Minimum floor', ps.minFloor, (v) => S((q) => { q.print.minFloor = v; }), { unit: 'mm' }),
@@ -769,6 +773,7 @@ export class Panels {
       numRow('Spacing', fx.pins.spacing, (v) => S((q) => { q.fixing.pins.spacing = v; }), { unit: 'mm' }),
       chkRow("Use the board's pins", fx.pins.useBoardHoles, (v) => S((q) => { q.fixing.pins.useBoardHoles = v; })));
     if (fx.style !== 'glue') out.push(chkRow('Printed drilling-template pieces', fx.templatePieces, (v) => S((q) => { q.fixing.templatePieces = v; }), 'A 1:1 PDF template is always included.'));
+    out.push(...this.filamentSection());
     out.push(...this.testFitSection());
     out.push(h3('Build'), el('div', { class: 'btns' },
       btn(app.buildState.running ? 'Building…' : 'Build all tiles', () => app.runBuild(), 'primary'),
@@ -782,15 +787,62 @@ export class Panels {
       this.progressEl());
     const b = app.build;
     if (b) {
-      out.push(el('table', {}, el('tr', {}, el('th', {}, 'Part'), el('th', {}, 'Size (mm)'), el('th', {}, 'Fits')),
-        ...b.parts.map((part) => el('tr', { style: 'cursor:pointer', onclick: () => app.select({ kind: 'part', name: part.name }), class: app.selection?.kind === 'part' && app.selection.name === part.name ? 'good' : '' },
+      const est = estimate(b.parts, pr.nozzle ?? 0.4, p.filament);
+      out.push(el('table', {}, el('tr', {}, el('th', {}, 'Part'), el('th', {}, 'Size (mm)'), el('th', {}, 'Filament'), el('th', {}, 'Fits')),
+        ...b.parts.map((part, i) => el('tr', { style: 'cursor:pointer', onclick: () => app.select({ kind: 'part', name: part.name }), class: app.selection?.kind === 'part' && app.selection.name === part.name ? 'good' : '' },
           el('td', {}, `${part.name}${part.qty > 1 ? ` ×${part.qty}` : ''}`), el('td', {}, part.size.map((v) => v.toFixed(0)).join('×')),
+          el('td', { title: `about ${formatHours(est.parts[i].hours)} to print` }, formatGrams(est.parts[i].grams * Math.max(1, part.qty))),
           el('td', { class: part.fits ? 'good' : 'bad' }, part.fits ? 'yes' : 'no')))));
       const over = b.parts.filter((x) => x.overhangArea > 50);
       if (over.length) out.push(el('div', { class: 'warn' }, `Overhangs steeper than 45° on: ${over.map((x) => `${x.name} (${x.overhangArea.toFixed(0)} mm²)`).join(', ')}`));
       if (b.warnings.length) out.push(h3('Warnings'), el('ul', { class: 'warnings' }, ...b.warnings.map((w) => el('li', {}, w))));
       out.push(h3('Hardware'), el('ul', {}, ...b.hardware.map((h) => el('li', {}, `${h.qty} × ${h.item}${h.note ? ` (${h.note})` : ''}`))));
     }
+    return out;
+  }
+
+  /** What this nozzle wants: the app's print settings that differ, with a button to use them, and the slicer's. */
+  private nozzleSection(): Nodes {
+    const app = this.app, p = app.project, ps = p.print, rec = recommend(p.printer.nozzle ?? 0.4);
+    const names: [keyof typeof rec.print, string][] = [['wall', 'Wall / roof thickness'], ['ribThickness', 'Rib thickness'], ['ribSpacing', 'Rib spacing'], ['minFloor', 'Minimum floor'], ['meshTolerance', 'Terrain mesh tolerance'], ['tolerance', 'Fit tolerance']];
+    const diffs = names.filter(([k]) => Math.abs((ps[k] ?? 0) - rec.print[k]) > 1e-6);
+    const out: Nodes = [h3(`Settings for a ${rec.nozzle} mm nozzle`)];
+    if (diffs.length) out.push(
+      el('ul', { class: 'diff' }, ...diffs.map(([k, label]) => el('li', {}, `${label}: ${+(ps[k] ?? 0).toFixed(2)} → ${rec.print[k]} mm`))),
+      el('div', { class: 'btns' }, btn('Use these settings', () => app.edit(['settings'], (q) => { Object.assign(q.print, rec.print); }), 'primary')),
+      hint('Walls a whole number of lines wide print as clean perimeters with no slow gap fill; thinner ribs further apart save the most plastic on tall tiles. Build the tiles again afterwards. (Undo puts the old settings back.)'));
+    else out.push(el('div', { class: 'muted' }, 'The print settings below already suit this nozzle.'));
+    out.push(el('div', { class: 'muted' }, 'In your slicer:'), el('ul', {},
+      el('li', {}, `Layer height ${rec.layer} mm (${rec.layerRange[0]}–${rec.layerRange[1]}); variable layer height saves more on tall tiles`),
+      el('li', {}, `Line width ${rec.lineWidth} mm, ${rec.wallLines} perimeters, ${rec.topBottomLayers} top and bottom layers`),
+      el('li', {}, `Infill ${p.filament.infill}% gyroid (it only fills the few solid places, such as under the track)`),
+      el('li', {}, `Max volumetric speed about ${rec.maxFlow} mm³/s on a standard hotend${p.filament.material === 'PLA+' ? '; PLA+ flows a little stiffer than PLA, so print 5–10 °C hotter when you push it' : ''}`)));
+    return out;
+  }
+
+  /** The filament: what it is, and how much the built parts take. */
+  private filamentSection(): Nodes {
+    const app = this.app, p = app.project, f = p.filament, rec = recommend(p.printer.nozzle ?? 0.4);
+    const S = (fn: (q: typeof p) => void) => app.edit(['estimate'], fn);
+    const out: Nodes = [h3('Filament'),
+      selRow<Material>('Material', f.material, (Object.keys(DENSITY) as Material[]).map((m) => [m, m]), (v) => S((q) => { q.filament.material = v; })),
+      selRow('Diameter', String(f.diameter), [['1.75', '1.75 mm'], ['2.85', '2.85 mm']], (v) => S((q) => { q.filament.diameter = parseFloat(v); })),
+      numRow('Infill', f.infill, (v) => S((q) => { q.filament.infill = Math.max(0, Math.min(100, v)); }), { unit: '%' }),
+      numRow('Price per kg', f.pricePerKg, (v) => S((q) => { q.filament.pricePerKg = Math.max(0, v); }), { hint: 'Leave at 0 to skip the cost.' }),
+      numRow('Average print speed', f.flow || +rec.avgFlow.toFixed(1), (v) => S((q) => { q.filament.flow = Math.max(0, +v.toFixed(2)) === +rec.avgFlow.toFixed(1) ? 0 : Math.max(0, v); }), { unit: 'mm³/s', hint: 'For the time estimate: plastic laid per second over a whole print, travel and slow-downs included. To match your printer, slice one tile and divide its filament volume by its print time.' }),
+    ];
+    const b = app.build;
+    if (!b || b.testFit) { out.push(el('div', { class: 'muted' }, 'Build the tiles to see how much filament they take.')); return out; }
+    const est = estimate(b.parts, p.printer.nozzle ?? 0.4, f);
+    const built = new Set(b.parts.filter((x) => x.tile && (x.kind === 'tile' || x.kind === 'layer')).map((x) => x.tile)).size;
+    const all = b.tiling.tiles.length;
+    const spools = est.grams / 1000;
+    out.push(el('div', { class: 'stat' },
+      el('strong', {}, `About ${formatGrams(est.grams)} of ${f.material}`),
+      ` · ${Math.round(est.metres).toLocaleString()} m of ${f.diameter} mm filament · ${spools <= 1 ? 'under one 1 kg spool' : `${Math.ceil(spools)} spools of 1 kg`}${f.pricePerKg > 0 ? ` · about ${(est.cost).toFixed(2)} in filament` : ''}`),
+      el('div', { class: 'muted' }, `Roughly ${formatHours(est.hours)} of printing with a ${rec.nozzle} mm nozzle (at ${(f.flow || rec.avgFlow).toFixed(1)} mm³/s on average); the longest part is ${b.parts.length ? `${b.parts[est.parts.reduce((m, x, i) => (x.hours > est.parts[m].hours ? i : m), 0)].name}, about ${formatHours(Math.max(...est.parts.map((x) => x.hours)))}` : 'none'}.`),
+      built < all ? el('div', { class: 'warn' }, `Only ${built} of the ${all} tiles are built: build all tiles for the whole board.`) : null,
+      hint('Worked out from each part: the skin your slicer lays over every surface, plus the infill inside the thick parts. Slicers differ, so allow 5–10% more.'));
     return out;
   }
 
@@ -859,6 +911,7 @@ export class Panels {
       }, 'primary'),
       btn('Parts list (.csv)', () => download('parts-list.csv', partsList(p, b), 'text/csv'))),
       hint('The zip holds one file per tile, lid and separate part, the assembly map (PNG and PDF), the drilling template if needed, the parts and hardware list, and the project file.'),
+      (() => { const est = estimate(b.parts, p.printer.nozzle ?? 0.4, p.filament); return el('div', { class: 'muted' }, `Filament: about ${formatGrams(est.grams)} of ${p.filament.material} (${Math.round(est.metres).toLocaleString()} m), roughly ${formatHours(est.hours)} of printing with a ${p.printer.nozzle ?? 0.4} mm nozzle. See the Finalize tab.`); })(),
       h3('Assembly map'));
     if (!this.mapURL) {
       const c = document.createElement('canvas'); c.width = 1200; c.height = 10;

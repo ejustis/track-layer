@@ -13,7 +13,14 @@ All notable changes to Track Landscape Generator. Versions follow [Semantic Vers
   - a tunnel too tight for the train: widen the bores;
   - an area with too few points: remove it;
   - the fit preview failed: run it again.
+- **Filament estimate**: the Finalize tab now says how much filament the built parts take (weight, metres of filament, 1 kg spools, and the cost if you give a price per kg) and roughly how long they take to print, with each part's share in the parts table and in the parts list (CSV). Set the material (PLA, PLA+, PETG, ABS, ASA, TPU), its diameter and your slicer's infill on the new Filament card. The estimate counts the skin your slicer lays over every surface plus the infill inside the thick parts. The time comes from an average print speed you can match to your printer from one sliced tile.
+- **Settings for your nozzle**: pick the printer's nozzle (0.2–1 mm) and the Finalize tab lists the print settings that suit it (walls and ribs a whole number of lines wide, rib spacing, minimum floor, mesh tolerance, fit tolerance), with **Use these settings** to apply them (undoable), and what to set in your slicer: layer height, line width, perimeters, top and bottom layers, infill and max volumetric speed. Changing the nozzle or filament keeps the built tiles.
 - **Too little room under a bridge shows with the preview**: the warning that a bridge's clearance would take the ground below the board no longer waits for a tile build, and it's marked on the bridges it's about (all of them, not only the first).
+
+### Fixed
+- **No more jagged ridges inside a road's bends**: where a climbing road bends back on itself, the ground inside the bend stood in stepped ridges and 1–2.5 mm jumps (worst on steep roads and hairpins). The banks of every stretch of road within reach now hold the ground together: it lies between the lowest of their cut banks and the highest of their fills, rounded smoothly into each, and where two stretches are too close for banks it runs straight from one's edge to the other's.
+- **No floating specks in tiles with removable tunnel lids**: the lid's cut met the tile's edges and the tops of the bore's walls exactly flush, which left paper-thin sheets on the seam faces and at the lid's split; it now reaches past the edges and splits half a millimetre down the walls. Any crumb under 1 mm³ left by cuts meeting is dropped from every part.
+- **Tunnel lid pins on a grade**: on climbing track the lid's register-pin holes and finger notch were cut at the split height of level track, so they ended up buried in the tile under the lid (and the lid had no holes). They now rise with the track.
 
 ## [1.3.2] - 2026-12-04
 

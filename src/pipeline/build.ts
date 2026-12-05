@@ -62,6 +62,9 @@ export interface Part {
   fits: boolean;
   qty: number;
   overhangArea: number;
+  /** solid volume (mm³) and surface area (mm²) of one copy, for the filament estimate */
+  volume: number;
+  area: number;
   notes: string[];
 }
 
@@ -371,7 +374,9 @@ export async function buildParts(wasm: ManifoldToplevel, input: BuildInput, prog
     return wasm.Manifold.union(hulls);
   };
   let lidCSWorld: CrossSection | null = null;
-  const zSplit = lv.boreWallTop;
+  // (half a millimetre down the bore's walls: split exactly at their top, the lid's cut met the bore's
+  // edge flush and left paper-thin slivers in the tile)
+  const zSplit = lv.boreWallTop - 0.5;
   if (fit.tunnelLines.length) {
     if (LIDS.mode === 'removable') lidCSWorld = corridor(wasm, fit.tunnelLines, lv.boreHalfWidth + LIDS.margin);
     for (const run of fit.runs) {
@@ -464,6 +469,7 @@ export async function buildParts(wasm: ManifoldToplevel, input: BuildInput, prog
 
   const pushPart = (m: Manifold, name: string, kind: PartKind, tile: string | undefined, notes: string[] = [], qty = 1) => {
     if (m.isEmpty()) return;
+    m = dropCrumbs(wasm, m);
     const b = m.boundingBox();
     const offset: Vec3 = [-b.min[0], -b.min[1], -b.min[2]];
     const moved = m.translate(offset);
@@ -473,7 +479,7 @@ export async function buildParts(wasm: ManifoldToplevel, input: BuildInput, prog
     if (!fits) notes.push(`Does not fit the printer (${size.map((v) => v.toFixed(0)).join(' × ')} mm)`);
     parts.push({
       name, kind, tile, mesh: toTriMesh(moved), world: { min: [...b.min] as Vec3, max: [...b.max] as Vec3 }, offset, size, fits, qty,
-      overhangArea: overhangArea(m, surfaceIDs), notes,
+      overhangArea: overhangArea(m, surfaceIDs), volume: Math.abs(m.volume()), area: m.surfaceArea(), notes,
     });
     moved.delete();
   };
@@ -628,7 +634,11 @@ export async function buildParts(wasm: ManifoldToplevel, input: BuildInput, prog
     const notes: string[] = [];
     // tunnel lids
     if (lidCSWorld && !TF) {
-      const lidCS = lidCSWorld.intersect(fp);
+      // (the lid's cut reaches past the tile's edges: flush with them, it left paper-thin slivers on the
+      // seam faces)
+      const fpOut = fp.offset(1, 'Miter', 2);
+      const lidCS = lidCSWorld.intersect(fpOut);
+      fpOut.delete();
       if (!lidCS.isEmpty()) {
         const lidCut = lift(extrudeBetween(lidCS, zSplit, topZ + 3));
         let lid = solid.intersect(lidCut);
@@ -656,11 +666,14 @@ export async function buildParts(wasm: ManifoldToplevel, input: BuildInput, prog
               const h = Math.atan2(b[1] - a[1], b[0] - a[0]);
               for (const sgn of [1, -1]) {
                 const p: Vec2 = [b[0] - Math.sin(h) * off * sgn, b[1] + Math.cos(h) * off * sgn];
-                if (!pointInRings(p, tile.rings) || sample(grid, p[0], p[1]) < zSplit + depth + print.wall) continue;
-                reg.push(wasm.Manifold.cylinder(2 * depth, pinR, pinR, 20).translate([p[0], p[1], zSplit - depth]));
+                // (the split rises with the track on a grade: at the plain split height the holes were
+                // buried in the base, under the lid)
+                const zs = zSplit + riseAt(RG, p[0], p[1]);
+                if (!pointInRings(p, tile.rings) || sample(grid, p[0], p[1]) < zs + depth + print.wall) continue;
+                reg.push(wasm.Manifold.cylinder(2 * depth, pinR, pinR, 20).translate([p[0], p[1], zs - depth]));
                 if (LIDS.notch && !notchDone) {
                   const q: Vec2 = [b[0] - Math.sin(h) * (lv.boreHalfWidth + LIDS.margin) * sgn, b[1] + Math.cos(h) * (lv.boreHalfWidth + LIDS.margin) * sgn];
-                  notchCut.push(wasm.Manifold.cube([14, 8, 5], true).rotate([0, 0, (h * 180) / Math.PI]).translate([q[0], q[1], zSplit]));
+                  notchCut.push(wasm.Manifold.cube([14, 8, 5], true).rotate([0, 0, (h * 180) / Math.PI]).translate([q[0], q[1], zSplit + riseAt(RG, q[0], q[1])]));
                   notchDone = true;
                 }
               }
@@ -670,7 +683,7 @@ export async function buildParts(wasm: ManifoldToplevel, input: BuildInput, prog
           else warnings.push(`Tile ${tile.id}: tunnel lid has no room for register pins`);
           if (notchCut.length) { const u = wasm.Manifold.union(notchCut); lid = lid.subtract(u); base = base.subtract(u); }
           lidTiles.push(tile.id);
-          splitTall(lid, `${tile.id}-lid`, 'lid', tile.id, [`Register pins: ${reg.length}`], regPts, zSplit);
+          splitTall(lid, `${tile.id}-lid`, 'lid', tile.id, [`Register pins: ${reg.length}`], regPts, lid.boundingBox().min[2]);
           solid = base;
           notes.push('Has a removable tunnel lid');
         }
@@ -777,6 +790,19 @@ export async function buildParts(wasm: ManifoldToplevel, input: BuildInput, prog
   progress('Done', 1);
   boardCS.delete();
   return { parts, tiling, fit: fitOut, fittedGrid: grid, joints: jointFeatures, fixings: TF ? [] : fixings, hardware: TF ? jointHardware(jointFeatures, J) : hardware, lidTiles, separateModels, warnings, placedWarnings, testFit: testInfo };
+}
+
+/**
+ * A part without the loose crumbs (under 1 mm³) that cuts meeting almost flush can leave: paper-thin
+ * sheets and splinters that print as nothing and show as specks floating beside the part.
+ */
+export function dropCrumbs(wasm: ManifoldToplevel, m: Manifold): Manifold {
+  const pieces = m.decompose();
+  if (pieces.length < 2) { for (const q of pieces) q.delete(); return m; }
+  const keep = pieces.filter((q) => Math.abs(q.volume()) >= 1);
+  const out = keep.length === pieces.length ? m : keep.length ? wasm.Manifold.compose(keep) : m;
+  for (const q of pieces) q.delete();
+  return out;
 }
 
 /** How much room a bridge leaves above the board for the ground and water under it, in words. */

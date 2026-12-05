@@ -25,7 +25,8 @@ import { modelAreas } from './modelutil';
 import { time, timeAsync } from '../perf';
 
 /** 'terrain-edit' = a brush stroke: the cached base terrain stays, only the edited cells change. */
-export type ChangeKind = 'layout' | 'board' | 'terrain' | 'terrain-edit' | 'models' | 'settings' | 'build' | 'selection' | 'preview' | 'project' | 'measure' | 'snapshots' | 'areas' | 'sim';
+/** ('estimate': the nozzle and filament, which only change the filament estimate, not the parts) */
+export type ChangeKind = 'layout' | 'board' | 'terrain' | 'terrain-edit' | 'models' | 'settings' | 'estimate' | 'build' | 'selection' | 'preview' | 'project' | 'measure' | 'snapshots' | 'areas' | 'sim';
 
 export type Selection =
   | { kind: 'piece'; id: string }
