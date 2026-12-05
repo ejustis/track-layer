@@ -733,7 +733,7 @@ export class Panels {
       numRow('Wall / roof thickness', ps.wall, (v) => S((q) => { q.print.wall = v; }), { unit: 'mm' }),
       numRow('Fit tolerance', ps.tolerance, (v) => S((q) => { q.print.tolerance = v; }), { unit: 'mm' }),
       chkRow('Hollow tiles', ps.hollow, (v) => S((q) => { q.print.hollow = v; }), 'Shell plus internal ribs, open underneath with a solid bottom rim.'),
-      ps.hollow ? numRow('Rib spacing', ps.ribSpacing, (v) => S((q) => { q.print.ribSpacing = v; }), { unit: 'mm', hint: 'The shell bridges between ribs, so keep this at or below your printer\'s comfortable bridge length.' }) : null,
+      ps.hollow ? numRow('Rib spacing', ps.ribSpacing, (v) => S((q) => { q.print.ribSpacing = v; }), { unit: 'mm', hint: 'Each cell between the ribs gets one flat ceiling, a bridge from rib to rib, so keep this at or below your printer\'s comfortable bridge length.' }) : null,
       ps.hollow ? numRow('Rib thickness', ps.ribThickness, (v) => S((q) => { q.print.ribThickness = v; }), { unit: 'mm' }) : null,
       numRow('Wire hole width', ps.wireHole, (v) => S((q) => { q.print.wireHole = v; }), { unit: 'mm' }),
       chkRow('Underside labels', ps.labels, (v) => S((q) => { q.print.labels = v; })),

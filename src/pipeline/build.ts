@@ -18,6 +18,7 @@ import {
   planFixings, fixingCutters, fixingHardware, FixingFeature, HardwareItem,
 } from '../hardware/hardware';
 import { textPolys, textWidth, northArrow } from '../hardware/font';
+import { flatCeilingCavity, DEFAULT_CAVITY_CELL } from './cavity';
 
 export interface BuildInput {
   scale: Scale;
@@ -593,12 +594,11 @@ export async function buildParts(wasm: ManifoldToplevel, input: BuildInput, prog
     if (cavityGrid && !TF) {
       const cgd = cavityGrid;
       const rim = FX.style === 'glue' ? Math.max(print.wall, FX.glue.rimWidth) : Math.max(print.wall, 3);
-      const ci0 = Math.floor((fb.min[0] - cgd.x0) / cgd.cell) - 1, ci1 = Math.ceil((fb.max[0] - cgd.x0) / cgd.cell) + 1;
-      const cj0 = Math.floor((fb.min[1] - cgd.y0) / cgd.cell) - 1, cj1 = Math.ceil((fb.max[1] - cgd.y0) / cgd.cell) + 1;
-      // the cavity is lowered by the tolerance so simplifying it never thins the roof
-      let cav = tol > 0 ? heightfieldSolidAdaptive(wasm, cgd, ci0, ci1, cj0, cj1, -1, cgd.h, tol * 2, tol * 2) : heightfieldSolid(wasm, cgd, ci0, ci1, cj0, cj1, -1);
+      // flat ceilings, one per rib cell, so the hollow prints without supports (lowered by the
+      // tolerance so the simplified terrain surface never thins the roof)
+      const flat = flatCeilingCavity(wasm, cgd, [fb.min[0], fb.min[1]], [fb.max[0], fb.max[1]], print.ribSpacing > 0 ? print.ribSpacing : DEFAULT_CAVITY_CELL, tol);
       const inner = fp.offset(-rim, 'Miter', 2);
-      cav = cav.intersect(extrudeBetween(inner, -1, topZ));
+      let cav = flat ? flat.intersect(extrudeBetween(inner, -1, topZ)) : wasm.Manifold.union([]);
       const keep: Vec2[][] = [...cut.keep];
       for (const w of wirePoints) keep.push(disc(w.p, print.wireHole / 2 + roadHW + print.wall, 20));
       for (const p of regPts.slice(0, 3)) keep.push(disc(p, LIDS.pinDiameter / 2 + print.wall + 2, 16));
