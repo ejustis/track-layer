@@ -8,6 +8,7 @@ import type { Board } from '../board/board';
 import { HeightGrid, applyBrush, BrushKind, sample, makeGrid } from '../terrain/heightgrid';
 import { getCatalog, Catalog } from '../catalog/catalog';
 import type { BuildOutput, BuildInput } from '../pipeline/build';
+import type { Warning } from './warnings';
 import { BuildClient, Superseded } from '../pipeline/client';
 import { unpackMesh } from '../project/store';
 import type { TriMesh } from '../geometry/mesh';
@@ -47,6 +48,12 @@ export class App {
   snapshots: Snapshot[] = [];
   wasm: ManifoldToplevel | null = null;
   selection: Selection = null;
+  /** What the app currently flags (set by the warnings button), highlighted in the 2D plan and 3D view. */
+  warnings: Warning[] = [];
+  /** Highlight warnings on the board. */
+  showWarnings = true;
+  /** The warning the pointer is over in the warnings list: drawn stronger than the rest. */
+  warnFocus: Warning | null = null;
   preview: BuildOutput | null = null;
   build: BuildOutput | null = null;
   /** Last tiling seen, kept while a new preview is computing so seams don't flicker. */

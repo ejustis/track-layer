@@ -76,6 +76,8 @@ export interface BuildOutput {
   lidTiles: string[];
   separateModels: { name: string; at: Vec2 }[];
   warnings: string[];
+  /** Warnings that belong somewhere on the board, highlighted there in the 2D plan and 3D view. */
+  placedWarnings: PlacedWarning[];
   testFit?: { a: string; b: string; depth: number; capZ: number | null; seamLength: number };
 }
 
@@ -195,6 +197,10 @@ function overhangArea(m: Manifold, surfaceIDs: Set<number>): number {
   return area;
 }
 
+/** Where on the board a warning is about: lines (a bridge's deck, a road) and single points (mm). */
+export interface Where { lines?: Vec2[][]; points?: Vec2[] }
+export interface PlacedWarning { text: string; where: Where }
+
 export async function buildParts(wasm: ManifoldToplevel, input: BuildInput, progress: Progress = () => {}): Promise<BuildOutput> {
   const warnings: string[] = [];
   const cat = getCatalog(input.scale);
@@ -207,19 +213,19 @@ export async function buildParts(wasm: ManifoldToplevel, input: BuildInput, prog
   const grid = fit.grid;
   // a bridge whose underside leaves less room than the floor needs: the water and ground under it can't
   // go low enough, so they stop at the floor and the clearance is less than asked for
-  for (const b of fit.bridges) {
-    const low = underDeckFor(cat, input.fit, lv, b.style) + Math.min(0, ...b.deckRise.flat());
-    if (low < print.minFloor + 1) {
-      warnings.push(`${roomText(low)} under a ${b.style} bridge${b.water ? ' over water' : ''}: the ground and water under it stop at the minimum floor (${print.minFloor} mm), so it has less clearance than set. Raise "Ground level at the track", lower the bridge clearance${b.style === 'girder' ? ', or use a style without girders under the deck' : ''}.`);
-      break;
-    }
+  // (one warning for all of them, highlighted on each such bridge)
+  const placedWarnings: PlacedWarning[] = [];
+  const lowTrack = fit.bridges.map((b) => ({ b, low: underDeckFor(cat, input.fit, lv, b.style) + Math.min(0, ...b.deckRise.flat()) })).filter((x) => x.low < print.minFloor + 1);
+  if (lowTrack.length) {
+    const { b, low } = lowTrack.reduce((m, x) => (x.low < m.low ? x : m));
+    placedWarnings.push({ text: `${roomText(low)} under a ${b.style} bridge${b.water ? ' over water' : ''}${lowTrack.length > 1 ? ` (and ${lowTrack.length - 1} more)` : ''}: the ground and water under it stop at the minimum floor (${print.minFloor} mm), so it has less clearance than set. Raise "Ground level at the track", lower the bridge clearance${b.style === 'girder' ? ', or use a style without girders under the deck' : ''}.`,
+      where: { lines: lowTrack.flatMap((x) => x.b.deck) } });
   }
-  for (const rb of fit.roadBridges ?? []) {
-    const low = Math.min(...rb.top) - rb.deck - (rb.depth ?? 0) - rb.clearance;
-    if (low < print.minFloor + 1) {
-      warnings.push(`${roomText(low)} under the bridge carrying ${rb.name}: the ground and water under it stop at the minimum floor (${print.minFloor} mm), so it has less clearance than set. Lower the bridge clearance (Fit tab)${rb.style === 'girder' ? ', or give it a style without girders under the deck' : ''}.`);
-      break;
-    }
+  const lowRoad = (fit.roadBridges ?? []).map((rb) => ({ rb, low: Math.min(...rb.top) - rb.deck - (rb.depth ?? 0) - rb.clearance })).filter((x) => x.low < print.minFloor + 1);
+  if (lowRoad.length) {
+    const { rb, low } = lowRoad.reduce((m, x) => (x.low < m.low ? x : m));
+    placedWarnings.push({ text: `${roomText(low)} under the bridge carrying ${rb.name}${lowRoad.length > 1 ? ` (and ${lowRoad.length - 1} more road bridges)` : ''}: the ground and water under it stop at the minimum floor (${print.minFloor} mm), so it has less clearance than set. Lower the bridge clearance (Fit tab)${rb.style === 'girder' ? ', or give it a style without girders under the deck' : ''}.`,
+      where: { lines: lowRoad.map((x) => x.rb.line) } });
   }
   if (fit.rise.worstBreak > MAX_JOINT_BREAK + 1e-4) warnings.push(`The track's grade changes by ${(fit.rise.worstBreak * 100).toFixed(1)}% at a rail joint (more than ${(MAX_JOINT_BREAK * 100).toFixed(0)}%); lower the steepest grade or smooth the ground there`);
   const roadHW = C.roadbedWidth / 2;
@@ -283,7 +289,7 @@ export async function buildParts(wasm: ManifoldToplevel, input: BuildInput, prog
   }
   const fitOut = { runs: fit.runs, levels: lv, samples: fit.samples, centrelines: fit.centrelines, tunnelLines: fit.tunnelLines, bridgeLines: fit.bridgeLines, bridges: fit.bridges, roadGrades: fit.roadGrades, riversHeld: fit.riversHeld, bridgeClashes: fit.bridgeClashes, roadBridges: fit.roadBridges, rise: fit.rise, riseGrid: fit.riseGrid };
   if (input.previewOnly) {
-    return { parts: [], tiling, fit: fitOut, fittedGrid: grid, joints: [], fixings: [], hardware: [], lidTiles: [], separateModels: [], warnings };
+    return { parts: [], tiling, fit: fitOut, fittedGrid: grid, joints: [], fixings: [], hardware: [], lidTiles: [], separateModels: [], warnings, placedWarnings };
   }
 
   // feature context
@@ -754,7 +760,7 @@ export async function buildParts(wasm: ManifoldToplevel, input: BuildInput, prog
 
   progress('Done', 1);
   boardCS.delete();
-  return { parts, tiling, fit: fitOut, fittedGrid: grid, joints: jointFeatures, fixings: TF ? [] : fixings, hardware: TF ? jointHardware(jointFeatures, J) : hardware, lidTiles, separateModels, warnings, testFit: testInfo };
+  return { parts, tiling, fit: fitOut, fittedGrid: grid, joints: jointFeatures, fixings: TF ? [] : fixings, hardware: TF ? jointHardware(jointFeatures, J) : hardware, lidTiles, separateModels, warnings, placedWarnings, testFit: testInfo };
 }
 
 /** How much room a bridge leaves above the board for the ground and water under it, in words. */

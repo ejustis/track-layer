@@ -2,6 +2,12 @@
 
 All notable changes to Track Landscape Generator. Versions follow [Semantic Versioning](https://semver.org/); the format is based on [Keep a Changelog](https://keepachangelog.com/).
 
+## [Unreleased]
+
+### Added
+- **Warnings highlighted on the board**: warnings and errors that are about a place (a track piece, a road or river, a bridge, a tunnel, an open end) are now marked there in the 2D plan and the 3D view, red for errors and amber for warnings: a glow along the line or a ring round the point, with a "!" badge that names the warning on hover. Click a badge in the 3D view to open it. Pointing at a warning in the warnings list picks it out and fades the rest. The new Warnings button on both toolbars turns the highlights off and on.
+- **Too little room under a bridge shows with the preview**: the warning that a bridge's clearance would take the ground below the board no longer waits for a tile build, and it's marked on the bridges it's about (all of them, not only the first).
+
 ## [1.3.2] - 2026-12-04
 
 ### Added

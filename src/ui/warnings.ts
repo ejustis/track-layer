@@ -5,6 +5,11 @@ import type { TabId } from './panels';
 import { worldPieces } from '../track/layout';
 import { roadEarthworks, RoadGrade, RiverHeld, BridgeClash } from '../scenery/flatten';
 import { MAX_JOINT_BREAK } from '../terrain/grade';
+import type { Vec2 } from '../core';
+import type { Where } from '../pipeline/build';
+import { sampleSeg } from '../track/geometry';
+import { roadLine, areaOutline } from '../scenery/areas';
+import type { WorldPiece } from '../track/layout';
 
 export interface Warning {
   level: 'bad' | 'warn';
@@ -14,6 +19,30 @@ export interface Warning {
   /** Where to go to fix it. */
   tab: TabId;
   select?: Selection;
+  /** Where on the board it is, highlighted in the 2D plan and 3D view. */
+  where?: Where;
+}
+
+/** A track piece's centre lines. */
+const pieceLines = (wp: WorldPiece | undefined): Vec2[][] => (wp ? wp.paths.map((sg) => sampleSeg(sg, 4).map((q) => [q.x, q.y] as Vec2)) : []);
+
+/** An area's centre line (roads, rivers, paths) or outline (plots). */
+function areaLines(app: App, id: string): Vec2[][] {
+  const a = app.project.areas.find((x) => x.id === id);
+  if (!a || a.pts.length < (a.shape === 'path' ? 2 : 3)) return [];
+  if (a.shape === 'path') return [roadLine(a, app.cat.ratio)];
+  const o = areaOutline(a, app.cat.ratio);
+  return [[...o, o[0]]];
+}
+
+/** Points in order split where they jump (a tunnel's samples run in graph order only where they can). */
+function chain(pts: Vec2[], gap = 12): Vec2[][] {
+  const out: Vec2[][] = [];
+  for (const p of pts) {
+    const cur = out[out.length - 1], last = cur?.[cur.length - 1];
+    if (cur && Math.hypot(p[0] - last[0], p[1] - last[1]) <= gap) cur.push(p); else out.push([p]);
+  }
+  return out;
 }
 
 /** Roads that had to be steeper than their grade, from the latest fit preview or build. */
@@ -55,7 +84,7 @@ function earthworkWarnings(app: App): Warning[] {
     if (a.shape !== 'path' || a.kind === 'river') continue;
     const ew = roadEarthworks(app.terrain, a);
     if (Math.max(ew.cut, ew.fill) > limit) {
-      list.push({ level: 'warn', group: 'Scenery', tab: 'scenery', select: { kind: 'area', id: a.id },
+      list.push({ level: 'warn', group: 'Scenery', tab: 'scenery', select: { kind: 'area', id: a.id }, where: { lines: areaLines(app, a.id) },
         text: `${a.name} ${ew.cut >= ew.fill ? `cuts ${ew.cut.toFixed(0)} mm into the ground` : `is built up ${ew.fill.toFixed(0)} mm`} at its deepest` });
     }
   }
@@ -72,39 +101,45 @@ export function collectWarnings(app: App, ed: Editor2D, sim: TrainSim): Warning[
     const chk = ed.checks();
     const wps = worldPieces(cat, p.layout);
     const pieceSel = (i: number): Selection => (wps[i] ? { kind: 'piece', id: wps[i].placed.id } : null);
-    for (const o of chk.overlaps) out.push({ level: 'bad', group: 'Track', tab: 'track', select: pieceSel(o.a), text: `${wps[o.a]?.placed.piece} and ${wps[o.b]?.placed.piece} overlap` });
-    for (const o of chk.outside) out.push({ level: 'bad', group: 'Track', tab: 'track', select: pieceSel(o.piece), text: `${wps[o.piece]?.placed.piece} is off the board or within ${p.board.trackMargin} mm of its edge` });
-    if (chk.openEnds.length) out.push({ level: 'warn', group: 'Track', tab: 'track', text: `${chk.openEnds.length} open end${chk.openEnds.length === 1 ? '' : 's'}: the track doesn't close` });
+    for (const o of chk.overlaps) out.push({ level: 'bad', group: 'Track', tab: 'track', select: pieceSel(o.a), where: { lines: [...pieceLines(wps[o.a]), ...pieceLines(wps[o.b])] }, text: `${wps[o.a]?.placed.piece} and ${wps[o.b]?.placed.piece} overlap` });
+    for (const o of chk.outside) out.push({ level: 'bad', group: 'Track', tab: 'track', select: pieceSel(o.piece), where: { lines: pieceLines(wps[o.piece]) }, text: `${wps[o.piece]?.placed.piece} is off the board or within ${p.board.trackMargin} mm of its edge` });
+    if (chk.openEnds.length) out.push({ level: 'warn', group: 'Track', tab: 'track', where: { points: chk.openEnds.map((o) => [o.pose.x, o.pose.y] as Vec2) }, text: `${chk.openEnds.length} open end${chk.openEnds.length === 1 ? '' : 's'}: the track doesn't close` });
     const short = chk.inventory.rows.filter((r) => r.short > 0);
     if (short.length) out.push({ level: 'warn', group: 'Track', tab: 'track', text: `More pieces than you own: ${short.map((r) => `${r.short} × ${r.piece}`).join(', ')}` });
     // the grade: a joint where the change of grade is more than the joiners take
     const rise = (app.build ?? app.preview)?.fit.rise;
-    if (rise && rise.worstBreak > MAX_JOINT_BREAK + 1e-4) out.push({ level: 'warn', group: 'Track', tab: 'fit', text: `The grade changes by ${(rise.worstBreak * 100).toFixed(1)}% at a rail joint (more than ${(MAX_JOINT_BREAK * 100).toFixed(0)}%): the piece either side may not sit flat in its seat. Lower the steepest grade, or smooth the ground there.` });
+    if (rise && rise.worstBreak > MAX_JOINT_BREAK + 1e-4) out.push({ level: 'warn', group: 'Track', tab: 'fit', where: rise.worstAt ? { points: [rise.worstAt] } : undefined, text: `The grade changes by ${(rise.worstBreak * 100).toFixed(1)}% at a rail joint (more than ${(MAX_JOINT_BREAK * 100).toFixed(0)}%): the piece either side may not sit flat in its seat. Lower the steepest grade, or smooth the ground there.` });
   }
   // scenery
+  const fit = (app.build ?? app.preview)?.fit;
+  const rbLines = (road: string) => (fit?.roadBridges ?? []).filter((r) => r.road === road).map((r) => r.line);
   for (const x of ed.areaIssues()) {
     if (x.level === 'info') continue;
-    out.push({ level: x.level, group: 'Scenery', tab: 'scenery', select: { kind: 'area', id: x.area }, text: x.text });
+    out.push({ level: x.level, group: 'Scenery', tab: 'scenery', select: { kind: 'area', id: x.area }, where: { lines: areaLines(app, x.area) }, text: x.text });
   }
   out.push(...earthworkWarnings(app));
   for (const r of gradeProblems(app)) {
-    out.push({ level: 'warn', group: 'Scenery', tab: 'scenery', select: { kind: 'area', id: r.id }, text: gradeText(r) });
+    out.push({ level: 'warn', group: 'Scenery', tab: 'scenery', select: { kind: 'area', id: r.id }, where: { lines: areaLines(app, r.id) }, text: gradeText(r) });
   }
   for (const c of bridgeClashes(app)) {
-    out.push({ level: 'bad', group: 'Scenery', tab: 'scenery', select: { kind: 'area', id: c.road }, text: clashText(c) });
+    out.push({ level: 'bad', group: 'Scenery', tab: 'scenery', select: { kind: 'area', id: c.road }, where: { points: [c.at], lines: rbLines(c.road) }, text: clashText(c) });
   }
   for (const r of heldRivers(app)) {
-    out.push({ level: 'warn', group: 'Scenery', tab: 'scenery', select: { kind: 'area', id: r.road }, text: heldText(r) });
+    out.push({ level: 'warn', group: 'Scenery', tab: 'scenery', select: { kind: 'area', id: r.road }, where: { lines: [...areaLines(app, r.river), ...rbLines(r.road)] }, text: heldText(r) });
   }
   // fit preview
   if (app.previewState.error) out.push({ level: 'bad', group: 'Terrain fit', tab: 'fit', text: `The fit preview failed: ${app.previewState.error}` });
   // tunnels (needs the fit preview)
   const rep = app.preview ? sim.clearance() : null;
+  // (the thin-roof points that lie along a tunnel)
+  const thinIn = (lines: Vec2[][]) => (rep?.thin ?? []).filter((p) => lines.some((l) => l.some((q) => Math.hypot(q[0] - p[0], q[1] - p[1]) < 1)));
   for (const t of rep?.tunnels ?? []) {
     const name = `Tunnel ${t.index + 1}`;
-    if (!t.fits) out.push({ level: 'bad', group: 'Tunnels', tab: 'preview', text: `${name} is too tight for the ${t.needBy} (needs ${t.need.toFixed(1)} mm each side, bore gives ${t.bore.toFixed(1)} mm)` });
-    if (t.tooTall) out.push({ level: 'bad', group: 'Tunnels', tab: 'preview', text: `${name} is too low for the train` });
-    if (t.thinRoof) out.push({ level: 'warn', group: 'Tunnels', tab: 'fit', text: `${name}'s roof is only ${Math.max(0, t.roof).toFixed(1)} mm thick (minimum ${p.fit.roofMin} mm)` });
+    const pf = app.preview?.fit, run = pf?.runs[t.index], along = run ? chain(run.samples.map((i) => [pf!.samples[i].x, pf!.samples[i].y] as Vec2)) : [];
+    const tunnelAt: Where = { lines: along };
+    if (!t.fits) out.push({ level: 'bad', group: 'Tunnels', tab: 'preview', where: tunnelAt, text: `${name} is too tight for the ${t.needBy} (needs ${t.need.toFixed(1)} mm each side, bore gives ${t.bore.toFixed(1)} mm)` });
+    if (t.tooTall) out.push({ level: 'bad', group: 'Tunnels', tab: 'preview', where: tunnelAt, text: `${name} is too low for the train` });
+    if (t.thinRoof) out.push({ level: 'warn', group: 'Tunnels', tab: 'fit', where: { lines: along, points: thinIn(along) }, text: `${name}'s roof is only ${Math.max(0, t.roof).toFixed(1)} mm thick (minimum ${p.fit.roofMin} mm)` });
   }
   // built tiles
   const b = app.build;
@@ -113,6 +148,10 @@ export function collectWarnings(app: App, ed: Editor2D, sim: TrainSim): Warning[
     for (const part of b.parts.filter((x) => x.overhangArea > 50)) out.push({ level: 'warn', group: 'Tiles', tab: 'print', select: { kind: 'part', name: part.name }, text: `${part.name} has ${part.overhangArea.toFixed(0)} mm² of overhang steeper than 45°` });
     for (const w of b.warnings) out.push({ level: 'warn', group: 'Tiles', tab: 'print', text: w });
   }
+  // the fit's own warnings with a place on the board (too little room under a bridge): from the
+  // build, or the preview's fit before one
+  const placed = (b && !b.testFit ? b : app.preview)?.placedWarnings ?? [];
+  for (const w of placed) out.push({ level: 'warn', group: 'Terrain fit', tab: 'fit', text: w.text, where: w.where });
   const groups = ['Track', 'Scenery', 'Terrain fit', 'Tunnels', 'Tiles'];
   return out.sort((x, y) => groups.indexOf(x.group) - groups.indexOf(y.group) || (x.level === y.level ? 0 : x.level === 'bad' ? -1 : 1));
 }

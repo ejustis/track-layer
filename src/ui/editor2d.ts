@@ -318,6 +318,9 @@ export class Editor2D {
   private onMove(e: PointerEvent) {
     const s = this.evPt(e), p = this.toWorld(s);
     this.mouse = p;
+    // (a warning's badge names it on hover)
+    const tip = this.drag ? null : this.warningAt(s[0], s[1]);
+    if ((tip ?? '') !== this.canvas.title) this.canvas.title = tip ?? '';
     const d = this.drag;
     if (d?.mode === 'brush') { this.paint(p); return; } // redraw happens on the app's change notification
     if (d?.mode === 'pan') { this.userMoved = true; this.cx -= (s[0] - d.last[0]) / this.scale; this.cy += (s[1] - d.last[1]) / this.scale; d.last = s; }
@@ -1176,6 +1179,65 @@ export class Editor2D {
       }
       ctx.setLineDash([]);
     }
+    this.drawWarnings(dpr);
+  }
+
+  /** Warning badges drawn last frame (screen px), for the hover tooltip. */
+  private warnBadges: { x: number; y: number; r: number; text: string }[] = [];
+
+  /**
+   * Warnings highlighted where they are: a glow along each line (a bridge's deck, a road, a track
+   * piece) and a ring round each point, red for errors and amber for warnings, with a "!" badge that
+   * names the warning on hover. The one the pointer is over in the warnings list is drawn strongest.
+   */
+  private drawWarnings(dpr: number) {
+    const { ctx, app } = this;
+    this.warnBadges = [];
+    if (!app.showWarnings) return;
+    const list = app.warnings.filter((w) => w.where && ((w.where.lines?.some((l) => l.length) ?? false) || (w.where.points?.length ?? 0) > 0));
+    if (!list.length) return;
+    const focus = app.warnFocus;
+    const css = getComputedStyle(document.documentElement), hex = (n: string, f: string) => { const c = css.getPropertyValue(n).trim(); return /^#[0-9a-f]{6}$/i.test(c) ? c : f; };
+    const bad = hex('--bad', '#d62828'), warn = hex('--warn', '#f08c00');
+    const colour = (w: { level: string }) => (w.level === 'bad' ? bad : warn);
+    const rgba = (c: string, a: number) => { const n = parseInt(c.slice(1), 16); return `rgba(${n >> 16},${(n >> 8) & 255},${n & 255},${a})`; };
+    // (the focused one last, over the rest)
+    const order = [...list.filter((w) => !focus || w.text !== focus.text), ...list.filter((w) => focus && w.text === focus.text)];
+    for (const w of order) {
+      const c = colour(w), on = !!focus && w.text === focus.text, dim = !!focus && !on;
+      // (wider than a road, so it reads round one and not just as a tint on it)
+      const halo = Math.max((on ? 22 : 16) * dpr, (on ? 48 : 38) * (160 / this.app.cat.ratio) * this.scale);
+      ctx.lineCap = 'round'; ctx.lineJoin = 'round';
+      for (const l of w.where!.lines ?? []) {
+        if (!l.length) continue;
+        ctx.beginPath(); l.forEach((p, i) => { const q = this.toScreen(p); if (i) ctx.lineTo(q[0], q[1]); else ctx.moveTo(q[0], q[1]); });
+        if (l.length === 1) { const q = this.toScreen(l[0]); ctx.lineTo(q[0] + 0.01, q[1]); }
+        ctx.strokeStyle = rgba(c, dim ? 0.1 : on ? 0.45 : 0.3); ctx.lineWidth = halo; ctx.stroke();
+        ctx.strokeStyle = `rgba(255,255,255,${dim ? 0.3 : 0.9})`; ctx.lineWidth = (on ? 5 : 4) * dpr; ctx.stroke();
+        ctx.setLineDash([7 * dpr, 4 * dpr]); ctx.strokeStyle = rgba(c, dim ? 0.35 : 1); ctx.lineWidth = (on ? 3 : 2.5) * dpr; ctx.stroke(); ctx.setLineDash([]);
+      }
+      for (const p of w.where!.points ?? []) {
+        const q = this.toScreen(p), r = (on ? 15 : 11) * dpr;
+        ctx.beginPath(); ctx.arc(q[0], q[1], r, 0, Math.PI * 2);
+        ctx.fillStyle = rgba(c, dim ? 0.08 : 0.22); ctx.fill();
+        ctx.strokeStyle = rgba(c, dim ? 0.35 : 1); ctx.lineWidth = (on ? 3 : 2) * dpr; ctx.stroke();
+      }
+      // the badge: on the point, or partway along the first line
+      const first = w.where!.points?.[0] ?? (() => { const l = (w.where!.lines ?? []).find((x) => x.length)!; return l[Math.floor(l.length / 2)]; })();
+      const b = this.toScreen(first), br = (on ? 10 : 8) * dpr, bx = b[0] + 10 * dpr, by = b[1] - 10 * dpr;
+      ctx.globalAlpha = dim ? 0.45 : 1;
+      ctx.beginPath(); ctx.arc(bx, by, br, 0, Math.PI * 2); ctx.fillStyle = c; ctx.fill();
+      ctx.strokeStyle = '#fff'; ctx.lineWidth = 1.5 * dpr; ctx.stroke();
+      ctx.fillStyle = '#fff'; ctx.font = `700 ${(on ? 13 : 11) * dpr}px sans-serif`; ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+      ctx.fillText('!', bx, by + 0.5 * dpr); ctx.textBaseline = 'alphabetic'; ctx.globalAlpha = 1;
+      this.warnBadges.push({ x: bx, y: by, r: br + 2 * dpr, text: w.text });
+    }
+  }
+
+  /** The warning whose badge is under a screen point (canvas px), if any. */
+  warningAt(x: number, y: number): string | null {
+    for (let i = this.warnBadges.length - 1; i >= 0; i--) { const b = this.warnBadges[i]; if (Math.hypot(x - b.x, y - b.y) <= b.r) return b.text; }
+    return null;
   }
 
   /** Plan marks for a bridge's style: supports across the deck and a pattern along its edges. */
