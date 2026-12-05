@@ -90,6 +90,9 @@ export class View3D {
     this.controls.enableDamping = true;
     this.scene.add(new THREE.HemisphereLight(0xffffff, 0x445566, 1.4));
     const sun = new THREE.DirectionalLight(0xffffff, 1.6); sun.position.set(-600, -900, 1400); this.scene.add(sun);
+    // a dimmer light from below, so the undersides of the tiles (ribs, flat cavity ceilings, holes) show
+    // their shape when you orbit underneath; it never reaches faces that point up
+    const under = new THREE.DirectionalLight(0xffffff, 1.1); under.position.set(500, 800, -1400); this.scene.add(under);
     for (const g of Object.values(this.groups)) this.scene.add(g);
     new ResizeObserver(() => this.resize()).observe(host);
     this.renderer.domElement.addEventListener('pointermove', (e) => this.onHover(e));
@@ -115,6 +118,8 @@ export class View3D {
       if (!this.visible) return;
       if (this.previewMode && this.sim) this.animateTrain(dt);
       this.controls.update();
+      // the board slab hides the tiles' undersides: leave it out while looking from below the board
+      this.groups.board.visible = this.camera.position.z > 0;
       this.renderer.render(this.scene, this.camera);
       this.updateLabels();
     };
