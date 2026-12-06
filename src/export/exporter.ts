@@ -15,6 +15,7 @@ import { bbox, Polygon, Vec2 } from '../core';
 import type { Board } from '../board/board';
 import type { Assets } from '../project/store';
 import { saveLandscape } from '../project/store';
+import { estimate } from '../pipeline/filament';
 
 // ---------- parts list ----------
 export function partsList(p: Project, out: BuildOutput | null): string {
@@ -30,8 +31,10 @@ export function partsList(p: Project, out: BuildOutput | null): string {
   if (out) {
     lines.push('', '## Hardware', 'item,qty,note');
     for (const h of out.hardware) lines.push(`${h.item},${h.qty},${h.note ?? ''}`);
-    lines.push('', '## Printed parts', 'file,qty,size mm,fits printer,notes');
-    for (const part of out.parts) lines.push(`${part.name},${part.qty},${part.size.map((v) => v.toFixed(1)).join(' x ')},${part.fits ? 'yes' : 'NO'},${part.notes.join('; ')}`);
+    const est = estimate(out.parts, p.printer.nozzle ?? 0.4, p.filament);
+    lines.push('', '## Printed parts', `file,qty,size mm,fits printer,filament g (${p.filament.material}),print time h (rough),notes`);
+    out.parts.forEach((part, i) => lines.push(`${part.name},${part.qty},${part.size.map((v) => v.toFixed(1)).join(' x ')},${part.fits ? 'yes' : 'NO'},${(est.parts[i].grams * part.qty).toFixed(0)},${(est.parts[i].hours * part.qty).toFixed(1)},${part.notes.join('; ')}`));
+    lines.push(`total,,,,${est.grams.toFixed(0)},${est.hours.toFixed(1)},"${Math.round(est.metres)} m of ${p.filament.diameter} mm filament with a ${p.printer.nozzle ?? 0.4} mm nozzle; slicers differ, allow 5-10% more"`);
     if (out.warnings.length) { lines.push('', '## Warnings'); for (const w of out.warnings) lines.push(`- ${w}`); }
   }
   return lines.join('\n') + '\n';

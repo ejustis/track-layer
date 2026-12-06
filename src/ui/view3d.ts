@@ -12,6 +12,7 @@ import { uid, Vec3 } from '../core';
 import { time } from '../perf';
 import { worldPieces } from '../track/layout';
 import { sampleSeg } from '../track/geometry';
+import type { Warning } from './warnings';
 import { levelsFor, bridgeSettings } from '../terrain/fit';
 import { unpackMesh } from '../project/store';
 import { transformPoint, modelFootprint } from './modelutil';
@@ -55,7 +56,7 @@ export class View3D {
   section: { on: boolean; axis: 'x' | 'y'; at: number } = { on: false, axis: 'x', at: 0 };
   scaleUnits = false;
   onReadout: (s: string) => void = () => {};
-  private groups = { terrain: new THREE.Group(), track: new THREE.Group(), models: new THREE.Group(), parts: new THREE.Group(), overlay: new THREE.Group(), board: new THREE.Group(), areas: new THREE.Group(), routes: new THREE.Group(), train: new THREE.Group(), markers: new THREE.Group(), bridges: new THREE.Group() };
+  private groups = { terrain: new THREE.Group(), track: new THREE.Group(), models: new THREE.Group(), parts: new THREE.Group(), overlay: new THREE.Group(), board: new THREE.Group(), areas: new THREE.Group(), routes: new THREE.Group(), train: new THREE.Group(), markers: new THREE.Group(), bridges: new THREE.Group(), warnings: new THREE.Group() };
   private plane = new THREE.Plane(new THREE.Vector3(-1, 0, 0), 0);
   private ray = new THREE.Raycaster();
   private picks: { p: THREE.Vector3; normal?: THREE.Vector3; obj?: THREE.Object3D }[] = [];
@@ -89,6 +90,9 @@ export class View3D {
     this.controls.enableDamping = true;
     this.scene.add(new THREE.HemisphereLight(0xffffff, 0x445566, 1.4));
     const sun = new THREE.DirectionalLight(0xffffff, 1.6); sun.position.set(-600, -900, 1400); this.scene.add(sun);
+    // a dimmer light from below, so the undersides of the tiles (ribs, flat cavity ceilings, holes) show
+    // their shape when you orbit underneath; it never reaches faces that point up
+    const under = new THREE.DirectionalLight(0xffffff, 1.1); under.position.set(500, 800, -1400); this.scene.add(under);
     for (const g of Object.values(this.groups)) this.scene.add(g);
     new ResizeObserver(() => this.resize()).observe(host);
     this.renderer.domElement.addEventListener('pointermove', (e) => this.onHover(e));
@@ -104,6 +108,7 @@ export class View3D {
       if (k.has('build') || k.has('project')) this.rebuildParts();
       else if (k.has('areas') || k.has('models')) this.rebuildMarkers();
       if (k.has('measure') || k.has('project')) this.rebuildOverlay();
+      if (k.has('preview') || k.has('build') || k.has('terrain') || k.has('project')) this.rebuildWarnings();
       this.dirty = true;
     });
     const loop = () => {
@@ -113,6 +118,8 @@ export class View3D {
       if (!this.visible) return;
       if (this.previewMode && this.sim) this.animateTrain(dt);
       this.controls.update();
+      // the board slab hides the tiles' undersides: leave it out while looking from below the board
+      this.groups.board.visible = this.camera.position.z > 0;
       this.renderer.render(this.scene, this.camera);
       this.updateLabels();
     };
@@ -139,6 +146,21 @@ export class View3D {
     this.resize();
   }
   private framed = false;
+
+  /**
+   * Turn the camera to a stretch of the board (min and max corners, mm): looking at its middle from the
+   * same direction as now, near enough that it fills about half the view.
+   */
+  focusOn(min: Vec2, max: Vec2) {
+    const grid = this.app.build?.fittedGrid ?? this.app.preview?.fittedGrid ?? this.app.terrain;
+    const cx = (min[0] + max[0]) / 2, cy = (min[1] + max[1]) / 2, size = Math.max(80, Math.hypot(max[0] - min[0], max[1] - min[1]));
+    const target = new THREE.Vector3(cx, cy, sample(grid, cx, cy));
+    const dir = this.camera.position.clone().sub(this.controls.target).normalize();
+    this.controls.target.copy(target);
+    this.camera.position.copy(target.clone().add(dir.multiplyScalar(size * 1.6)));
+    this.controls.update();
+    this.dirty = true;
+  }
 
   frame() {
     const { w, l } = this.app.boardSize();
@@ -758,6 +780,67 @@ export class View3D {
     }
   }
 
+  private warnLabels: HTMLDivElement[] = [];
+  /** Called when a warning's badge is clicked (opens its tab and selects what it's about). */
+  onWarningClick?: (w: Warning) => void;
+
+  /**
+   * Warnings highlighted where they are, laid over the ground and drawn through it (so one inside a
+   * mountain or under a bridge still shows): a band along each line and a ring round each point, red
+   * for errors and amber for warnings, with a "!" badge that names it on hover and opens it on click.
+   */
+  rebuildWarnings() {
+    const g = this.groups.warnings;
+    for (const c of [...g.children]) { g.remove(c); const m = c as THREE.Mesh; m.geometry?.dispose(); (m.material as THREE.Material)?.dispose?.(); }
+    for (const l of this.warnLabels) l.remove();
+    this.warnLabels = [];
+    this.dirty = true;
+    const app = this.app;
+    if (!app.showWarnings) return;
+    const grid = app.build?.fittedGrid ?? app.preview?.fittedGrid ?? app.terrain;
+    const k = 160 / app.cat.ratio, lift = 1.5 * k;
+    const css = getComputedStyle(document.documentElement);
+    const colour = (w: Warning) => (w.level === 'bad' ? css.getPropertyValue('--bad').trim() || '#d62828' : css.getPropertyValue('--warn').trim() || '#f08c00');
+    const focus = app.warnFocus;
+    const z = (x: number, y: number) => sample(grid, x, y) + lift;
+    const mat = (c: string, opacity: number) => new THREE.MeshBasicMaterial({ color: new THREE.Color(c), transparent: true, opacity, side: THREE.DoubleSide, depthTest: false, depthWrite: false });
+    const band = (line: Vec2[], w: number, m: THREE.Material, order: number) => {
+      const pts = densify(line, 3);
+      if (pts.length < 2) return;
+      const L = offsetPolyline(pts, w / 2), R = offsetPolyline(pts, -w / 2), pos: number[] = [], idx: number[] = [];
+      pts.forEach((p, i) => {
+        const h = z(p[0], p[1]);
+        pos.push(L[i][0], L[i][1], h, R[i][0], R[i][1], h);
+        if (i) { const q = (i - 1) * 2; idx.push(q, q + 1, q + 3, q, q + 3, q + 2); }
+      });
+      const geo = new THREE.BufferGeometry(); geo.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3)); geo.setIndex(idx);
+      const mesh = new THREE.Mesh(geo, m); mesh.renderOrder = order; g.add(mesh);
+    };
+    for (const w of app.warnings) {
+      const lines = (w.where?.lines ?? []).filter((l) => l.length), points = [...(w.where?.points ?? [])];
+      if (!lines.length && !points.length) continue;
+      const c = colour(w), on = !!focus && focus.text === w.text, dim = !!focus && !on, o = dim ? 0.35 : 1;
+      for (const l of lines) {
+        if (l.length === 1) { points.push(l[0]); continue; }
+        // (wider than a road, so it reads round one), with a bright core along the middle
+        band(l, (on ? 46 : 36) * k, mat(c, (on ? 0.4 : 0.28) * o), 20);
+        band(l, (on ? 3 : 2.2) * k, mat(c, 0.95 * o), 21);
+      }
+      for (const p of points) {
+        const r = (on ? 14 : 10) * k;
+        const ring = new THREE.Mesh(new THREE.RingGeometry(r - 1.2 * k, r, 40), mat(c, 0.95 * o));
+        const disc = new THREE.Mesh(new THREE.CircleGeometry(r - 1.2 * k, 40), mat(c, 0.25 * o));
+        for (const m of [ring, disc]) { m.position.set(p[0], p[1], z(p[0], p[1])); m.renderOrder = 21; g.add(m); }
+      }
+      const at = points[0] ?? (() => { const l = lines.find((x) => x.length > 1) ?? lines[0]; return l[Math.floor(l.length / 2)]; })();
+      const d = document.createElement('div');
+      d.className = `label3d warnmark ${w.level}${on ? ' focus' : ''}${dim ? ' dim' : ''}`; d.textContent = '!'; d.title = w.text;
+      d.onclick = (e) => { e.stopPropagation(); this.onWarningClick?.(w); };
+      (d as any).world = new THREE.Vector3(at[0], at[1], z(at[0], at[1]) + 3 * k);
+      this.labelHost.appendChild(d); this.warnLabels.push(d);
+    }
+  }
+
   rebuildOverlay() {
     const g = this.groups.overlay; this.clear(g);
     for (const l of this.labels) l.remove();
@@ -782,7 +865,7 @@ export class View3D {
 
   private updateLabels() {
     const r = this.renderer.domElement.getBoundingClientRect();
-    for (const l of [...this.labels, ...(this.groups.markers.visible ? this.markerLabels : [])]) {
+    for (const l of [...this.labels, ...(this.groups.markers.visible ? this.markerLabels : []), ...this.warnLabels]) {
       const v = ((l as any).world as THREE.Vector3).clone().project(this.camera);
       l.style.display = v.z < 1 ? '' : 'none';
       l.style.left = `${((v.x + 1) / 2) * r.width}px`; l.style.top = `${((1 - v.y) / 2) * r.height}px`;

@@ -2,6 +2,27 @@
 
 All notable changes to Track Landscape Generator. Versions follow [Semantic Versioning](https://semver.org/); the format is based on [Keep a Changelog](https://keepachangelog.com/).
 
+## [Unreleased]
+
+### Added
+- **Warnings highlighted on the board**: warnings and errors that are about a place (a track piece, a road or river, a bridge, a tunnel, an open end) are now marked there in the 2D plan and the 3D view, red for errors and amber for warnings: a glow along the line or a ring round the point, with a "!" badge that names the warning on hover. Click a badge in the 3D view to open it. Pointing at a warning in the warnings list picks it out and fades the rest. The new Warnings button on both toolbars turns the highlights off and on.
+- **Every warning has a button**: in the warnings list each one now offers **Fix** where a change clears it, and **Show** where it needs your call (it opens the warning and zooms the 2D plan, and the 3D view when it's showing, to it). Fixes are undoable:
+  - too little room under a bridge: lower the bridge clearance by the shortfall, or raise the ground level at the track where the clearance can't give enough;
+  - a road steeper than its grade: let it climb that steep;
+  - a road or path cutting deep into the ground: wind it up the slope in switchbacks;
+  - a tunnel too tight for the train: widen the bores;
+  - an area with too few points: remove it;
+  - the fit preview failed: run it again.
+- **Filament estimate**: the Finalize tab now says how much filament the built parts take (weight, metres of filament, 1 kg spools, and the cost if you give a price per kg) and roughly how long they take to print, with each part's share in the parts table and in the parts list (CSV). Set the material (PLA, PLA+, PETG, ABS, ASA, TPU), its diameter and your slicer's infill on the new Filament card. The estimate counts the skin your slicer lays over every surface plus the infill inside the thick parts. The time comes from an average print speed you can match to your printer from one sliced tile.
+- **Settings for your nozzle**: pick the printer's nozzle (0.2–1 mm) and the Finalize tab lists the print settings that suit it (walls and ribs a whole number of lines wide, rib spacing, minimum floor, mesh tolerance, fit tolerance), with **Use these settings** to apply them (undoable), and what to set in your slicer: layer height, line width, perimeters, top and bottom layers, infill and max volumetric speed. Changing the nozzle or filament keeps the built tiles.
+- **Too little room under a bridge shows with the preview**: the warning that a bridge's clearance would take the ground below the board no longer waits for a tile build, and it's marked on the bridges it's about (all of them, not only the first).
+
+### Fixed
+- **Hollow tiles print without supports**: the ceilings inside hollow tiles followed the ground, so wherever it sloped they tilted a little, and slicers asked for supports all over the inside of the tiles (which are hard to get out). Each cell between the ribs now has one flat ceiling, a short bridge from rib to rib, set as high as that cell's ground allows. Tiles take a little more plastic: about 12 % on the River valley demo.
+- **No more jagged ridges inside a road's bends**: where a climbing road bends back on itself, the ground inside the bend stood in stepped ridges and 1–2.5 mm jumps (worst on steep roads and hairpins). The banks of every stretch of road within reach now hold the ground together: it lies between the lowest of their cut banks and the highest of their fills, rounded smoothly into each, and where two stretches are too close for banks it runs straight from one's edge to the other's.
+- **No floating specks in tiles with removable tunnel lids**: the lid's cut met the tile's edges and the tops of the bore's walls exactly flush, which left paper-thin sheets on the seam faces and at the lid's split; it now reaches past the edges and splits half a millimetre down the walls. Any crumb under 1 mm³ left by cuts meeting is dropped from every part.
+- **Tunnel lid pins on a grade**: on climbing track the lid's register-pin holes and finger notch were cut at the split height of level track, so they ended up buried in the tile under the lid (and the lid had no holes). They now rise with the track.
+
 ## [1.3.2] - 2026-12-04
 
 ### Added

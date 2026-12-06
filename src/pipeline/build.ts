@@ -18,6 +18,7 @@ import {
   planFixings, fixingCutters, fixingHardware, FixingFeature, HardwareItem,
 } from '../hardware/hardware';
 import { textPolys, textWidth, northArrow } from '../hardware/font';
+import { flatCeilingCavity, DEFAULT_CAVITY_CELL } from './cavity';
 
 export interface BuildInput {
   scale: Scale;
@@ -62,6 +63,9 @@ export interface Part {
   fits: boolean;
   qty: number;
   overhangArea: number;
+  /** solid volume (mm³) and surface area (mm²) of one copy, for the filament estimate */
+  volume: number;
+  area: number;
   notes: string[];
 }
 
@@ -76,6 +80,8 @@ export interface BuildOutput {
   lidTiles: string[];
   separateModels: { name: string; at: Vec2 }[];
   warnings: string[];
+  /** Warnings that belong somewhere on the board, highlighted there in the 2D plan and 3D view. */
+  placedWarnings: PlacedWarning[];
   testFit?: { a: string; b: string; depth: number; capZ: number | null; seamLength: number };
 }
 
@@ -195,6 +201,26 @@ function overhangArea(m: Manifold, surfaceIDs: Set<number>): number {
   return area;
 }
 
+/** Where on the board a warning is about: lines (a bridge's deck, a road) and single points (mm). */
+export interface Where { lines?: Vec2[][]; points?: Vec2[] }
+/** A fit setting change that clears a warning (applied to the project's Fit settings by "Fix"). */
+export interface WarningFix { label: string; fit: Partial<FitParams> }
+export interface PlacedWarning { text: string; where: Where; fix?: WarningFix }
+
+/**
+ * The fix for too little room under a bridge (`low`, the ground's level under it; it needs to be at
+ * least `need`): the bridge clearance lowered by the shortfall (to the half millimetre below), or where
+ * that would leave under a millimetre, and `raise` allows it (the track's bridges, which rise with the
+ * track), the ground level at the track raised by it instead.
+ */
+function roomFix(clearance: number, formation: number, low: number, need: number, raise: boolean): WarningFix | undefined {
+  const short = need - low, c = Math.floor((clearance - short) * 2) / 2;
+  if (c >= 1) return { label: `Lower the bridge clearance to ${c} mm`, fit: { bridgeClearance: c } };
+  if (!raise) return undefined;
+  const f = Math.ceil((formation + short) * 2) / 2;
+  return { label: `Raise the ground level at the track to ${f} mm`, fit: { formationHeight: f } };
+}
+
 export async function buildParts(wasm: ManifoldToplevel, input: BuildInput, progress: Progress = () => {}): Promise<BuildOutput> {
   const warnings: string[] = [];
   const cat = getCatalog(input.scale);
@@ -207,19 +233,19 @@ export async function buildParts(wasm: ManifoldToplevel, input: BuildInput, prog
   const grid = fit.grid;
   // a bridge whose underside leaves less room than the floor needs: the water and ground under it can't
   // go low enough, so they stop at the floor and the clearance is less than asked for
-  for (const b of fit.bridges) {
-    const low = underDeckFor(cat, input.fit, lv, b.style) + Math.min(0, ...b.deckRise.flat());
-    if (low < print.minFloor + 1) {
-      warnings.push(`${roomText(low)} under a ${b.style} bridge${b.water ? ' over water' : ''}: the ground and water under it stop at the minimum floor (${print.minFloor} mm), so it has less clearance than set. Raise "Ground level at the track", lower the bridge clearance${b.style === 'girder' ? ', or use a style without girders under the deck' : ''}.`);
-      break;
-    }
+  // (one warning for all of them, highlighted on each such bridge)
+  const placedWarnings: PlacedWarning[] = [];
+  const lowTrack = fit.bridges.map((b) => ({ b, low: underDeckFor(cat, input.fit, lv, b.style) + Math.min(0, ...b.deckRise.flat()) })).filter((x) => x.low < print.minFloor + 1);
+  if (lowTrack.length) {
+    const { b, low } = lowTrack.reduce((m, x) => (x.low < m.low ? x : m));
+    placedWarnings.push({ text: `${roomText(low)} under a ${b.style} bridge${b.water ? ' over water' : ''}${lowTrack.length > 1 ? ` (and ${lowTrack.length - 1} more)` : ''}: the ground and water under it stop at the minimum floor (${print.minFloor} mm), so it has less clearance than set. Raise "Ground level at the track", lower the bridge clearance${b.style === 'girder' ? ', or use a style without girders under the deck' : ''}.`,
+      where: { lines: lowTrack.flatMap((x) => x.b.deck) }, fix: roomFix(bridgeSettings(cat, input.fit).clearance, input.fit.formationHeight, low, print.minFloor + 1, true) });
   }
-  for (const rb of fit.roadBridges ?? []) {
-    const low = Math.min(...rb.top) - rb.deck - (rb.depth ?? 0) - rb.clearance;
-    if (low < print.minFloor + 1) {
-      warnings.push(`${roomText(low)} under the bridge carrying ${rb.name}: the ground and water under it stop at the minimum floor (${print.minFloor} mm), so it has less clearance than set. Lower the bridge clearance (Fit tab)${rb.style === 'girder' ? ', or give it a style without girders under the deck' : ''}.`);
-      break;
-    }
+  const lowRoad = (fit.roadBridges ?? []).map((rb) => ({ rb, low: Math.min(...rb.top) - rb.deck - (rb.depth ?? 0) - rb.clearance })).filter((x) => x.low < print.minFloor + 1);
+  if (lowRoad.length) {
+    const { rb, low } = lowRoad.reduce((m, x) => (x.low < m.low ? x : m));
+    placedWarnings.push({ text: `${roomText(low)} under the bridge carrying ${rb.name}${lowRoad.length > 1 ? ` (and ${lowRoad.length - 1} more road bridges)` : ''}: the ground and water under it stop at the minimum floor (${print.minFloor} mm), so it has less clearance than set. Lower the bridge clearance (Fit tab)${rb.style === 'girder' ? ', or give it a style without girders under the deck' : ''}.`,
+      where: { lines: lowRoad.map((x) => x.rb.line) }, fix: roomFix(rb.clearance, input.fit.formationHeight, low, print.minFloor + 1, false) });
   }
   if (fit.rise.worstBreak > MAX_JOINT_BREAK + 1e-4) warnings.push(`The track's grade changes by ${(fit.rise.worstBreak * 100).toFixed(1)}% at a rail joint (more than ${(MAX_JOINT_BREAK * 100).toFixed(0)}%); lower the steepest grade or smooth the ground there`);
   const roadHW = C.roadbedWidth / 2;
@@ -283,7 +309,7 @@ export async function buildParts(wasm: ManifoldToplevel, input: BuildInput, prog
   }
   const fitOut = { runs: fit.runs, levels: lv, samples: fit.samples, centrelines: fit.centrelines, tunnelLines: fit.tunnelLines, bridgeLines: fit.bridgeLines, bridges: fit.bridges, roadGrades: fit.roadGrades, riversHeld: fit.riversHeld, bridgeClashes: fit.bridgeClashes, roadBridges: fit.roadBridges, rise: fit.rise, riseGrid: fit.riseGrid };
   if (input.previewOnly) {
-    return { parts: [], tiling, fit: fitOut, fittedGrid: grid, joints: [], fixings: [], hardware: [], lidTiles: [], separateModels: [], warnings };
+    return { parts: [], tiling, fit: fitOut, fittedGrid: grid, joints: [], fixings: [], hardware: [], lidTiles: [], separateModels: [], warnings, placedWarnings };
   }
 
   // feature context
@@ -349,7 +375,9 @@ export async function buildParts(wasm: ManifoldToplevel, input: BuildInput, prog
     return wasm.Manifold.union(hulls);
   };
   let lidCSWorld: CrossSection | null = null;
-  const zSplit = lv.boreWallTop;
+  // (half a millimetre down the bore's walls: split exactly at their top, the lid's cut met the bore's
+  // edge flush and left paper-thin slivers in the tile)
+  const zSplit = lv.boreWallTop - 0.5;
   if (fit.tunnelLines.length) {
     if (LIDS.mode === 'removable') lidCSWorld = corridor(wasm, fit.tunnelLines, lv.boreHalfWidth + LIDS.margin);
     for (const run of fit.runs) {
@@ -442,6 +470,7 @@ export async function buildParts(wasm: ManifoldToplevel, input: BuildInput, prog
 
   const pushPart = (m: Manifold, name: string, kind: PartKind, tile: string | undefined, notes: string[] = [], qty = 1) => {
     if (m.isEmpty()) return;
+    m = dropCrumbs(wasm, m);
     const b = m.boundingBox();
     const offset: Vec3 = [-b.min[0], -b.min[1], -b.min[2]];
     const moved = m.translate(offset);
@@ -451,7 +480,7 @@ export async function buildParts(wasm: ManifoldToplevel, input: BuildInput, prog
     if (!fits) notes.push(`Does not fit the printer (${size.map((v) => v.toFixed(0)).join(' × ')} mm)`);
     parts.push({
       name, kind, tile, mesh: toTriMesh(moved), world: { min: [...b.min] as Vec3, max: [...b.max] as Vec3 }, offset, size, fits, qty,
-      overhangArea: overhangArea(m, surfaceIDs), notes,
+      overhangArea: overhangArea(m, surfaceIDs), volume: Math.abs(m.volume()), area: m.surfaceArea(), notes,
     });
     moved.delete();
   };
@@ -565,12 +594,11 @@ export async function buildParts(wasm: ManifoldToplevel, input: BuildInput, prog
     if (cavityGrid && !TF) {
       const cgd = cavityGrid;
       const rim = FX.style === 'glue' ? Math.max(print.wall, FX.glue.rimWidth) : Math.max(print.wall, 3);
-      const ci0 = Math.floor((fb.min[0] - cgd.x0) / cgd.cell) - 1, ci1 = Math.ceil((fb.max[0] - cgd.x0) / cgd.cell) + 1;
-      const cj0 = Math.floor((fb.min[1] - cgd.y0) / cgd.cell) - 1, cj1 = Math.ceil((fb.max[1] - cgd.y0) / cgd.cell) + 1;
-      // the cavity is lowered by the tolerance so simplifying it never thins the roof
-      let cav = tol > 0 ? heightfieldSolidAdaptive(wasm, cgd, ci0, ci1, cj0, cj1, -1, cgd.h, tol * 2, tol * 2) : heightfieldSolid(wasm, cgd, ci0, ci1, cj0, cj1, -1);
+      // flat ceilings, one per rib cell, so the hollow prints without supports (lowered by the
+      // tolerance so the simplified terrain surface never thins the roof)
+      const flat = flatCeilingCavity(wasm, cgd, [fb.min[0], fb.min[1]], [fb.max[0], fb.max[1]], print.ribSpacing > 0 ? print.ribSpacing : DEFAULT_CAVITY_CELL, tol);
       const inner = fp.offset(-rim, 'Miter', 2);
-      cav = cav.intersect(extrudeBetween(inner, -1, topZ));
+      let cav = flat ? flat.intersect(extrudeBetween(inner, -1, topZ)) : wasm.Manifold.union([]);
       const keep: Vec2[][] = [...cut.keep];
       for (const w of wirePoints) keep.push(disc(w.p, print.wireHole / 2 + roadHW + print.wall, 20));
       for (const p of regPts.slice(0, 3)) keep.push(disc(p, LIDS.pinDiameter / 2 + print.wall + 2, 16));
@@ -606,7 +634,11 @@ export async function buildParts(wasm: ManifoldToplevel, input: BuildInput, prog
     const notes: string[] = [];
     // tunnel lids
     if (lidCSWorld && !TF) {
-      const lidCS = lidCSWorld.intersect(fp);
+      // (the lid's cut reaches past the tile's edges: flush with them, it left paper-thin slivers on the
+      // seam faces)
+      const fpOut = fp.offset(1, 'Miter', 2);
+      const lidCS = lidCSWorld.intersect(fpOut);
+      fpOut.delete();
       if (!lidCS.isEmpty()) {
         const lidCut = lift(extrudeBetween(lidCS, zSplit, topZ + 3));
         let lid = solid.intersect(lidCut);
@@ -634,11 +666,14 @@ export async function buildParts(wasm: ManifoldToplevel, input: BuildInput, prog
               const h = Math.atan2(b[1] - a[1], b[0] - a[0]);
               for (const sgn of [1, -1]) {
                 const p: Vec2 = [b[0] - Math.sin(h) * off * sgn, b[1] + Math.cos(h) * off * sgn];
-                if (!pointInRings(p, tile.rings) || sample(grid, p[0], p[1]) < zSplit + depth + print.wall) continue;
-                reg.push(wasm.Manifold.cylinder(2 * depth, pinR, pinR, 20).translate([p[0], p[1], zSplit - depth]));
+                // (the split rises with the track on a grade: at the plain split height the holes were
+                // buried in the base, under the lid)
+                const zs = zSplit + riseAt(RG, p[0], p[1]);
+                if (!pointInRings(p, tile.rings) || sample(grid, p[0], p[1]) < zs + depth + print.wall) continue;
+                reg.push(wasm.Manifold.cylinder(2 * depth, pinR, pinR, 20).translate([p[0], p[1], zs - depth]));
                 if (LIDS.notch && !notchDone) {
                   const q: Vec2 = [b[0] - Math.sin(h) * (lv.boreHalfWidth + LIDS.margin) * sgn, b[1] + Math.cos(h) * (lv.boreHalfWidth + LIDS.margin) * sgn];
-                  notchCut.push(wasm.Manifold.cube([14, 8, 5], true).rotate([0, 0, (h * 180) / Math.PI]).translate([q[0], q[1], zSplit]));
+                  notchCut.push(wasm.Manifold.cube([14, 8, 5], true).rotate([0, 0, (h * 180) / Math.PI]).translate([q[0], q[1], zSplit + riseAt(RG, q[0], q[1])]));
                   notchDone = true;
                 }
               }
@@ -648,7 +683,7 @@ export async function buildParts(wasm: ManifoldToplevel, input: BuildInput, prog
           else warnings.push(`Tile ${tile.id}: tunnel lid has no room for register pins`);
           if (notchCut.length) { const u = wasm.Manifold.union(notchCut); lid = lid.subtract(u); base = base.subtract(u); }
           lidTiles.push(tile.id);
-          splitTall(lid, `${tile.id}-lid`, 'lid', tile.id, [`Register pins: ${reg.length}`], regPts, zSplit);
+          splitTall(lid, `${tile.id}-lid`, 'lid', tile.id, [`Register pins: ${reg.length}`], regPts, lid.boundingBox().min[2]);
           solid = base;
           notes.push('Has a removable tunnel lid');
         }
@@ -754,7 +789,20 @@ export async function buildParts(wasm: ManifoldToplevel, input: BuildInput, prog
 
   progress('Done', 1);
   boardCS.delete();
-  return { parts, tiling, fit: fitOut, fittedGrid: grid, joints: jointFeatures, fixings: TF ? [] : fixings, hardware: TF ? jointHardware(jointFeatures, J) : hardware, lidTiles, separateModels, warnings, testFit: testInfo };
+  return { parts, tiling, fit: fitOut, fittedGrid: grid, joints: jointFeatures, fixings: TF ? [] : fixings, hardware: TF ? jointHardware(jointFeatures, J) : hardware, lidTiles, separateModels, warnings, placedWarnings, testFit: testInfo };
+}
+
+/**
+ * A part without the loose crumbs (under 1 mm³) that cuts meeting almost flush can leave: paper-thin
+ * sheets and splinters that print as nothing and show as specks floating beside the part.
+ */
+export function dropCrumbs(wasm: ManifoldToplevel, m: Manifold): Manifold {
+  const pieces = m.decompose();
+  if (pieces.length < 2) { for (const q of pieces) q.delete(); return m; }
+  const keep = pieces.filter((q) => Math.abs(q.volume()) >= 1);
+  const out = keep.length === pieces.length ? m : keep.length ? wasm.Manifold.compose(keep) : m;
+  for (const q of pieces) q.delete();
+  return out;
 }
 
 /** How much room a bridge leaves above the board for the ground and water under it, in words. */

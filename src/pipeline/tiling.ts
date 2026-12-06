@@ -1,7 +1,7 @@
 import { Polygon, Vec2, bbox, pointInRings } from '../core';
 import type { ManifoldToplevel } from 'manifold-3d';
 
-export interface Printer { bedX: number; bedY: number; maxZ: number; margin: number }
+export interface Printer { bedX: number; bedY: number; maxZ: number; margin: number; /** nozzle diameter (mm) */ nozzle?: number }
 
 export interface AvoidPoint { p: Vec2; r: number; w: number; why: string }
 

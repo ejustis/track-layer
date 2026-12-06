@@ -4,6 +4,7 @@ import { getCatalog } from '../catalog/catalog';
 import { defaultFit } from '../terrain/fit';
 import { defaultNoise } from '../terrain/noise';
 import { defaultPreview } from '../sim/train';
+import { defaultFilament } from '../pipeline/filament';
 
 /**
  * Starting values. These are educated guesses for a 0.4 mm nozzle; the plan says the real
@@ -29,7 +30,8 @@ export function defaultProject(scale: Scale = 'N'): Project {
     bridges: [],
     areas: [],
     fit: defaultFit(cat),
-    printer: { bedX: 256, bedY: 256, maxZ: 250, margin: 5 },
+    printer: { bedX: 256, bedY: 256, maxZ: 250, margin: 5, nozzle: 0.4 },
+    filament: defaultFilament(),
     print: {
       minFloor: 2, wall: 1.6, tolerance: 0.3, hollow: true, ribSpacing: 25, ribThickness: 1.2,
       wireHole: 6, labels: true, portals: true, cell: ho ? 1.5 : 1, meshTolerance: 0.1,

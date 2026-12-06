@@ -15,6 +15,7 @@ import { APP_VERSION } from './version';
 import { TrainSim } from './sim/sim';
 import { routeText } from './ui/preview-panel';
 import { collectWarnings, Warning } from './ui/warnings';
+import type { Vec2 } from './core';
 
 const app = new App();
 (window as any).app = app; // handy for debugging in the console
@@ -70,6 +71,11 @@ const previewBar = (): Node[] => {
     el('div', { class: `seg preview-status ${st.level}`, role: 'status' }, st.text),
   ];
 };
+// warnings highlighted on the board, in both views
+const redrawWarnings = () => { editor.draw(); view3d.rebuildWarnings(); };
+const warnToggle = () => btn('Warnings', () => { app.showWarnings = !app.showWarnings; redrawWarnings(); renderTb2(); renderTb3(); }, app.showWarnings ? 'active' : '',
+  'Highlight warnings and errors where they are on the board, in the 2D plan and 3D view');
+
 const renderTb3 = () => {
   if (view3d.previewMode) { tb3.replaceChildren(...previewBar()); return; }
   tb3.replaceChildren(
@@ -82,6 +88,7 @@ const renderTb3 = () => {
       btn(view3d.showTiles ? 'Show terrain' : 'Show tiles', () => { view3d.showTiles = !view3d.showTiles; view3d.rebuildParts(); view3d.rebuildTerrain(); renderTb3(); }),
       btn('Scenery markers', () => { view3d.showMarkers = !view3d.showMarkers; view3d.rebuildMarkers(); renderTb3(); }, view3d.showMarkers ? 'active' : '',
         'Outline and name the scenery on the built tiles (shown when the tiles are built and not exploded)'),
+      warnToggle(),
       btn(view3d.scaleUnits ? 'Units: scale' : 'Units: mm', () => { view3d.scaleUnits = !view3d.scaleUnits; view3d.rebuildOverlay(); renderTb3(); }),
     ),
     seg(el('label', { title: 'Cross-section' }, secOn, secAxis, secPos)),
@@ -107,6 +114,7 @@ const renderTb2 = () => tb2.replaceChildren(
     btn('Fit view', () => { editor.fit(); editor.draw(); }),
     btn('Refresh preview', () => app.runPreview()),
   ),
+  seg(warnToggle()),
 );
 renderTb2();
 v2host.appendChild(tb2);
@@ -205,17 +213,42 @@ const warnPop = el('div', { class: 'warn-pop', role: 'dialog', 'aria-label': 'Wa
 document.getElementById('tour-btn')!.before(warnBtn);
 document.body.append(warnPop);
 let warnings: Warning[] = [];
-const closeWarn = () => { warnPop.hidden = true; warnBtn.setAttribute('aria-expanded', 'false'); };
+const closeWarn = () => { warnPop.hidden = true; warnBtn.setAttribute('aria-expanded', 'false'); if (app.warnFocus) { app.warnFocus = null; redrawWarnings(); } };
+const openWarning = (w: Warning) => { panels.show(w.tab); if (w.select) app.select(w.select); };
+/** Open a warning and bring what it's about into view (2D plan and, when it's showing, the 3D view). */
+const showWarning = (w: Warning) => {
+  openWarning(w);
+  const pts = [...(w.where?.lines ?? []).flat(), ...(w.where?.points ?? [])];
+  if (!pts.length) return;
+  const min: Vec2 = [Math.min(...pts.map((q) => q[0])), Math.min(...pts.map((q) => q[1]))], max: Vec2 = [Math.max(...pts.map((q) => q[0])), Math.max(...pts.map((q) => q[1]))];
+  editor.zoomTo(min, max);
+  if (mode === '3d') view3d.focusOn(min, max);
+};
+view3d.onWarningClick = openWarning;
+// (redrawn only when what's flagged, or where, changes)
+let warnKey = '';
 const renderWarnPop = () => {
   if (!warnings.length) { warnPop.replaceChildren(el('div', { class: 'warn-empty' }, icon('check', 16), 'No warnings')); return; }
   const groups = [...new Set(warnings.map((w) => w.group))];
   warnPop.replaceChildren(...groups.flatMap((g) => [el('div', { class: 'warn-group' }, g),
-    ...warnings.filter((w) => w.group === g).map((w) => el('button', { class: `warn-item ${w.level}`, type: 'button', onclick: () => {
-      closeWarn(); panels.show(w.tab); if (w.select) app.select(w.select);
-    } }, el('span', { class: 'warn-dot' }), w.text))]));
+    ...warnings.filter((w) => w.group === g).map((w) => {
+      // Every warning has a button: Fix where a change clears it, else Show (it needs your decision)
+      const act = w.fix
+        ? el('button', { class: 'warn-act fix', type: 'button', title: `${w.fix.label} (undo with Ctrl+Z)`, onclick: (e: Event) => { e.stopPropagation(); closeWarn(); w.fix!.run(); } }, 'Fix', el('span', { class: 'warn-act-label' }, `: ${w.fix.label}`))
+        : el('button', { class: 'warn-act', type: 'button', title: 'Go to it: there is no automatic fix, it needs your call', onclick: (e: Event) => { e.stopPropagation(); closeWarn(); showWarning(w); } }, 'Show');
+      const b = el('div', { class: `warn-item ${w.level}`, role: 'button', tabindex: '0', onclick: () => {
+        closeWarn(); showWarning(w);
+      } }, el('span', { class: 'warn-dot' }), el('div', { class: 'warn-body' }, el('div', {}, w.text), act));
+      // (pointing at one in the list picks it out on the board)
+      if (w.where) { b.onmouseenter = () => { app.warnFocus = w; redrawWarnings(); }; b.onmouseleave = () => { if (app.warnFocus === w) { app.warnFocus = null; redrawWarnings(); } }; }
+      return b;
+    })]));
 };
 const renderWarnBtn = () => {
   warnings = collectWarnings(app, editor, sim);
+  app.warnings = warnings;
+  const key = JSON.stringify(warnings.map((w) => [w.level, w.text, w.where ?? null]));
+  if (key !== warnKey) { warnKey = key; if (app.warnFocus && !warnings.some((w) => w.text === app.warnFocus!.text)) app.warnFocus = null; redrawWarnings(); }
   const bad = warnings.filter((w) => w.level === 'bad').length, n = warnings.length;
   warnBtn.className = `warn-btn ${bad ? 'has-bad' : n ? 'has-warn' : 'none'}`;
   warnBtn.title = n ? `${n} warning${n === 1 ? '' : 's'}${bad ? ` (${bad} serious)` : ''}. Click to see them.` : 'No warnings';
