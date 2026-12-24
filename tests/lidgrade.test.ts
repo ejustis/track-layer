@@ -24,16 +24,17 @@ describe('removable tunnel lids on a grade', () => {
       // (no paper-thin sheets on the seams or at the split, and no pin holes buried in the base under
       // the lid, which stood as separate shells inside it)
       expect(`${part.name}: ${m.decompose().length} piece(s)`).toBe(`${part.name}: 1 piece(s)`);
-      // (its volume and surface area, for the filament estimate)
+      // (its volume, and the sparse infill in it, for the filament estimate)
       expect(part.volume / m.volume()).toBeCloseTo(1, 4);
-      expect(part.area / m.surfaceArea()).toBeCloseTo(1, 4);
+      expect(part.sparse[0]).toBeLessThan(part.volume);
+      for (let k = 1; k < part.sparse.length; k++) expect(part.sparse[k]).toBeLessThanOrEqual(part.sparse[k - 1] + 1e-6);
     }
-    // hollow tiles are mostly skin: the estimate is most of their solid volume, and a bigger nozzle's
-    // thicker skin never takes less
+    // OrcaSlicer lays about half of these tiles' solid volume (two walls, 10 % infill); a bigger
+    // nozzle's thicker walls never take less
     const solid = out.parts.reduce((s, x) => s + x.volume * x.qty, 0);
     const e4 = estimate(out.parts, 0.4, p.filament), e6 = estimate(out.parts, 0.6, p.filament);
-    expect(e4.volume).toBeGreaterThan(0.5 * solid);
-    expect(e4.volume).toBeLessThanOrEqual(solid + 1e-6);
+    expect(e4.volume).toBeGreaterThan(0.4 * solid);
+    expect(e4.volume).toBeLessThan(0.65 * solid);
     expect(e6.volume).toBeGreaterThanOrEqual(e4.volume - 1e-6);
     expect(e6.hours).toBeLessThan(e4.hours);
   }, 300000);

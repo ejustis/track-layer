@@ -828,6 +828,7 @@ export class Panels {
       selRow<Material>('Material', f.material, (Object.keys(DENSITY) as Material[]).map((m) => [m, m]), (v) => S((q) => { q.filament.material = v; })),
       selRow('Diameter', String(f.diameter), [['1.75', '1.75 mm'], ['2.85', '2.85 mm']], (v) => S((q) => { q.filament.diameter = parseFloat(v); })),
       numRow('Infill', f.infill, (v) => S((q) => { q.filament.infill = Math.max(0, Math.min(100, v)); }), { unit: '%' }),
+      numRow('Walls', f.walls, (v) => S((q) => { q.filament.walls = Math.max(1, Math.min(10, Math.round(v))); }), { hint: "Your slicer's wall loops (perimeters). Set this and the infill as in your slicer profile, so the estimate matches it." }),
       numRow('Price per kg', f.pricePerKg, (v) => S((q) => { q.filament.pricePerKg = Math.max(0, v); }), { hint: 'Leave at 0 to skip the cost.' }),
       numRow('Average print speed', f.flow || +rec.avgFlow.toFixed(1), (v) => S((q) => { q.filament.flow = Math.max(0, +v.toFixed(2)) === +rec.avgFlow.toFixed(1) ? 0 : Math.max(0, v); }), { unit: 'mm³/s', hint: 'For the time estimate: plastic laid per second over a whole print, travel and slow-downs included. To match your printer, slice one tile and divide its filament volume by its print time.' }),
     ];
@@ -842,7 +843,7 @@ export class Panels {
       ` · ${Math.round(est.metres).toLocaleString()} m of ${f.diameter} mm filament · ${spools <= 1 ? 'under one 1 kg spool' : `${Math.ceil(spools)} spools of 1 kg`}${f.pricePerKg > 0 ? ` · about ${(est.cost).toFixed(2)} in filament` : ''}`),
       el('div', { class: 'muted' }, `Roughly ${formatHours(est.hours)} of printing with a ${rec.nozzle} mm nozzle (at ${(f.flow || rec.avgFlow).toFixed(1)} mm³/s on average); the longest part is ${b.parts.length ? `${b.parts[est.parts.reduce((m, x, i) => (x.hours > est.parts[m].hours ? i : m), 0)].name}, about ${formatHours(Math.max(...est.parts.map((x) => x.hours)))}` : 'none'}.`),
       built < all ? el('div', { class: 'warn' }, `Only ${built} of the ${all} tiles are built: build all tiles for the whole board.`) : null,
-      hint('Worked out from each part: the skin your slicer lays over every surface, plus the infill inside the thick parts. Slicers differ, so allow 5–10% more.'));
+      hint('Worked out by slicing each part coarsely: solid walls, roofs and floors, and infill in the rest. Usually within 5% of the slicer for each tile. Supports, brims and purging are not counted.'));
     return out;
   }
 
