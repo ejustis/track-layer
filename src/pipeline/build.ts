@@ -9,6 +9,7 @@ import { distanceField } from '../terrain/distance';
 import { riseAt, MAX_JOINT_BREAK } from '../terrain/grade';
 import { trackBridges, roadBridgesStyled, deckPieces, deckHulls, supportHulls, pocketHulls, STYLE_NAMES, StyledBridge, Hull, cumLength, frameAt } from './bridgestyles';
 import { time } from '../perf';
+import { sparseVolumes } from './filament';
 import { computeTiling, Printer, Tiling, AvoidPoint, Tile } from './tiling';
 import { heightfieldSolid, heightfieldSolidAdaptive, corridor, toTriMesh, TriMesh, manifoldFromTriMesh, disc, extrudeBetween } from '../geometry/mesh';
 import type { PrintSettings, JointSettings, FixingSettings, LidSettings, PlacedModel } from '../project/types';
@@ -63,9 +64,10 @@ export interface Part {
   fits: boolean;
   qty: number;
   overhangArea: number;
-  /** solid volume (mm³) and surface area (mm²) of one copy, for the filament estimate */
+  /** solid volume of one copy, and how much of it a slicer fills with sparse infill for each perimeter
+   *  thickness in SKINS (mm³), for the filament estimate */
   volume: number;
-  area: number;
+  sparse: number[];
   notes: string[];
 }
 
@@ -480,7 +482,7 @@ export async function buildParts(wasm: ManifoldToplevel, input: BuildInput, prog
     if (!fits) notes.push(`Does not fit the printer (${size.map((v) => v.toFixed(0)).join(' × ')} mm)`);
     parts.push({
       name, kind, tile, mesh: toTriMesh(moved), world: { min: [...b.min] as Vec3, max: [...b.max] as Vec3 }, offset, size, fits, qty,
-      overhangArea: overhangArea(m, surfaceIDs), volume: Math.abs(m.volume()), area: m.surfaceArea(), notes,
+      overhangArea: overhangArea(m, surfaceIDs), volume: Math.abs(m.volume()), sparse: time('sparseVolumes', () => sparseVolumes(moved)), notes,
     });
     moved.delete();
   };

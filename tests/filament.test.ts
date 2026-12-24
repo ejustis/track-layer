@@ -1,5 +1,6 @@
 import { describe, it, expect } from 'vitest';
-import { recommend, printedVolume, estimate, formatHours, formatGrams, defaultFilament, NOZZLES } from '../src/pipeline/filament';
+import { recommend, printedVolume, sparseVolumes, SKINS, estimate, formatHours, formatGrams, defaultFilament, NOZZLES } from '../src/pipeline/filament';
+import { getManifold } from '../src/geometry/manifold';
 import { migrate } from '../src/project/store';
 
 describe('settings for a nozzle', () => {
@@ -22,18 +23,33 @@ describe('settings for a nozzle', () => {
 });
 
 describe('filament estimate', () => {
-  it('counts a thin wall as all skin and fills a thick block at the infill', () => {
-    // a 100 × 50 × 1.35 mm wall: every bit of it is perimeters
-    const wall = { volume: 100 * 50 * 1.35, area: 2 * (100 * 50 + 100 * 1.35 + 50 * 1.35) };
-    expect(printedVolume(wall, 1.35, 15)).toBeCloseTo(wall.volume, 6);
-    // a 40 mm cube: a 1.35 mm skin over its 9600 mm² surface, then 15 % of the rest
-    const cube = { volume: 64000, area: 9600 };
-    expect(printedVolume(cube, 1.35, 15)).toBeCloseTo(9600 * 1.35 + (64000 - 9600 * 1.35) * 0.15, 6);
-    expect(printedVolume(cube, 1.35, 100)).toBeCloseTo(64000, 6);
+  it('counts a thin wall as solid and fills a thick block at the infill', async () => {
+    const { Manifold } = await getManifold();
+    const part = (m: InstanceType<typeof Manifold>) => ({ volume: m.volume(), sparse: sparseVolumes(m) });
+    // a standing 1.6 mm wall: two perimeters from each face fill it
+    const wall = part(Manifold.cube([100, 1.6, 50]));
+    expect(printedVolume(wall, 0.9, 10)).toBeCloseTo(8000, 3);
+    // a 40 mm cube: two 0.9 mm walls across, 1.1 mm on top and 0.66 mm below, then 10 % of the rest
+    const cube = part(Manifold.cube([40, 40, 40]));
+    const inside = 38.2 * 38.2 * (40 - 1.1 - 0.66);
+    expect(printedVolume(cube, 0.9, 10) / (64000 - 0.9 * inside)).toBeCloseTo(1, 1);
+    expect(printedVolume(cube, 0.9, 100)).toBeCloseTo(64000, 3);
+    // more walls and more infill take more
+    expect(printedVolume(cube, 1.35, 10)).toBeGreaterThan(printedVolume(cube, 0.9, 10));
+    expect(printedVolume(cube, 0.9, 25)).toBeGreaterThan(printedVolume(cube, 0.9, 10));
+  });
+  it('does not let thin walls use up the infill of the thick parts', async () => {
+    // (as surface area times a skin did, which made hollow tiles come out solid: 1.65 × what a slicer lays)
+    const { Manifold } = await getManifold();
+    const fins = Array.from({ length: 20 }, (_, k) => Manifold.cube([1.2, 40, 40]).translate([50 + k * 5, 0, 0]));
+    const m = Manifold.union([Manifold.cube([40, 40, 40]), ...fins]);
+    const block = Manifold.cube([40, 40, 40]);
+    const got = printedVolume({ volume: m.volume(), sparse: sparseVolumes(m) }, 0.9, 10);
+    expect(got / (printedVolume({ volume: block.volume(), sparse: sparseVolumes(block) }, 0.9, 10) + 20 * 1.2 * 1600)).toBeCloseTo(1, 2);
   });
   it('adds up grams, metres and time over every copy of every part', () => {
     const f = { ...defaultFilament(), material: 'PLA' as const, flow: 5 };
-    const e = estimate([{ name: 'a', qty: 2, volume: 1000, area: 100000 }, { name: 'pin', qty: 0, volume: 50, area: 5000 }], 0.4, f);
+    const e = estimate([{ name: 'a', qty: 2, volume: 1000, sparse: SKINS.map(() => 0) }, { name: 'pin', qty: 0, volume: 50, sparse: SKINS.map(() => 0) }], 0.4, f);
     expect(e.volume).toBeCloseTo(2000, 6);
     expect(e.grams).toBeCloseTo(2.48, 6);
     expect(e.metres).toBeCloseTo(2000 / (Math.PI * 0.875 ** 2) / 1000, 6);
@@ -51,6 +67,6 @@ describe('filament estimate', () => {
     const p = migrate({ version: 3, name: 'old', scale: 'N', printer: { bedX: 220, bedY: 220, maxZ: 250, margin: 5 } });
     expect(p.printer.nozzle).toBe(0.4);
     expect(p.printer.bedX).toBe(220);
-    expect(p.filament).toMatchObject({ material: 'PLA+', diameter: 1.75, infill: 15 });
+    expect(p.filament).toMatchObject({ material: 'PLA+', diameter: 1.75, infill: 15, walls: 2 });
   });
 });
